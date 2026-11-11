@@ -2,13 +2,18 @@ package com.studyroom.user;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.studyroom.common.error.ResourceNotFoundException;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.util.ReflectionTestUtils;
 
 /** The user module's service: the only way other modules reach accounts and credentials. */
@@ -81,6 +86,39 @@ class UserServiceTest {
         when(repository.findStatusById(99L)).thenReturn(Optional.empty());
 
         assertThat(users.findAccountStatus(99L)).isEmpty();
+    }
+
+    // ---- Registration ----
+
+    @Test
+    void registeringCreatesAnEnabledStudentWithTheGivenHash() {
+        when(repository.saveAndFlush(any(User.class))).thenAnswer(invocation -> {
+            User user = invocation.getArgument(0);
+            ReflectionTestUtils.setField(user, "id", 8L);
+            return user;
+        });
+
+        UserAccount account = users.registerStudent("  New.Student@Example.COM ", HASH, "  New Student ");
+
+        ArgumentCaptor<User> saved = ArgumentCaptor.forClass(User.class);
+        verify(repository).saveAndFlush(saved.capture());
+        User user = saved.getValue();
+        assertThat(user.getEmail()).isEqualTo("new.student@example.com");
+        assertThat(user.passwordHash()).isEqualTo(HASH);
+        assertThat(user.getFullName()).isEqualTo("New Student");
+        assertThat(user.getRole()).isEqualTo(Role.STUDENT);
+        assertThat(user.isEnabled()).isTrue();
+        assertThat(account).isEqualTo(new UserAccount(8L, "new.student@example.com", "New Student", Role.STUDENT));
+    }
+
+    @Test
+    void aDuplicateEmailSurfacesFromTheInsertWithoutAPreCheck() {
+        DataIntegrityViolationException duplicate = new DataIntegrityViolationException("duplicate key");
+        when(repository.saveAndFlush(any(User.class))).thenThrow(duplicate);
+
+        assertThatThrownBy(() -> users.registerStudent("student@example.com", HASH, "Sam Student")).isSameAs(duplicate);
+
+        verify(repository, never()).existsByEmail(anyString());
     }
 
     @Test

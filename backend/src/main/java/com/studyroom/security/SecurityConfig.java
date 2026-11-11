@@ -25,6 +25,7 @@ import org.springframework.security.oauth2.server.resource.web.authentication.Be
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.AuthenticationFailureHandler;
 import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -33,8 +34,9 @@ import tools.jackson.databind.json.JsonMapper;
  * OAuth2 resource server), with explicit authorization rules.
  *
  * <ul>
- *   <li><strong>Public:</strong> {@code POST /api/v1/auth/login}, {@code GET /actuator/health} and
- *       its probes, and the API docs only where a profile enables them (the dev profile does).</li>
+ *   <li><strong>Public:</strong> {@code POST /api/v1/auth/login} and {@code POST
+ *       /api/v1/auth/register}, {@code GET /actuator/health} and its probes, and the API docs only
+ *       where a profile enables them (the dev profile does).</li>
  *   <li><strong>{@code ADMIN} only:</strong> {@code /api/v1/admin/**}, and any other actuator
  *       endpoint, should one ever be exposed.</li>
  *   <li><strong>Everything else needs a valid token.</strong> Unknown paths are no exception, so a
@@ -56,6 +58,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class SecurityConfig {
 
     static final String LOGIN_PATH = "/api/v1/auth/login";
+    static final String REGISTER_PATH = "/api/v1/auth/register";
 
     @Bean
     SecurityFilterChain apiSecurityFilterChain(HttpSecurity http, Clock clock, JsonMapper jsonMapper, UserService users,
@@ -82,7 +85,8 @@ public class SecurityConfig {
                     // Spring Boot's fallback error page renders errors of other requests. It must keep
                     // their real status instead of answering 401 itself.
                     requests.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll();
-                    requests.requestMatchers(HttpMethod.POST, LOGIN_PATH).permitAll();
+                    // POST only: any other method on these paths still needs a token.
+                    requests.requestMatchers(HttpMethod.POST, LOGIN_PATH, REGISTER_PATH).permitAll();
                     requests.requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**").permitAll();
                     if (apiDocsEnabled) {
                         requests.requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/**").permitAll();
@@ -120,15 +124,18 @@ public class SecurityConfig {
 
     /**
      * Reads tokens from the {@code Authorization: Bearer} header only, never from query parameters
-     * (which end up in logs and browser history) or form bodies. On the login endpoint it reads none
-     * at all: a stale token a client still sends must not make the login itself fail.
+     * (which end up in logs and browser history) or form bodies. On the login and registration
+     * endpoints it reads none at all: a stale token a client still sends must not make the login
+     * or the registration itself fail.
      */
     static BearerTokenResolver bearerTokenResolver() {
         DefaultBearerTokenResolver headerOnly = new DefaultBearerTokenResolver();
         headerOnly.setAllowUriQueryParameter(false);
         headerOnly.setAllowFormEncodedBodyParameter(false);
-        RequestMatcher login = PathPatternRequestMatcher.pathPattern(HttpMethod.POST, LOGIN_PATH);
-        return request -> login.matches(request) ? null : headerOnly.resolve(request);
+        RequestMatcher tokenless = new OrRequestMatcher(
+                PathPatternRequestMatcher.pathPattern(HttpMethod.POST, LOGIN_PATH),
+                PathPatternRequestMatcher.pathPattern(HttpMethod.POST, REGISTER_PATH));
+        return request -> tokenless.matches(request) ? null : headerOnly.resolve(request);
     }
 
     /**

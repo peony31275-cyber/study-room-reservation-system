@@ -1,9 +1,12 @@
 package com.studyroom.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.jayway.jsonpath.DocumentContext;
@@ -12,17 +15,31 @@ import com.studyroom.security.AccessToken;
 import com.studyroom.security.JwtConfig;
 import com.studyroom.security.SecurityConfig;
 import com.studyroom.support.TestClockConfiguration;
+import com.studyroom.user.Role;
+import com.studyroom.user.UserAccount;
 import com.studyroom.user.UserService;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
+import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.logging.LogLevel;
+import org.springframework.boot.logging.LoggingSystem;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -30,26 +47,40 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
- * The login endpoint in a web slice, with the application's real security configuration: it's
- * public, needs no CSRF token, validates its input and marks its response as not cacheable.
+ * The login and registration endpoints in a web slice, with the application's real security
+ * configuration: both are public, need no CSRF token and validate their input. The login marks its
+ * response as not cacheable; the registration answers 201 with the account and nothing else.
  */
 @WebMvcTest(controllers = AuthController.class)
 @Import({SecurityConfig.class, JwtConfig.class, TestClockConfiguration.class})
+@ExtendWith(OutputCaptureExtension.class)
 class AuthControllerTest {
 
     private static final String LOGIN = "/api/v1/auth/login";
+    private static final String REGISTER = "/api/v1/auth/register";
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+
+    /** The password of the registration requests below; no response may echo it. */
+    private static final String SECRET = "Secret-Passw0rd-1";
 
     @Autowired
     private MockMvc mockMvc;
 
+    @Autowired
+    private LoggingSystem loggingSystem;
+
     @MockitoBean
     private AuthService authService;
 
+    @MockitoBean
+    private RegistrationService registrationService;
+
     /**
      * Needed by the security configuration, which loads the account of every bearer token. The
-     * login itself reads no token, so it never calls this mock.
+     * login and the registration read no token, so they never call this mock.
      */
     @MockitoBean
     private UserService users;
@@ -124,8 +155,167 @@ class AuthControllerTest {
         assertThat(JsonPath.parse(body(response)).read("$.code", String.class)).isEqualTo("MALFORMED_REQUEST");
     }
 
+    // ---- Registration ----
+
+    @Test
+    void aValidRegistrationReturns201WithTheNewAccountAndNothingElse() throws Exception {
+        // The service receives the normalized email and trimmed name, and the password exactly as sent.
+        when(registrationService.register("new.student@example.com", "Example Passw0rd ", "New Student"))
+                .thenReturn(new UserAccount(7, "new.student@example.com", "New Student", Role.STUDENT));
+
+        MockHttpServletResponse response = register(Map.of(
+                "email", "  New.Student@Example.COM ", "password", "Example Passw0rd ", "fullName", "  New Student  "));
+
+        assertThat(response.getStatus()).isEqualTo(201);
+        assertThat(MediaType.parseMediaType(response.getContentType()).isCompatibleWith(MediaType.APPLICATION_JSON)).isTrue();
+        assertThat(JsonPath.parse(body(response)).read("$", Map.class)).isEqualTo(Map.of(
+                "id", 7, "email", "new.student@example.com", "fullName", "New Student", "role", "STUDENT"));
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE)).isNull();
+        // Registering doesn't log the user in.
+        verify(authService, never()).login(anyString(), anyString());
+    }
+
+    @Test
+    void registrationIsPublicAndIgnoresAStaleToken() throws Exception {
+        when(registrationService.register(anyString(), anyString(), anyString()))
+                .thenReturn(new UserAccount(7, "student@example.com", "Test Student", Role.STUDENT));
+
+        MockHttpServletResponse response = mockMvc.perform(registration(validRegistration())
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer an.expired.or-garbage-token"))
+                .andReturn().getResponse();
+
+        assertThat(response.getStatus()).isEqualTo(201);
+        verifyNoInteractions(users);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("invalidRegistrations")
+    void anInvalidRegistrationIs400ValidationFailedAndNeverReachesTheService(String field, Map<String, Object> request)
+            throws Exception {
+        MockHttpServletResponse response = register(request);
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        DocumentContext json = JsonPath.parse(body(response));
+        assertThat(json.read("$.code", String.class)).isEqualTo("VALIDATION_FAILED");
+        assertThat(json.read("$.fieldErrors[*].field", List.class)).containsOnly(field);
+        assertThat(body(response)).doesNotContain(SECRET, "Short-7", "x".repeat(73));
+        verifyNoInteractions(registrationService);
+    }
+
+    static Stream<Arguments> invalidRegistrations() {
+        return Stream.of(
+                arguments("email", Map.of("password", SECRET, "fullName", "New Student")),
+                arguments("email", Map.of("email", "not-an-email", "password", SECRET, "fullName", "New Student")),
+                arguments("password", Map.of("email", "student@example.com", "fullName", "New Student")),
+                arguments("password", Map.of("email", "student@example.com", "password", "Short-7", "fullName", "New Student")),
+                arguments("password", Map.of("email", "student@example.com", "password", "x".repeat(73), "fullName", "New Student")),
+                arguments("fullName", Map.of("email", "student@example.com", "password", SECRET, "fullName", "   ")),
+                arguments("fullName", Map.of("email", "student@example.com", "password", SECRET, "fullName", "n".repeat(101))));
+    }
+
+    @Test
+    void aRegistrationThatAsksForTheAdminRoleIsRejected() throws Exception {
+        MockHttpServletResponse response = register(Map.of(
+                "email", "student@example.com", "password", SECRET, "fullName", "New Student", "role", "ADMIN"));
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThat(JsonPath.parse(body(response)).read("$.fieldErrors", List.class)).containsExactly(
+                Map.of("field", "role", "message", "can't be chosen: every registered account is a student"));
+        verifyNoInteractions(registrationService);
+    }
+
+    @Test
+    void aRegistrationThatSetsTheEnabledFlagIsRejected() throws Exception {
+        MockHttpServletResponse response = register(Map.of(
+                "email", "student@example.com", "password", SECRET, "fullName", "New Student", "enabled", true));
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThat(JsonPath.parse(body(response)).read("$.fieldErrors", List.class)).containsExactly(
+                Map.of("field", "enabled", "message", "can't be chosen: new accounts are always enabled"));
+        verifyNoInteractions(registrationService);
+    }
+
+    @Test
+    void aDuplicateEmailIs409DuplicateEmailWithoutDatabaseDetails() throws Exception {
+        when(registrationService.register(anyString(), anyString(), anyString())).thenThrow(duplicateEmail());
+
+        MockHttpServletResponse response = register(validRegistration());
+
+        assertThat(response.getStatus()).isEqualTo(409);
+        DocumentContext json = JsonPath.parse(body(response));
+        assertThat(json.read("$.code", String.class)).isEqualTo("DUPLICATE_EMAIL");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("An account with this email address already exists.");
+        assertThat(body(response)).doesNotContain("app_user_email_unique", "Key (email)", "duplicate key", "insert");
+    }
+
+    @Test
+    void registrationRejectsMalformedJsonAndOtherMediaTypes() throws Exception {
+        MockHttpServletResponse malformed = mockMvc.perform(MockMvcRequestBuilders.post(REGISTER)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"email\": ")).andReturn().getResponse();
+        MockHttpServletResponse plainText = mockMvc.perform(MockMvcRequestBuilders.post(REGISTER)
+                .contentType(MediaType.TEXT_PLAIN).content("student@example.com")).andReturn().getResponse();
+
+        assertThat(malformed.getStatus()).isEqualTo(400);
+        assertThat(JsonPath.parse(body(malformed)).read("$.code", String.class)).isEqualTo("MALFORMED_REQUEST");
+        assertThat(plainText.getStatus()).isEqualTo(415);
+        assertThat(JsonPath.parse(body(plainText)).read("$.code", String.class)).isEqualTo("UNSUPPORTED_MEDIA_TYPE");
+        verifyNoInteractions(registrationService);
+    }
+
+    // ---- Passwords stay out of the logs ----
+
+    @Test
+    void rejectedPasswordsStayOutOfTheLogsEvenWithDebugLoggingForSpringWeb(CapturedOutput output) throws Exception {
+        // At debug level, Spring MVC's exception resolver would log validation failures with the
+        // rejected values. application.yml pins that one logger to info.
+        loggingSystem.setLogLevel("org.springframework.web", LogLevel.DEBUG);
+        try {
+            String loginPassword = "Login-Canary-" + "x".repeat(120);   // longer than the login's 128-character limit
+            String shortPassword = "C@nary7";
+            String longPassword = "Register-Canary-" + "y".repeat(60);
+
+            login("{\"email\": \"student@example.com\", \"password\": \"" + loginPassword + "\"}");
+            register(Map.of("email", "student@example.com", "password", shortPassword, "fullName", "New Student"));
+            register(Map.of("email", "student@example.com", "password", longPassword, "fullName", "New Student"));
+
+            assertThat(output.getAll())
+                    .as("debug logging for Spring MVC is on")
+                    .contains("HttpEntityMethodProcessor")
+                    // Spring logs each request body it reads with toString(), which the DTOs redact.
+                    .contains("RegistrationRequest[email=<redacted>, password=<redacted>, fullName=<redacted>]")
+                    .doesNotContain(loginPassword, shortPassword, longPassword);
+        } finally {
+            loggingSystem.setLogLevel("org.springframework.web", null);
+        }
+    }
+
+    // ---- Helpers ----
+
     private MockHttpServletResponse login(String json) throws Exception {
         return mockMvc.perform(request(json)).andReturn().getResponse();
+    }
+
+    private MockHttpServletResponse register(Map<String, Object> body) throws Exception {
+        return mockMvc.perform(registration(body)).andReturn().getResponse();
+    }
+
+    private static MockHttpServletRequestBuilder registration(Map<String, Object> body) {
+        return MockMvcRequestBuilders.post(REGISTER).contentType(MediaType.APPLICATION_JSON)
+                .content(JSON.writeValueAsString(body));
+    }
+
+    private static Map<String, Object> validRegistration() {
+        return Map.of("email", "student@example.com", "password", SECRET, "fullName", "Test Student");
+    }
+
+    /** What the repository throws for a duplicate email: Spring's, wrapping Hibernate's, wrapping the driver's. */
+    private static DataIntegrityViolationException duplicateEmail() {
+        PSQLException driverError = new PSQLException(new ServerErrorMessage(
+                "SERROR\0VERROR\0C23505\0Mduplicate key value violates unique constraint \"app_user_email_unique\"\0"
+                        + "DKey (email)=(student@example.com) already exists.\0napp_user_email_unique\0"));
+        return new DataIntegrityViolationException("could not execute statement",
+                new ConstraintViolationException("could not execute statement", driverError,
+                        "insert into app_user (email) values (?)", "app_user_email_unique"));
     }
 
     private static MockHttpServletRequestBuilder request(String json) {

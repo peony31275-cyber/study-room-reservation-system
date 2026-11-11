@@ -50,6 +50,11 @@ logging:
     # (an email in a duplicate-key error, for example). GlobalExceptionHandler translates and logs
     # these errors itself, without values, so Hibernate's copies are limited to ERROR.
     org.hibernate.orm.jdbc.error: error
+    # At debug level, this resolver logs every exception it resolves in full. For a failed request
+    # validation that includes the rejected field values, so a mistyped or invalid password would
+    # reach the log. Pinned to info, so that even "org.springframework.web: debug" can't turn it on;
+    # AuthControllerTest checks it.
+    org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver: info
 
 management:
   endpoints:

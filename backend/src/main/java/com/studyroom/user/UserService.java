@@ -8,7 +8,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * The user module's operations for other modules, which never use {@link UserRepository}
  * directly. Credentials are available only through {@link #findCredentials}, for authentication;
- * {@link #findAccountStatus} serves authorization.
+ * {@link #findAccountStatus} serves authorization, and {@link #registerStudent} creates accounts.
  */
 @Service
 public class UserService {
@@ -51,5 +51,30 @@ public class UserService {
     @Transactional(readOnly = true)
     public UserAccount getAccount(long id) {
         return users.findById(id).map(UserAccount::of).orElseThrow(() -> ResourceNotFoundException.of("User", id));
+    }
+
+    /**
+     * Creates an enabled {@link Role#STUDENT} account. There's deliberately no role parameter: an
+     * account created here can't be anything else.
+     *
+     * <p>The database decides whether the email is free, under concurrency too: its unique
+     * constraint {@code app_user_email_unique} on the normalized address admits exactly one of any
+     * number of competing inserts. A duplicate surfaces here as a
+     * {@link org.springframework.dao.DataIntegrityViolationException}, which
+     * {@code GlobalExceptionHandler} answers with 409 {@code DUPLICATE_EMAIL}. There's no
+     * {@code existsByEmail} pre-check: it couldn't close that race, and the insert answers in the same
+     * round trip.
+     *
+     * <p>The transaction covers only the insert, which is flushed here so a violation surfaces inside
+     * it. A failed registration leaves nothing behind.
+     *
+     * @param email        in any capitalization; stored normalized ({@link User#normalizeEmail})
+     * @param passwordHash the BCrypt hash, never the plain text
+     * @param fullName     the display name; stored without surrounding whitespace
+     */
+    @Transactional
+    public UserAccount registerStudent(String email, String passwordHash, String fullName) {
+        User account = users.saveAndFlush(new User(email, passwordHash, fullName, Role.STUDENT));
+        return UserAccount.of(account);
     }
 }

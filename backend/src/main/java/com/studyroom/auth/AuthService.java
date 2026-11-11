@@ -4,7 +4,6 @@ import com.studyroom.security.AccessToken;
 import com.studyroom.security.TokenService;
 import com.studyroom.user.UserCredentials;
 import com.studyroom.user.UserService;
-import java.nio.charset.StandardCharsets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.AuthenticationManager;
@@ -42,8 +41,9 @@ class AuthService {
     /**
      * BCrypt reads only the first 72 bytes of a password, and Spring Security refuses to hash a
      * longer one. A longer password therefore can't be anyone's; it's rejected without a lookup.
+     * The same limit applies at registration ({@link PasswordPolicy}).
      */
-    static final int MAX_PASSWORD_BYTES = 72;
+    static final int MAX_PASSWORD_BYTES = PasswordPolicy.MAX_BYTES;
 
     private static final Logger log = LoggerFactory.getLogger(AuthService.class);
 
@@ -66,7 +66,13 @@ class AuthService {
      *         account is disabled
      */
     AccessToken login(String email, String password) {
-        if (password.getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) {
+        // Malformed Unicode (an unpaired surrogate) can't be encoded as UTF-8 without loss, so BCrypt
+        // would compare other bytes than those sent. Registration never accepts such a password.
+        if (!PasswordPolicy.isWellFormed(password)) {
+            log.info("Login rejected: the password isn't valid Unicode text");
+            throw new InvalidCredentialsException();
+        }
+        if (PasswordPolicy.utf8Length(password) > MAX_PASSWORD_BYTES) {
             log.info("Login rejected: the password is longer than {} bytes", MAX_PASSWORD_BYTES);
             throw new InvalidCredentialsException();
         }

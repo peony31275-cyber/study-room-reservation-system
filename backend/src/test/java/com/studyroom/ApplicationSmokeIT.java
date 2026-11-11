@@ -121,6 +121,23 @@ class ApplicationSmokeIT {
     }
 
     @Test
+    void openApiDocumentDescribesThePublicRegistration() {
+        client.get().uri("/v3/api-docs")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.paths['/api/v1/auth/register'].post.security").isArray()
+                .jsonPath("$.paths['/api/v1/auth/register'].post.security").isEmpty()
+                .jsonPath("$.paths['/api/v1/auth/register'].post.responses['201']").exists()
+                .jsonPath("$.components.schemas.RegistrationRequest.properties.email").exists()
+                .jsonPath("$.components.schemas.RegistrationRequest.properties.password").exists()
+                .jsonPath("$.components.schemas.RegistrationRequest.properties.fullName").exists()
+                // The two members that exist only to be rejected aren't advertised.
+                .jsonPath("$.components.schemas.RegistrationRequest.properties.role").doesNotExist()
+                .jsonPath("$.components.schemas.RegistrationRequest.properties.enabled").doesNotExist();
+    }
+
+    @Test
     void swaggerUiShortcutRedirectsToTheUiPage() {
         client.get().uri("/swagger-ui.html")
                 .exchange()

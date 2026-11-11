@@ -9,11 +9,12 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–6 and the Step 6.1 security
-> hardening are complete: the project skeleton, the local PostgreSQL database, the persistence
-> layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling, and
+> **Status: early development (Phase 1, foundation).** Steps 1–7 (with the Step 6.1 security
+> hardening) are complete: the project skeleton, the local PostgreSQL database, the persistence
+> layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling,
 > stateless JWT security (login, `/users/me`, role-based access checked against the database on
-> every request). Items marked *planned* below don't exist yet. See the [roadmap](#roadmap).
+> every request), and student registration. Items marked *planned* below don't exist yet. See the
+> [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -117,6 +118,7 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 | <http://localhost:8080/actuator/health/liveness>, `/readiness` | Liveness and readiness probes. Public. |
 | <http://localhost:8080/swagger-ui.html> | Swagger UI (interactive API docs; "Authorize" takes an access token). `dev` profile only. |
 | <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON). `dev` profile only. |
+| `POST /api/v1/auth/register` | Creates a student account (see [Security](#security)). Public. |
 | `POST /api/v1/auth/login` | Exchanges an email and password for an access token (see [Security](#security)) |
 | `GET /api/v1/users/me` | The caller's own account. Needs a token. |
 | `GET /.well-known/oauth-protected-resource` | OAuth 2.0 protected-resource metadata (RFC 9728), served by Spring Security. Public by design. |
@@ -158,15 +160,18 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
 | `JwtPropertiesTest` | The JWT settings are checked at startup: a missing, malformed or short key stops the application, and the error never quotes it |
 | `TokenServiceTest`, `AccessTokenValidationTest` | Issued tokens carry exactly the server's claims. The decoder rejects every kind of bad token: unsigned, other algorithms or keys, tampered, expired, missing or malformed claims. |
-| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, normalized emails, credentials never exposed |
-| `AuthControllerTest` | The login endpoint with the real security configuration: public, validated, `no-store`, stale tokens ignored |
+| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, malformed Unicode, normalized emails, credentials never exposed. Registered accounts are enabled students. |
+| `RegistrationRequestTest` | Every registration rule: email normalization (with the root locale) and format, password bytes in UTF-8 (multibyte, too short, too long, malformed, control characters, never trimmed), full names, `role` and `enabled` rejected |
+| `RegistrationServiceTest` | The password is BCrypt-hashed exactly as sent, before the account is created; rule-breaking passwords are never hashed; duplicates are left to the central translation |
+| `AuthControllerTest` | Login and registration with the real security configuration: public, validated, stale tokens ignored, `no-store` login, 201 registration with the account only, 409 duplicates, and no password in the logs even with Spring MVC's debug logging on |
+| `RegistrationIT` | Registration over real HTTP and PostgreSQL: stored BCrypt hash, register → login → `/users/me`, duplicates in any capitalization, 12 concurrent registrations of one email creating exactly one account, rejected input and roles, no leaks, unchanged access rules |
 | `AuthenticationIT` | Login over real HTTP with PostgreSQL fixture accounts: token claims, `/users/me`, indistinguishable rejections, nothing secret in the logs |
 | `SecurityRulesIT` | The access rules over real HTTP: public and protected paths, invalid tokens, roles and method security, hidden actuator endpoints and docs, the RFC 9728 metadata, no sessions |
 | `AccountPrincipalConverterTest` | Authorities come from the stored account, never the token's `role` claim. Disabled and deleted accounts are invalid tokens, and a failed lookup is a server error. |
 | `BearerTokenAuthenticationTest` | The real filter chain with a mocked account lookup: one lookup per request and none for anonymous or invalid tokens; disabled and deleted accounts get identical 401s; a failed lookup is a 500 problem |
 | `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
 | `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
-| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, Swagger UI, protected actuator endpoints, problem responses for unknown paths |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme and the public registration (201, three fields), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
 
 The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
 conversion shows up on every machine, including UTC build servers.
@@ -374,8 +379,8 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 ## Error responses
 
 Every API error is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document, served as
-`application/problem+json` whatever the client's `Accept` header. For example, a request body that
-fails validation:
+`application/problem+json` whatever the client's `Accept` header. For example, a registration whose
+body fails validation:
 
 ```json
 {
@@ -383,12 +388,12 @@ fails validation:
   "title": "Bad Request",
   "status": 400,
   "detail": "Request validation failed.",
-  "instance": "/api/v1/example",
+  "instance": "/api/v1/auth/register",
   "code": "VALIDATION_FAILED",
   "timestamp": "2026-11-10T15:30:00.123Z",
   "fieldErrors": [
     { "field": "email", "message": "must be a well-formed email address" },
-    { "field": "password", "message": "size must be between 8 and 72" }
+    { "field": "password", "message": "must be at least 8 bytes long in UTF-8" }
   ]
 }
 ```
@@ -463,12 +468,26 @@ The API is stateless: every request after login carries a signed JWT access toke
 hand-written token filter. **The token proves who the caller is; PostgreSQL decides what they may
 do,** on every request. The full design is in [docs/architecture.md §10](docs/architecture.md#10-security).
 
-**Logging in.** There's no registration yet (Step 7) and no demo data (Step 8), so in development
-an account has to exist in the database first. The tests create their own fixture accounts.
+**Registering.** Anyone can create a student account; no token is needed. Registering doesn't log
+the user in: the client logs in next, with the same email and password.
 
 ```powershell
-$login = Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/login `
-    -ContentType "application/json" -Body '{"email": "student@example.com", "password": "ExamplePassword123"}'
+$account = @{ email = "student@example.com"; password = "ExamplePassword123"; fullName = "Test Student" } | ConvertTo-Json
+Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/register -ContentType "application/json" -Body $account
+```
+
+A successful registration answers `201 Created` with the new account, and nothing else:
+
+```json
+{ "id": 7, "email": "student@example.com", "fullName": "Test Student", "role": "STUDENT" }
+```
+
+**Logging in** exchanges the email and password for an access token, which then authorizes requests
+such as `GET /api/v1/users/me`:
+
+```powershell
+$credentials = @{ email = "student@example.com"; password = "ExamplePassword123" } | ConvertTo-Json
+$login = Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/login -ContentType "application/json" -Body $credentials
 Invoke-RestMethod http://localhost:8080/api/v1/users/me -Headers @{ Authorization = "Bearer $($login.accessToken)" }
 ```
 
@@ -477,6 +496,47 @@ A successful login answers with `Cache-Control: no-store`:
 ```json
 { "accessToken": "<jwt>", "tokenType": "Bearer", "expiresIn": 3600 }
 ```
+
+- **Seeing an error.** `Invoke-RestMethod` throws on error statuses. Windows PowerShell 5.1 leaves
+  `$_.ErrorDetails` empty for these responses, so read the problem document from the response
+  stream:
+
+  ```powershell
+  try { Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/register -ContentType "application/json" -Body $account }
+  catch { $stream = $_.Exception.Response.GetResponseStream(); $stream.Position = 0; (New-Object IO.StreamReader $stream).ReadToEnd() }
+  ```
+
+- **The example credentials are illustrative.** There's no demo data yet (Step 8), so register
+  your own test accounts, and delete them when you're done:
+  `docker compose exec postgres psql -U studyroom -d studyroom -c "DELETE FROM app_user WHERE email = 'student@example.com';"`.
+
+**Registration rules.** The request is validated before anything is stored. Every violation is an
+entry in the `fieldErrors` of a 400 `VALIDATION_FAILED` problem, and no response ever echoes the
+password.
+
+| Field | Rules |
+|---|---|
+| `email` | Required. Trimmed and lower-cased (with `Locale.ROOT`) exactly like stored emails; then at most 254 characters, a well-formed address, ASCII only, with a dot in the domain. |
+| `password` | Required, and never trimmed or otherwise changed. 8 to 72 bytes in UTF-8, BCrypt's input limit. An ASCII character takes 1 byte and others 2 to 4, so 4 Chinese characters (12 bytes) are long enough while 25 (75 bytes) are too long. It must be well-formed Unicode, without control characters such as line breaks, tabs or NUL. |
+| `fullName` | Required. Trimmed; then at most 100 characters, without control characters. Any script. |
+| `role`, `enabled` | Rejected, whatever the value: every registered account is an enabled `STUDENT`. |
+
+Other unknown members are ignored, as everywhere in this API. Nothing but the three fields above
+reaches the new account.
+
+**Duplicate emails** get 409 `DUPLICATE_EMAIL` ("An account with this email address already
+exists."), whatever their capitalization or surrounding whitespace.
+
+- **PostgreSQL decides.** The unique constraint on the normalized email admits exactly one of any
+  number of simultaneous registrations; `RegistrationIT` proves it with twelve concurrent requests.
+  There's no `existsByEmail` pre-check, which couldn't prevent that race anyway.
+- **This reveals whether an email is registered.** The login never does, but a sign-up has to tell
+  users that their address is taken, and without email delivery there's no other way to do it. An
+  attacker can therefore probe addresses one registration at a time. Rate limiting (Phase 3) will
+  slow that down. The alternative, answering every registration alike and emailing the owner
+  instead, needs email delivery, which this project doesn't have yet.
+- **Email ownership isn't verified.** Anyone can register any address that isn't taken yet.
+  Verification needs email delivery too, and is out of scope for now.
 
 **The token.** It's signed with HS256 and carries only claims the server sets:
 
@@ -512,7 +572,7 @@ access.
 
 | Endpoint | Access |
 |---|---|
-| `POST /api/v1/auth/login`, `GET /actuator/health` (and its probes) | Public |
+| `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `GET /actuator/health` (and its probes) | Public (only `POST` on the two `auth` paths) |
 | Swagger UI and `/v3/api-docs` | Public in the `dev` profile only. Off, and absent, elsewhere. |
 | `GET /.well-known/oauth-protected-resource` | Public: RFC 9728 metadata (base URL, token in the header only), served by Spring Security |
 | `/api/v1/admin/**`, and every actuator endpoint besides health | `ADMIN` only |
@@ -531,14 +591,25 @@ RFC 6750 `WWW-Authenticate` challenge:
 | Wrong role (the role stored now) | 403 `ACCESS_DENIED` | `Bearer error="insufficient_scope"` |
 | The token's account can't be read (database unavailable) | 500 `INTERNAL_SERVER_ERROR` | None (the token isn't at fault) |
 | Rejected login | 401 `INVALID_CREDENTIALS` | None (the login doesn't use HTTP authentication) |
+| Invalid registration | 400 `VALIDATION_FAILED`, with `fieldErrors` | None |
+| Registration with an email that's taken | 409 `DUPLICATE_EMAIL` | None |
 
 **Security properties.**
 
 - **A failed login reveals nothing.** An unknown email, a wrong password and a disabled account get
   the same answer, after the same BCrypt work.
-- **Passwords are stored as BCrypt hashes.** Passwords over BCrypt's 72-byte limit are rejected.
+- **Passwords are stored as BCrypt hashes,** hashed at registration with the same encoder that
+  verifies them at login. Both treat a password as its exact UTF-8 bytes, up to BCrypt's 72.
+- **Registration can't create administrators.** The server assigns the role, and the method that
+  creates accounts has no role parameter at all.
 - **Nothing secret leaves the server.** Passwords, hashes, tokens and the signing key are never
-  logged or returned. The account response has no password field.
+  logged or returned. The account responses have no password field. Request DTOs redact their
+  `toString()`.
+- **Rejected passwords stay out of the logs, even with Spring MVC's debug logging on.** At debug
+  level, Spring's exception resolver would log a failed validation with its rejected values,
+  passwords included. `application.yml` pins that one logger to `info`, and `AuthControllerTest`
+  checks it with `org.springframework.web` at debug. Debug logging for the servlet container itself
+  (`org.apache`) prints raw requests, so never enable it outside your own machine.
 - **No sessions, no cookies, no CSRF exposure.** The only credential is the `Authorization` header,
   which browsers never attach on their own, so CSRF protection is off by design. Tokens in query
   strings or form bodies are ignored.
@@ -552,7 +623,10 @@ RFC 6750 `WWW-Authenticate` challenge:
     all of its tokens at once.
   - Every authenticated request costs one primary-key query. While the database is down,
     authenticated requests fail with 500 (by design: fail closed).
-  - Login has no rate limiting yet; it comes with Redis in Phase 3.
+  - Registration doesn't verify email ownership, and its 409 reveals whether an email is
+    registered (see [Duplicate emails](#security)).
+  - Login and registration have no rate limiting yet; it comes with Redis in Phase 3. Every login,
+    and every valid registration, costs one BCrypt computation.
 
 ## Project layout
 
@@ -561,7 +635,7 @@ RFC 6750 `WWW-Authenticate` challenge:
 ├── backend/                     Spring Boot application (Maven)
 │   └── src/
 │       ├── main/java/com/studyroom/
-│       │   ├── auth/            login (registration planned)
+│       │   ├── auth/            login and student registration, password rules
 │       │   ├── user/            accounts: User entity, Role, UserService, GET /users/me
 │       │   ├── room/            Room, Seat, RoomType, Amenity, RoomRepository, SeatRepository
 │       │   ├── reservation/     reservations and their lifecycle (planned)
@@ -617,7 +691,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 6: JWT security, login and `/users/me`
   - [x] Step 6.1: security hardening (authorization from the database on every request; the
     superuser password kept out of the backend)
-  - [ ] Step 7: student registration
+  - [x] Step 7: student registration
   - [ ] Step 8: demo seed data
   - [ ] Step 9: room browsing API
   - [ ] Step 10: admin room and seat management

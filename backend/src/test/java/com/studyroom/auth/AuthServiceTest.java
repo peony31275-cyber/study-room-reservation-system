@@ -133,6 +133,17 @@ class AuthServiceTest {
         verify(passwordEncoder, never()).matches(any(), any());
     }
 
+    @ParameterizedTest(name = "case {index}")
+    @ValueSource(strings = {"Password\uD800", "\uDC00Password"})
+    void aPasswordThatIsNotValidUnicodeIsRejectedWithoutALookup(String password) {
+        // Java would encode the unpaired surrogate as "?", so BCrypt would compare other bytes than
+        // those sent. Registration never accepts such a password, so it can't be anyone's.
+        assertRejected(() -> authService.login(EMAIL, password));
+
+        verify(users, never()).findCredentials(anyString());
+        verify(passwordEncoder, never()).matches(any(), any());
+    }
+
     // ---- Server errors stay server errors ----
 
     @Test
