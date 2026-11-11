@@ -1,0 +1,32 @@
+# Base configuration shared by every profile.
+# Secrets never live in this file; later steps read them from environment variables.
+
+spring:
+  application:
+    name: study-room-reservation
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health          # expose only what's needed; everything else stays private
+  endpoint:
+    health:
+      show-details: never        # public callers see only UP/DOWN
+      probes:
+        enabled: true            # adds /actuator/health/liveness and /actuator/health/readiness
+
+# API docs are deliberately enabled: this is a portfolio/demo service and Swagger UI is part of
+# the developer experience. A production profile would set both 'enabled' flags to false.
+springdoc:
+  api-docs:
+    enabled: true
+    path: /v3/api-docs
+  swagger-ui:
+    enabled: true
+    path: /swagger-ui.html       # redirects to /swagger-ui/index.html
+    operations-sorter: alpha
+    tags-sorter: alpha

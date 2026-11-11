@@ -1,0 +1,25 @@
+# Store text files with LF in the repository and check them out with LF on every OS,
+# so scripts behave the same on Windows, in Linux CI and inside Docker images.
+* text=auto eol=lf
+
+# Windows batch scripts need CRLF.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Shell scripts must keep LF: a CRLF line ending after the shebang breaks them on Linux.
+mvnw text eol=lf
+*.sh text eol=lf
+
+# Binary files: never normalize line endings or diff as text.
+*.jar   binary
+*.zip   binary
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.webp  binary
+*.pdf   binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary

@@ -1,0 +1,46 @@
+# ---- Build output ----
+target/
+build/
+out/
+!**/src/main/**/target/
+!**/src/test/**/target/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+# The wrapper runs in script-only mode; never commit a wrapper jar.
+.mvn/wrapper/maven-wrapper.jar
+
+# ---- IDEs ----
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.classpath
+.project
+.settings/
+.factorypath
+.apt_generated/
+.springBeans
+.sts4-cache/
+/nbproject/private/
+/nbbuild/
+/nbdist/
+
+# ---- Frontend (Phase 4) ----
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# ---- Environment files and secrets ----
+.env
+.env.*
+!.env.example
+
+# ---- Logs and OS files ----
+*.log
+logs/
+.DS_Store
+Thumbs.db
+desktop.ini
