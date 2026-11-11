@@ -40,6 +40,8 @@
         <!-- Empty default so that @{argLine} below still resolves when no other plugin
              (for example JaCoCo, later) contributes JVM arguments. -->
         <argLine/>
+        <!-- Time zone of the test JVMs: deliberately not UTC, and with daylight saving time. -->
+        <test.timezone.arg>-Duser.timezone=America/New_York</test.timezone.arg>
     </properties>
 
     <dependencies>
@@ -174,19 +176,21 @@
             <!-- Unit and slice tests (*Test) run in the test phase via Surefire.
                  Integration tests (*IT) run in the integration-test phase via Failsafe.
                  Both load Mockito as a Java agent at JVM startup instead of letting it
-                 self-attach at runtime, which current JDKs warn about and future JDKs block. -->
+                 self-attach at runtime, which current JDKs warn about and future JDKs block.
+                 Test JVMs run in a fixed, non-UTC time zone, so time-zone bugs surface on every
+                 machine, including UTC build servers where a zero offset would hide them. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
-                    <argLine>@{argLine} -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                    <argLine>@{argLine} -javaagent:${org.mockito:mockito-core:jar} ${test.timezone.arg}</argLine>
                 </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
                 <configuration>
-                    <argLine>@{argLine} -javaagent:${org.mockito:mockito-core:jar}</argLine>
+                    <argLine>@{argLine} -javaagent:${org.mockito:mockito-core:jar} ${test.timezone.arg}</argLine>
                 </configuration>
                 <executions>
                     <execution>

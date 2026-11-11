@@ -14,7 +14,12 @@ import org.springframework.dao.DataAccessException;
  */
 public record PostgresError(String sqlState, String constraint, String column) {
 
+    /** Raised by triggers that guard an integrity rule no declarative constraint can express. */
+    public static final String INTEGRITY_CONSTRAINT_VIOLATION = "23000";
+    /** Deleting a row that an {@code ON DELETE RESTRICT} foreign key still refers to. */
+    public static final String RESTRICT_VIOLATION = "23001";
     public static final String NOT_NULL_VIOLATION = "23502";
+    public static final String FOREIGN_KEY_VIOLATION = "23503";
     public static final String UNIQUE_VIOLATION = "23505";
     public static final String CHECK_VIOLATION = "23514";
     public static final String INSUFFICIENT_PRIVILEGE = "42501";

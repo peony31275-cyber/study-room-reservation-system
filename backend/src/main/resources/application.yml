@@ -17,12 +17,11 @@ spring:
     open-in-view: false          # no lazy loading outside service-layer transactions
     hibernate:
       ddl-auto: validate         # Flyway owns the schema; Hibernate only checks its mappings
-    properties:
-      hibernate:
-        jdbc:
-          time_zone: UTC
     # No hibernate.dialect on purpose: Hibernate detects PostgreSQL and its version from the
     # JDBC connection.
+    # No hibernate.jdbc.time_zone on purpose either: Instant fields are already stored as UTC
+    # instants (timestamptz), and that setting would shift LocalTime values such as room opening
+    # hours by the JVM's UTC offset.
 
   flyway:
     enabled: true

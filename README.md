@@ -9,9 +9,10 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–3 are complete: the project
-> skeleton, the local PostgreSQL database, and the persistence layer with the user accounts table.
-> Items marked *planned* below don't exist yet. See the [roadmap](#roadmap).
+> **Status: early development (Phase 1, foundation).** Steps 1–4 are complete: the project
+> skeleton, the local PostgreSQL database, the persistence layer, and the schema for user accounts,
+> rooms, seats and amenities. Items marked *planned* below don't exist yet. See the
+> [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -117,12 +118,18 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 
 | Test class | Verifies |
 |---|---|
-| `UserTest` | The `User` entity's own rules: email normalization and required fields |
+| `UserTest`, `RoomTest`, `SeatTest` | The entities' own rules: normalization, required fields, opening hours, amenities |
 | `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps |
-| `AppUserTableIT` | The table's columns and constraints, exercised with plain SQL that bypasses Java |
-| `DatabaseMigrationIT` | Flyway history and Hibernate schema validation |
+| `RoomRepositoryIT` | Saving and finding rooms, unique codes, amenities, timestamps, version increments, wall-clock opening hours |
+| `SeatRepositoryIT` | Seats per room, unique labels, active-seat counts (capacity), lazy room loading, delete restrictions |
+| `RoomOptimisticLockingIT` | Stale concurrent updates rejected, across real committed transactions |
+| `AppUserTableIT`, `RoomTablesIT` | Columns, constraints, indexes and triggers, exercised with plain SQL that bypasses Java |
+| `DatabaseMigrationIT` | Flyway history (V1 unchanged), schema built from empty, Hibernate schema validation |
 | `DatabaseRoleIT` | The application-role script, and every migration run as that non-superuser role |
 | `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI and Swagger UI |
+
+The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
+conversion shows up on every machine, including UTC build servers.
 
 ## Local database (PostgreSQL 18)
 
@@ -213,9 +220,18 @@ When the script runs:
 ### Inspecting the schema
 
 ```powershell
+# Tables, and the structure of each one (columns, constraints, indexes, triggers)
 docker compose exec postgres psql -U studyroom -d studyroom -c "\dt"
 docker compose exec postgres psql -U studyroom -d studyroom -c "\d app_user"
+docker compose exec postgres psql -U studyroom -d studyroom -c "\d room"
+docker compose exec postgres psql -U studyroom -d studyroom -c "\d seat"
+docker compose exec postgres psql -U studyroom -d studyroom -c "\d room_amenity"
+
+# Applied migrations
 docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT version, description, installed_by, installed_on, success FROM flyway_schema_history ORDER BY installed_rank;"
+
+# Rooms with their capacity (number of active seats)
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r.name, count(s.id) FILTER (WHERE s.active) AS capacity FROM room r LEFT JOIN seat s ON s.room_id = r.id GROUP BY r.id ORDER BY r.code;"
 ```
 
 ### Troubleshooting
@@ -244,6 +260,7 @@ Migrations live in [`backend/src/main/resources/db/migration`](backend/src/main/
 | Version | File | Creates |
 |---|---|---|
 | 1 | `V1__create_app_user.sql` | `app_user`: student and administrator accounts |
+| 2 | `V2__create_room_and_seat.sql` | `room`, `seat`, `room_amenity`, and the trigger that keeps seats in their room |
 
 **When they run:**
 
@@ -271,6 +288,34 @@ Migrations live in [`backend/src/main/resources/db/migration`](backend/src/main/
   belongs in `infra/postgres/initdb/`.
 - `flyway clean`, which drops everything, is disabled.
 
+## Data model
+
+```text
+app_user                                   (accounts; reservations will refer to them in Phase 2)
+
+room 1 ──< seat            seat.room_id → room.id, ON DELETE RESTRICT; label unique per room
+room 1 ──< room_amenity    PRIMARY KEY (room_id, amenity); room_id → room.id, ON DELETE RESTRICT
+```
+
+- **The database enforces every rule itself, independently of Java:**
+  - unique, normalized room codes (`L2-Q03`) and seat labels (`B12`, unique within a room)
+  - room types `QUIET`/`GROUP`/`COMPUTER`; amenities `WHITEBOARD`/`PROJECTOR`/`DISPLAY_SCREEN`/`MONITOR`
+  - opening hours within one day (`closes_at > opens_at`)
+  - required columns
+  - a seat can never move to another room (enforced by a trigger)
+- **Capacity isn't stored.** It's the number of the room's *active* seats, counted when needed, so
+  it can't drift.
+- **Nothing with history is deleted.** Rooms and seats are deactivated. PostgreSQL refuses to
+  delete a room that still has seats or amenities.
+- **Optimistic locking.** `room` and `seat` have a `version` column. Every update increments it,
+  and an update based on a stale copy fails instead of silently overwriting newer data.
+- **Indexes.** Only one exists beyond those of the primary keys and unique constraints:
+  `seat_active_room_idx` (partial, active seats only), for capacity counts and, later, availability
+  queries. Lookups of a room's seats or amenities use the existing `(room_id, …)` indexes, so no
+  separate foreign-key indexes are needed.
+
+See [docs/architecture.md](docs/architecture.md#6-data-model) for the full design.
+
 ## Project layout
 
 ```text
@@ -280,7 +325,7 @@ Migrations live in [`backend/src/main/resources/db/migration`](backend/src/main/
 │       ├── main/java/com/studyroom/
 │       │   ├── auth/            registration and login (planned)
 │       │   ├── user/            accounts: User entity, Role, UserRepository
-│       │   ├── room/            rooms, seats, amenities (planned)
+│       │   ├── room/            Room, Seat, RoomType, Amenity, RoomRepository, SeatRepository
 │       │   ├── reservation/     reservations and their lifecycle (planned)
 │       │   ├── availability/    availability queries and caching (planned)
 │       │   ├── security/        Spring Security and JWT (planned)
@@ -326,7 +371,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 1: project skeleton, health endpoint, OpenAPI/Swagger UI, smoke test
   - [x] Step 2: PostgreSQL via Docker Compose
   - [x] Step 3: persistence foundation (JPA, Flyway, Testcontainers) and the users table
-  - [ ] Step 4: rooms and seats schema
+  - [x] Step 4: rooms and seats schema
   - [ ] Step 5: error handling (RFC 9457 problem details)
   - [ ] Step 6: JWT security, login and `/users/me`
   - [ ] Step 7: student registration
