@@ -9,9 +9,9 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–2 are complete: the project
-> skeleton and the local PostgreSQL database. Items marked *planned* below don't exist yet. See
-> the [roadmap](#roadmap).
+> **Status: early development (Phase 1, foundation).** Steps 1–3 are complete: the project
+> skeleton, the local PostgreSQL database, and the persistence layer with the user accounts table.
+> Items marked *planned* below don't exist yet. See the [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -19,15 +19,14 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 |---|---|
 | Language | Java 21 (LTS) |
 | Framework | Spring Boot 4.1 (Spring Framework 7, Spring MVC) |
+| Persistence | Spring Data JPA / Hibernate 7, Flyway migrations, HikariCP |
+| Database | PostgreSQL 18 via Docker Compose (local development) |
 | API documentation | springdoc-openapi 3 (OpenAPI 3.1, Swagger UI) |
 | Operations | Spring Boot Actuator (health, liveness and readiness probes) |
 | Build | Maven, via the Maven Wrapper |
-| Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test |
-| Database | PostgreSQL 18 via Docker Compose (local development) |
-| Persistence *(planned)* | Flyway migrations, Spring Data JPA / Hibernate |
+| Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test, Testcontainers (real PostgreSQL 18) |
 | Security *(planned)* | Spring Security with stateless JWT; `STUDENT` and `ADMIN` roles |
 | Cache *(planned)* | Redis 8, cache-aside, never authoritative |
-| Integration testing *(planned)* | Testcontainers (real PostgreSQL and Redis) |
 | Frontend *(planned)* | React, TypeScript, Vite |
 | CI *(planned)* | GitHub Actions |
 
@@ -39,42 +38,95 @@ is allowed. Concurrency behavior is proven with integration tests against a real
   with a clear message on older JDKs.
 - **No Maven installation needed.** The Maven Wrapper downloads a pinned Maven version and
   verifies its SHA-256 checksum.
-- **Docker Desktop** (WSL 2 backend on Windows), running. It hosts the local PostgreSQL database,
-  and the integration tests will need it from Step 3 for Testcontainers.
+- **Docker Desktop** (WSL 2 backend on Windows), running. It hosts the local database and the
+  throwaway databases the integration tests use.
 
-### Build and test
+### Quick start (Windows PowerShell)
 
-Run these from the `backend/` directory:
+```powershell
+# From the repository root: local settings and the database
+Copy-Item .env.example .env
+docker compose up -d --wait
 
-```bash
-./mvnw verify        # macOS, Linux, Git Bash
-mvnw.cmd verify      # Windows (cmd or PowerShell)
+# Then the backend, with the development profile
+cd backend
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
 ```
 
-`verify` compiles the code, runs unit tests (`*Test`, via Surefire) and integration tests (`*IT`,
-via Failsafe), and packages the application.
+On first start, Flyway creates the schema in the local database. Then open
+<http://localhost:8080/actuator/health> (expect `{"status":"UP"}`) or
+<http://localhost:8080/swagger-ui.html>. Stop the backend with Ctrl+C.
 
-### Run
+The quotes around `-Dspring-boot.run.profiles=dev` matter in PowerShell, which otherwise splits
+the argument at the dots. In bash, use `./mvnw` and no quotes are needed.
 
-```bash
-./mvnw spring-boot:run                                    # mvnw.cmd on Windows
-# or run the packaged jar after a build:
-java -jar target/study-room-reservation-0.1.0-SNAPSHOT.jar
+## Running the backend
+
+The `dev` profile ([`application-dev.yml`](backend/src/main/resources/application-dev.yml))
+connects to the local PostgreSQL from `docker-compose.yml`. Start the database first, then run one
+of these from `backend/`:
+
+```powershell
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
+# or, after a build, the packaged jar:
+java -jar target\study-room-reservation-0.1.0-SNAPSHOT.jar --spring.profiles.active=dev
 ```
 
-The app listens on port 8080; set `SERVER_PORT` to change it. Stop it with Ctrl+C.
+**Credentials come from environment variables.** For convenience, the `dev` profile also reads
+them from the repository's `.env`, the same file Docker Compose uses. It finds that file as
+`../.env`, so start the backend from `backend/`. Variables set in your shell (for example
+`$env:STUDYROOM_DB_PASSWORD = "..."`) take precedence over the file.
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `POSTGRES_DB` | Compose, `dev` profile | Database name (`studyroom`) |
+| `POSTGRES_PORT` | Compose, `dev` profile | Host port of the database (`5432`) |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD` | Compose | Bootstrap superuser, for maintenance through `psql` only |
+| `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
+
+- **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
+  Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
+  `SPRING_DATASOURCE_PASSWORD` instead.
+- **Passwords are never logged.** Only the JDBC URL appears in the logs, and it holds no credentials.
+
+The app listens on port 8080; set `SERVER_PORT` to change it.
 
 | URL | What it serves |
 |---|---|
-| <http://localhost:8080/actuator/health> | Health status: `{"status":"UP"}` |
+| <http://localhost:8080/actuator/health> | Health status: `{"status":"UP"}`, which includes the database check |
 | <http://localhost:8080/actuator/health/liveness>, `/readiness` | Liveness and readiness probes |
 | <http://localhost:8080/swagger-ui.html> | Swagger UI (interactive API docs) |
 | <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON) |
 
+## Building and testing
+
+Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
+
+| Command | What runs | Needs Docker |
+|---|---|---|
+| `.\mvnw.cmd test` | Unit tests only (`*Test`, via Surefire) | No |
+| `.\mvnw.cmd verify` | Unit tests, then integration tests (`*IT`, via Failsafe), then packaging | Yes |
+| `.\mvnw.cmd verify "-Dit.test=UserRepositoryIT"` | All unit tests and a single integration test class | Yes |
+
+- **Integration tests never touch your local database.** Each test context starts a throwaway
+  PostgreSQL 18.6 container (the same image as `docker-compose.yml`), lets Flyway migrate it and
+  Hibernate validate it, and removes the container afterwards. JPA tests roll back after each test,
+  so runs are repeatable.
+- **There's no in-memory database (H2) anywhere.** PostgreSQL-specific behavior is always tested
+  against PostgreSQL.
+
+| Test class | Verifies |
+|---|---|
+| `UserTest` | The `User` entity's own rules: email normalization and required fields |
+| `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps |
+| `AppUserTableIT` | The table's columns and constraints, exercised with plain SQL that bypasses Java |
+| `DatabaseMigrationIT` | Flyway history and Hibernate schema validation |
+| `DatabaseRoleIT` | The application-role script, and every migration run as that non-superuser role |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI and Swagger UI |
+
 ## Local database (PostgreSQL 18)
 
-PostgreSQL runs in a Docker container defined in [`docker-compose.yml`](docker-compose.yml). The
-backend starts using it in Phase 1, Step 3.
+PostgreSQL runs in a Docker container defined in [`docker-compose.yml`](docker-compose.yml).
 
 **Docker Desktop must be running before you start the database.** If `docker info` prints an error,
 start Docker Desktop and wait until it says the engine is running.
@@ -120,49 +172,131 @@ restarts and container recreation.
 | Host | `localhost`, published on `127.0.0.1` only, so other machines can't connect |
 | Port | `5432` (`POSTGRES_PORT` in `.env`) |
 | Database | `studyroom` (`POSTGRES_DB`) |
-| User | `studyroom` (`POSTGRES_USER`) |
-| Password | The value of `POSTGRES_PASSWORD` in `.env` |
+| Application user (what the backend uses) | `studyroom_app` (`STUDYROOM_DB_USERNAME`), password `STUDYROOM_DB_PASSWORD` |
+| Maintenance user (superuser) | `studyroom` (`POSTGRES_USER`), password `POSTGRES_PASSWORD` |
 | JDBC URL | `jdbc:postgresql://localhost:5432/studyroom` |
 
-- `psql` through `docker compose exec` runs inside the container and connects without a password.
-  Every connection through the published port (the backend, a GUI client) needs the password,
-  checked with SCRAM-SHA-256.
-- The database uses UTF-8 with PostgreSQL's built-in `C.UTF-8` locale, the UTC time zone, and data
-  checksums.
-- The `studyroom` user is the container's bootstrap superuser. That's acceptable for a local,
-  loopback-only database; shared and production environments should use a least-privilege
-  application role.
+- **`psql` through `docker compose exec`** runs inside the container and connects without a
+  password. Every connection through the published port (the backend, a GUI client) needs a
+  password, checked with SCRAM-SHA-256.
+- **Database settings:** UTF-8 with PostgreSQL's built-in `C.UTF-8` locale, the UTC time zone, and
+  data checksums.
+
+### The application role
+
+The backend connects as `studyroom_app`, a **non-superuser** role created by
+[`infra/postgres/initdb/10-create-app-role.sql`](infra/postgres/initdb/10-create-app-role.sql).
+
+- **What it can do:** connect to `studyroom`, create schemas and trusted extensions there, and
+  create tables in `public`. That's exactly what the app and Flyway need.
+- **What it can't do:** create roles or databases, read password hashes, or bypass row security.
+- **Who else can connect:** nobody but superusers. PUBLIC's default CONNECT privilege is revoked.
+
+When the script runs:
+
+- **New (empty) volume:** automatically, during the database's first initialization.
+- **Existing volume:** run it once yourself. That covers a volume created before this role
+  existed, and any time you change `STUDYROOM_DB_PASSWORD`. Check that `.env` has the
+  `STUDYROOM_DB_*` variables from `.env.example`, then:
+
+  ```powershell
+  docker compose up -d --wait   # recreates the container if its configuration changed; data is kept
+  docker compose exec postgres psql -v ON_ERROR_STOP=1 -U studyroom -d studyroom -f /docker-entrypoint-initdb.d/10-create-app-role.sql
+  ```
+
+  The script is idempotent, so running it again is harmless.
+
+> **Production** should separate the two jobs this role does in development. A migration role owns
+> the schema and runs Flyway. The runtime role only reads and writes data
+> (`SELECT`/`INSERT`/`UPDATE`/`DELETE`) and can't change the schema.
+
+### Inspecting the schema
+
+```powershell
+docker compose exec postgres psql -U studyroom -d studyroom -c "\dt"
+docker compose exec postgres psql -U studyroom -d studyroom -c "\d app_user"
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT version, description, installed_by, installed_on, success FROM flyway_schema_history ORDER BY installed_rank;"
+```
 
 ### Troubleshooting
 
 | Symptom | What to do |
 |---|---|
 | `docker` commands fail with `error during connect` (often mentioning `dockerDesktopLinuxEngine`) | Docker Desktop isn't running. Start it and retry once `docker info` succeeds. |
-| `required variable POSTGRES_... is missing a value` | `.env` is missing. Run `Copy-Item .env.example .env`. |
+| `required variable ... is missing a value` | `.env` is missing, or lacks a variable that `.env.example` has. Copy the template or add the variable. |
 | Port 5432 is "already allocated" or "not available" | Another program is using it. Find it with `Get-NetTCPConnection -LocalPort 5432 -State Listen`, then stop that program or set `POSTGRES_PORT=5433` in `.env`. |
 | The container stays `starting` or turns `unhealthy` | Check `docker compose logs postgres` and `docker inspect --format '{{json .State.Health}}' studyroom-postgres`. |
-| A changed `POSTGRES_PASSWORD` in `.env` has no effect | These values apply only when the volume is first initialized. Change the password in place with `docker compose exec postgres psql -U studyroom -d studyroom -c "ALTER ROLE studyroom PASSWORD 'new-password';"`, then update `.env` to match. |
-| You want to start over with an empty database (**deletes all data**) | `docker compose down -v`, then `docker compose up -d --wait` |
+| The backend fails with `Could not resolve placeholder 'STUDYROOM_DB_USERNAME'` | `.env` lacks the application-role variables, or the backend wasn't started from `backend/`. |
+| `password authentication failed for user "studyroom_app"` | The role doesn't exist yet, or its password changed. Run the role script (see [The application role](#the-application-role)). |
+| `Validate failed ... checksum mismatch` at startup | An already-applied migration file was edited. Restore it and put the change in a new migration. |
+| `verify` fails with `Could not find a valid Docker environment` | Docker Desktop isn't running. The integration tests need it. |
+| In Git Bash, `-f /docker-entrypoint-initdb.d/...` reports "No such file" | Git Bash rewrites Unix-style paths. Prefix the command with `MSYS_NO_PATHCONV=1`, or use PowerShell. |
+| A changed `POSTGRES_PASSWORD` in `.env` has no effect | It applies only when the volume is first initialized. Change it in place with `docker compose exec postgres psql -U studyroom -d studyroom -c "ALTER ROLE studyroom PASSWORD 'new-password';"`, then update `.env` to match. |
+| You want to start over with an empty database (**deletes all data**) | `docker compose down -v`, then `docker compose up -d --wait`. The role script runs again automatically. |
+
+## Database migrations (Flyway)
+
+Flyway owns the schema. Hibernate runs with `ddl-auto=validate`: it checks its mappings against
+the schema and refuses to start on a mismatch, but never creates or changes tables.
+
+Migrations live in [`backend/src/main/resources/db/migration`](backend/src/main/resources/db/migration):
+
+| Version | File | Creates |
+|---|---|---|
+| 1 | `V1__create_app_user.sql` | `app_user`: student and administrator accounts |
+
+**When they run:**
+
+- **Local database:** at startup with the `dev` profile, as `studyroom_app`. Applied migrations are
+  recorded in `flyway_schema_history`. A later start reports "Schema is up to date".
+- **Tests:** on every throwaway test container. `DatabaseRoleIT` also runs them as the
+  non-superuser application role.
+
+**To add a migration:**
+
+1. Create `V<next number>__<what_it_does>.sql` in that folder, for example
+   `V2__create_room_and_seat.sql`. Note the two underscores.
+2. Write plain PostgreSQL SQL. Give constraints explicit names; error handling and tests refer to
+   them.
+3. Add or update the JPA entities to match. Hibernate validation catches any drift.
+4. Run `.\mvnw.cmd verify`. Every integration test applies all migrations to a fresh PostgreSQL 18
+   database, including once as the non-superuser role.
+5. Start the backend with the `dev` profile to apply the migration to your local database.
+
+**Rules:**
+
+- Never edit, rename or delete a migration once it has been applied anywhere. Flyway checks
+  checksums and refuses to start. Fix mistakes with a new migration.
+- Migrations must work as the non-superuser application role. Superuser-only setup, such as roles,
+  belongs in `infra/postgres/initdb/`.
+- `flyway clean`, which drops everything, is disabled.
 
 ## Project layout
 
 ```text
 .
-├── backend/                Spring Boot application (Maven)
-│   └── src/main/java/com/studyroom/
-│       ├── auth/           registration and login (planned)
-│       ├── user/           student and administrator accounts (planned)
-│       ├── room/           rooms, seats, amenities (planned)
-│       ├── reservation/    reservations and their lifecycle (planned)
-│       ├── availability/   availability queries and caching (planned)
-│       ├── security/       Spring Security and JWT (planned)
-│       ├── common/         error handling, shared web types (planned)
-│       └── config/         application-wide configuration
-├── frontend/               React + TypeScript app (Phase 4)
-├── benchmarks/             load tests and recorded results (Phase 3)
-├── docs/                   architecture and decision records
-├── docker-compose.yml      local PostgreSQL 18
-└── .env.example            template for the git-ignored .env
+├── backend/                     Spring Boot application (Maven)
+│   └── src/
+│       ├── main/java/com/studyroom/
+│       │   ├── auth/            registration and login (planned)
+│       │   ├── user/            accounts: User entity, Role, UserRepository
+│       │   ├── room/            rooms, seats, amenities (planned)
+│       │   ├── reservation/     reservations and their lifecycle (planned)
+│       │   ├── availability/    availability queries and caching (planned)
+│       │   ├── security/        Spring Security and JWT (planned)
+│       │   ├── common/          shared building blocks (persistence base class; error handling planned)
+│       │   └── config/          clock, JPA auditing, OpenAPI
+│       ├── main/resources/
+│       │   ├── application.yml       shared settings (no credentials)
+│       │   ├── application-dev.yml   local development database
+│       │   └── db/migration/         Flyway migrations
+│       └── test/java/com/studyroom/  unit (*Test) and integration (*IT) tests; support/ helpers
+├── infra/postgres/initdb/       database init scripts (application role)
+├── frontend/                    React + TypeScript app (Phase 4)
+├── benchmarks/                  load tests and recorded results (Phase 3)
+├── docs/                        architecture and decision records
+├── docker-compose.yml           local PostgreSQL 18
+└── .env.example                 template for the git-ignored .env
 ```
 
 ## Architecture
@@ -178,6 +312,8 @@ controller → service → repository → entity. Key design points:
   it no longer takes part in the overlap constraints.
 - **Redis can't break correctness.** If the cache is stale or down, at worst a taken seat looks free,
   and the booking attempt then gets a clean HTTP 409.
+- **The database enforces its own rules.** For example, emails are stored lower-case and unique,
+  and roles are limited to `STUDENT` and `ADMIN`, whatever code writes to the table.
 - **Stateless JWT security, consistent RFC 9457 error responses, and injectable time**, so
   time-based rules are testable.
 
@@ -189,7 +325,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
 - [ ] **Phase 1, foundation:** database schema, authentication, basic REST APIs
   - [x] Step 1: project skeleton, health endpoint, OpenAPI/Swagger UI, smoke test
   - [x] Step 2: PostgreSQL via Docker Compose
-  - [ ] Step 3: persistence foundation (JPA, Flyway, Testcontainers) and the users table
+  - [x] Step 3: persistence foundation (JPA, Flyway, Testcontainers) and the users table
   - [ ] Step 4: rooms and seats schema
   - [ ] Step 5: error handling (RFC 9457 problem details)
   - [ ] Step 6: JWT security, login and `/users/me`

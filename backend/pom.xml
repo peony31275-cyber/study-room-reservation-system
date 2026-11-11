@@ -61,11 +61,41 @@
             <version>${springdoc-openapi.version}</version>
         </dependency>
 
+        <!-- Persistence: Spring Data JPA (Hibernate, HikariCP), Flyway migrations, PostgreSQL driver.
+             All versions come from Spring Boot's dependency management. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
         <!-- Boot 4 pairs each starter with a test starter; together they bring in
              spring-boot-starter-test (JUnit Jupiter, AssertJ, Mockito, Spring Test). -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway-test</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -76,6 +106,23 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Integration tests run against real PostgreSQL in Docker (Testcontainers), never H2. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -98,8 +145,11 @@
                                     <version>[21,)</version>
                                     <message>This project must be built with JDK 21 or newer. Point JAVA_HOME at a JDK 21 installation.</message>
                                 </requireJavaVersion>
+                                <!-- 3.10+ for the "ignore transitive repositories" option in
+                                     .mvn/maven.config: artifacts come only from repositories this
+                                     build declares, never from ones a dependency's POM adds. -->
                                 <requireMavenVersion>
-                                    <version>[3.9,)</version>
+                                    <version>[3.10,)</version>
                                     <message>Build with the Maven Wrapper (./mvnw or mvnw.cmd), which downloads a supported Maven version.</message>
                                 </requireMavenVersion>
                             </rules>

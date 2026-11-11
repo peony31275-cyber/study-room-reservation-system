@@ -15,21 +15,28 @@ services:
     container_name: studyroom-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is not set. Copy .env.example to .env}
-      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is not set. Copy .env.example to .env}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set. Copy .env.example to .env}
+      # Bootstrap superuser and database, created on first initialization.
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set in .env (see .env.example)}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set in .env (see .env.example)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}
+      # Non-superuser role the backend connects as; created by infra/postgres/initdb/10-create-app-role.sql.
+      STUDYROOM_DB_USERNAME: ${STUDYROOM_DB_USERNAME:?STUDYROOM_DB_USERNAME must be set in .env (see .env.example)}
+      STUDYROOM_DB_PASSWORD: ${STUDYROOM_DB_PASSWORD:?STUDYROOM_DB_PASSWORD must be set in .env (see .env.example)}
       # UTF-8 with PostgreSQL's built-in C.UTF-8 locale (PostgreSQL 17+): deterministic sorting and
       # case mapping that don't depend on the container's C library. Applied only when the data
       # volume is first initialized.
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8 --locale-provider=builtin --builtin-locale=C.UTF-8"
     ports:
       # Published on the loopback interface only: reachable from this machine, not from the network.
-      - "127.0.0.1:${POSTGRES_PORT:?POSTGRES_PORT is not set. Copy .env.example to .env}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:?POSTGRES_PORT must be set in .env (see .env.example)}:5432"
     volumes:
       # PostgreSQL 18+ images keep data in /var/lib/postgresql/18/docker (PGDATA) and declare
       # /var/lib/postgresql as the volume, so the named volume must be mounted there. Mounting the
       # pre-18 path (/var/lib/postgresql/data) would leave the data in an anonymous volume.
       - postgres-data:/var/lib/postgresql
+      # Scripts the image runs once, when it initializes an empty data volume (here: the
+      # application role). For an existing volume, run them manually; see README.md.
+      - ./infra/postgres/initdb:/docker-entrypoint-initdb.d:ro
     shm_size: 256mb          # Docker's 64 MB default is too small for parallel queries on larger data
     stop_grace_period: 30s   # time for a clean shutdown (the image stops PostgreSQL with SIGINT)
     healthcheck:

@@ -1,0 +1,15 @@
+# Development profile: connects to the local PostgreSQL started with docker-compose.yml.
+# Start it from the backend directory (Windows PowerShell):
+#   .\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
+#
+# Credentials come from environment variables. For convenience, this profile also reads them from
+# the repository's git-ignored .env file, the same one Docker Compose uses. Variables set in the
+# environment take precedence over values from the file.
+
+spring:
+  config:
+    import: optional:file:../.env[.properties]
+  datasource:
+    url: jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/${POSTGRES_DB:studyroom}?ApplicationName=study-room-reservation
+    username: ${STUDYROOM_DB_USERNAME}
+    password: ${STUDYROOM_DB_PASSWORD}

@@ -1,9 +1,9 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–2 (the
-project skeleton and the local PostgreSQL database) are implemented; everything else described here
-is planned.
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–3 are
+implemented: the project skeleton, the local PostgreSQL database, and the persistence layer with
+the `app_user` table. Everything else described here is planned.
 
 ## Contents
 
@@ -78,13 +78,13 @@ students and realistic sample reservations.
 | Module | Responsibility | Phase |
 |---|---|---|
 | `auth` | Registration, login, issuing JWT access tokens | 1 |
-| `user` | Student and administrator accounts | 1 |
+| `user` | Student and administrator accounts: `User` entity, `Role`, `UserRepository` (Step 3) | 1 |
 | `room` | Rooms, seats and amenities: browsing for students, management for admins | 1 |
 | `reservation` | Booking, cancellation, check-in, no-show detection, completion; admin reservation management | 2–3 |
 | `availability` | Availability queries (Phase 2) and cache-aside caching (Phase 3) | 2–3 |
 | `security` | Spring Security configuration, JWT validation, access rules | 1 |
-| `common` | Error handling (RFC 9457), shared web types | 1 |
-| `config` | Application-wide configuration (OpenAPI metadata, clock, and so on) | 1 |
+| `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types | 1 |
+| `config` | Application-wide configuration: `Clock`, JPA auditing, OpenAPI metadata | 1 |
 
 **Layering rules**
 
@@ -95,6 +95,7 @@ students and realistic sample reservations.
 - Services own transactions and return DTOs. `spring.jpa.open-in-view` is disabled, so lazy
   loading can't leak into the web layer.
 - Modules call each other only through services, never through another module's repositories.
+  Repositories are package-private, so the compiler enforces this.
 - Admin endpoints live in the module they administer (for example `AdminRoomController` in `room`)
   and are guarded by role.
 - There's no Lombok or MapStruct. Records and explicit mapping keep the code obvious.
@@ -105,14 +106,14 @@ students and realistic sample reservations.
 |---|---|---|
 | Runtime | Java 21 (LTS) | The build requires JDK 21+ and compiles with `--release 21` |
 | Framework | Spring Boot 4.1.2 | Spring Framework 7.0, Spring MVC, Jackson 3 |
-| Build | Maven 3.10.0 via Maven Wrapper 3.3.4 | The wrapper verifies the Maven download's pinned SHA-256 |
+| Build | Maven 3.10.0 via Maven Wrapper 3.3.4 | The wrapper verifies the Maven download's pinned SHA-256. `.mvn/maven.config` sets `--ignore-transitive-repositories`, so artifacts come only from repositories this build declares (Maven Central), never from ones a dependency's POM adds. |
 | API docs | springdoc-openapi 3.2.0 | OpenAPI 3.1 and Swagger UI. Its swagger-core library still uses Jackson 2 internally, alongside Spring's Jackson 3; the two use separate packages. |
 | Operations | Spring Boot Actuator | Only `health` is exposed, plus liveness and readiness probes |
 | Testing | JUnit Jupiter 6, AssertJ, Mockito 5, Spring Boot Test | JUnit 6 succeeds JUnit 5 and keeps the same Jupiter API |
-| Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). The same image tag will run in Testcontainers and CI. |
-| Persistence *(Phase 1, Step 3+)* | Flyway, Spring Data JPA, Hibernate 7 | |
+| Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). Testcontainers uses the same image tag, and CI will too. |
+| Persistence | Spring Data JPA 4.1, Hibernate 7.4, Flyway 12.4, HikariCP 7, PostgreSQL JDBC 42.7 | All versions from Spring Boot's dependency management (Step 3) |
 | Security *(Phase 1, Step 6+)* | Spring Security; HS256 JWTs via its built-in resource-server support | No hand-written token filter |
-| Integration tests | Testcontainers 2 | Real PostgreSQL and Redis; no H2 |
+| Integration tests | Testcontainers 2.0.5 | Real PostgreSQL 18.6 (Step 3); Redis joins in Phase 3. No H2. |
 | Cache *(Phase 3)* | Redis 8, Spring Data Redis (Lettuce) | |
 | Load testing *(Phase 3)* | k6 | |
 | Frontend *(Phase 4)* | React, TypeScript, Vite | |
@@ -145,10 +146,25 @@ runs a single PostgreSQL service:
   initialization has finished.
 - **Configuration.** Values come from a git-ignored `.env` (template: `.env.example`). Every
   variable is required, so a missing file fails fast instead of starting with hidden defaults.
+- **Application role (Step 3).** The backend connects as `studyroom_app`, a non-superuser role
+  created by [`infra/postgres/initdb/10-create-app-role.sql`](../infra/postgres/initdb/10-create-app-role.sql).
+  The script is mounted at `/docker-entrypoint-initdb.d`, so it runs automatically on an empty
+  volume. It's idempotent, so it can be re-run by hand on an existing volume. It takes the role
+  name and password from the container's environment, so the file holds no credentials.
+  - **Has:** `LOGIN`; `CONNECT` and `CREATE` on the database (`CREATE` covers schemas and trusted
+    extensions such as `btree_gist`, needed in Phase 2); `USAGE` and `CREATE` on schema `public`.
+    It therefore owns the tables Flyway creates.
+  - **Lacks:** superuser, `CREATEDB`, `CREATEROLE`, replication and `BYPASSRLS`.
+  - **Others:** PUBLIC's default `CONNECT` and `TEMPORARY` on the database are revoked.
+  - **Production** should split this role in two. A migration role owns the schema and runs Flyway.
+    A runtime role gets only `CONNECT`, schema `USAGE`, `SELECT`/`INSERT`/`UPDATE`/`DELETE` and
+    sequence `USAGE` (via `ALTER DEFAULT PRIVILEGES`), so the running application can't change the
+    schema.
 
 ## 6. Data model
 
-Phase 1 creates `app_user`, `room`, `room_amenity` and `seat`. Phase 2 adds `reservation`.
+Phase 1 creates `app_user` (implemented in Step 3, migration `V1__create_app_user.sql`), `room`,
+`room_amenity` and `seat`. Phase 2 adds `reservation`.
 
 ```text
 app_user  1 --- N  reservation    via reservation.user_id
@@ -159,14 +175,17 @@ app_user  1 --- N  reservation    via reservation.cancelled_by (nullable: owner 
 ```
 
 ```text
-app_user
-  id                       bigint identity PK
-  email                    varchar(254)  NOT NULL UNIQUE; CHECK email = lower(email)
-  password_hash            varchar(255)  NOT NULL        BCrypt
-  full_name                varchar(100)  NOT NULL
-  role                     varchar(16)   NOT NULL        CHECK: STUDENT | ADMIN
+app_user                                                 (implemented: V1)
+  id                       bigint        GENERATED BY DEFAULT AS IDENTITY, PK app_user_pkey
+  email                    varchar(254)  NOT NULL        UNIQUE app_user_email_unique;
+                                                         CHECK app_user_email_lowercase (email = lower(email));
+                                                         CHECK app_user_email_format (one "@", no whitespace)
+  password_hash            varchar(255)  NOT NULL        CHECK app_user_password_hash_not_blank
+  full_name                varchar(100)  NOT NULL        CHECK app_user_full_name_not_blank
+  role                     varchar(16)   NOT NULL        CHECK app_user_role_valid: STUDENT | ADMIN
   enabled                  boolean       NOT NULL        default true
-  created_at, updated_at   timestamptz   NOT NULL
+  created_at, updated_at   timestamptz   NOT NULL        no default: set from the application Clock;
+                                                         CHECK app_user_updated_not_before_created
 
 room
   id                       bigint identity PK
@@ -239,6 +258,44 @@ ALTER TABLE reservation ADD CONSTRAINT reservation_user_no_overlap
   roles. A join table would only pay off for multiple roles or fine-grained permissions.
 - **`bigint` identity keys.** They're compact and fast in B-tree and GiST indexes. Authorization
   checks, not hard-to-guess IDs, prevent enumeration.
+- **Case-insensitive email uniqueness without a functional index.** Only lower-case emails can be
+  stored, so a plain `UNIQUE (email)` already rejects every case variant.
+- **Audit timestamps have no database default.** The application sets them. A write path that
+  forgets them fails loudly on `NOT NULL` instead of silently using the database server's clock.
+
+### 6.1 Persistence layer (implemented in Step 3)
+
+- **Flyway owns the schema.** Versioned migrations live in `backend/src/main/resources/db/migration`.
+  An applied migration is never edited; changes go in a new migration. `flyway clean` is disabled.
+  Every migration must run as the non-superuser application role, and `DatabaseRoleIT` checks
+  exactly that.
+- **Hibernate only validates.** With `spring.jpa.hibernate.ddl-auto=validate`, Hibernate compares its
+  mappings with the migrated schema at startup and refuses to start on a mismatch. It never creates
+  or alters tables. The dialect isn't configured: Hibernate detects PostgreSQL and its version from
+  the JDBC connection.
+- **`spring.jpa.open-in-view=false`.** No lazy loading outside service transactions.
+- **Connection pool.** HikariCP, named `studyroom-db`: at most 10 connections, and a 5-second wait
+  for a free one before failing. The JDBC URL carries `ApplicationName`, so connections are
+  identifiable in `pg_stat_activity`.
+- **`User` entity** (`com.studyroom.user`, table `app_user`):
+  - It normalizes emails itself (trimmed, lower-cased with `Locale.ROOT`) through
+    `User.normalizeEmail`, and rejects blank values and a missing role.
+  - `Role` is a Java enum stored by name (`@Enumerated(STRING)`).
+  - The password hash has no public getter (package-private accessor only) and is left out of
+    `toString()`, as is the email.
+  - API responses will be DTOs, never entities.
+- **`UserRepository`.** A package-private Spring Data JPA repository: `save`/`findById` (inherited),
+  plus `findByEmail` and `existsByEmail`, which expect an already-normalized email. Other modules
+  will reach accounts through a user service, not the repository.
+- **Audit timestamps.** Spring Data JPA auditing (`@CreatedDate` / `@LastModifiedDate` on the
+  `AuditableEntity` mapped superclass) takes "now" from the injected `Clock` through a
+  `DateTimeProvider`. Values are truncated to microseconds, the precision of `timestamptz`, so the
+  in-memory value equals the stored one. `created_at` is never updated.
+- **Configuration and credentials.** Shared settings live in `application.yml`, which holds no
+  credentials. The `dev` profile builds the JDBC URL for `localhost` and reads
+  `STUDYROOM_DB_USERNAME` / `STUDYROOM_DB_PASSWORD` from the environment. It falls back to the
+  repository's git-ignored `.env`, imported with `spring.config.import`. Without a profile the
+  application has no datasource and refuses to start.
 
 ## 7. Reservation correctness and concurrency control
 
@@ -396,14 +453,27 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 
 | Level | Tooling | Runs in | Examples |
 |---|---|---|---|
-| Unit | JUnit Jupiter, Mockito, AssertJ | Surefire (`*Test`) | Booking rules with a fixed `Clock` |
+| Unit | JUnit Jupiter, Mockito, AssertJ | Surefire (`*Test`) | `UserTest` **(implemented)**; booking rules with a fixed `Clock` |
 | Web slice | `@WebMvcTest` | Surefire (`*Test`) | Validation, error mapping, access rules |
-| Integration | `@SpringBootTest` + Testcontainers | Failsafe (`*IT`) | Repositories against real PostgreSQL; full HTTP flows with JWTs |
+| JPA slice | `@PostgresJpaTest` (`@DataJpaTest` + Testcontainers) | Failsafe (`*IT`) | `UserRepositoryIT`, `AppUserTableIT`, `DatabaseMigrationIT` **(implemented)** |
+| Database role | Testcontainers + Flyway API, no Spring | Failsafe (`*IT`) | `DatabaseRoleIT`: the role script, and all migrations run as the non-superuser role **(implemented)** |
+| Integration | `@SpringBootTest` + Testcontainers | Failsafe (`*IT`) | Full HTTP flows with JWTs |
 | Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds |
-| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` | Failsafe (`*IT`) | Health, probes, OpenAPI document, Swagger UI **(implemented)** |
+| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers | Failsafe (`*IT`) | Health, probes, OpenAPI document, Swagger UI **(implemented)** |
 
 - **`./mvnw test`** runs only the fast unit and slice tests, with no Docker needed.
 - **`./mvnw verify`** runs everything.
+- **One PostgreSQL 18.6 container per Spring test context.** `TestcontainersConfiguration` declares
+  it as a `@ServiceConnection` bean, so Spring starts and stops it with the context. Every class
+  annotated `@PostgresJpaTest` has the same configuration, so they share one cached context and one
+  container. The container uses the same image and `initdb` settings as `docker-compose.yml`. Tests
+  never connect to the development database.
+- **Constraint tests make the SQL actually run.** JPA tests `saveAndFlush` inside the test
+  transaction, which is rolled back afterwards. Then they assert the PostgreSQL error itself: its
+  SQLSTATE and the violated constraint or column, read from the driver's `PSQLException`.
+  `AppUserTableIT` uses plain SQL, so the rules are proven independent of the Java code.
+- **Time is controlled.** JPA tests run on a `MutableClock`, so audit timestamps are exact and
+  advancing time is deterministic.
 - **Mockito is loaded as a Java agent** at JVM startup instead of self-attaching at runtime, which
   current JDKs warn about.
 
@@ -418,20 +488,23 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 ├── docs/
 │   ├── architecture.md                 this document
 │   └── adr/                            architecture decision records
+├── infra/postgres/initdb/              database init scripts: 10-create-app-role.sql (Step 3)
 ├── backend/
-│   ├── pom.xml  mvnw  mvnw.cmd  .mvn/wrapper/
+│   ├── pom.xml  mvnw  mvnw.cmd  .mvn/   (wrapper settings, maven.config)
 │   └── src/
 │       ├── main/java/com/studyroom/
 │       │   ├── StudyRoomApplication.java
 │       │   ├── auth/  user/  room/  reservation/  availability/
 │       │   ├── security/                Spring Security and JWT
-│       │   ├── config/                  application-wide configuration
-│       │   └── common/                  error handling, shared web types
+│       │   ├── config/                  Clock, JPA auditing, OpenAPI
+│       │   └── common/                  persistence base class; error handling, shared web types
 │       ├── main/resources/
-│       │   ├── application.yml          shared defaults; secrets only from the environment
-│       │   ├── db/migration/            Flyway migrations (from Phase 1, Step 3)
+│       │   ├── application.yml          shared defaults; no credentials
+│       │   ├── application-dev.yml      local development database
+│       │   ├── db/migration/            Flyway migrations (V1__create_app_user.sql, ...)
 │       │   └── db/seed/                 demo data, development profile only (Phase 1, Step 8)
-│       └── test/java/com/studyroom/     *Test = unit/slice, *IT = integration
+│       └── test/java/com/studyroom/     *Test = unit/slice, *IT = integration;
+│                                        support/ = Testcontainers config, test clock, helpers
 ├── frontend/                            (Phase 4) Vite + React + TypeScript
 └── benchmarks/                          (Phase 3) k6 scripts, data generator, results
 ```
@@ -451,7 +524,7 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 |---|---|---|
 | 1 | Repository and backend skeleton: build, health endpoint, OpenAPI/Swagger UI, smoke test | Done |
 | 2 | PostgreSQL via Docker Compose | Done |
-| 3 | Persistence foundation (JPA, Flyway, Testcontainers) and the users table | Planned |
+| 3 | Persistence foundation (JPA, Flyway, Testcontainers) and the users table | Done |
 | 4 | Rooms and seats schema | Planned |
 | 5 | Error handling (RFC 9457 problem details) | Planned |
 | 6 | JWT security: login and `/users/me` | Planned |
@@ -473,3 +546,5 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 | Line endings: CRLF breaks shell scripts in Linux containers and CI | `.gitattributes` enforces LF (CRLF only for `*.cmd`) |
 | Building on the wrong JDK | The Maven Enforcer fails the build with a clear message below JDK 21 |
 | Spring Boot 4 is newer than most published examples (modular starters, Jackson 3, Testcontainers 2, JUnit 6) | Follow Boot 4 conventions from the start; verify APIs against the actual jars |
+| Most tests connect as the container's superuser, so a migration needing superuser rights would pass the tests but fail in development | `DatabaseRoleIT` runs every migration as the non-superuser application role on a fresh database initialized by the real role script |
+| Hibernate logs every constraint violation at `WARN`/`ERROR`, even ones the application expects and turns into HTTP 409 | Acceptable in tests now. In Phase 2, where booking conflicts are routine, lower the `org.hibernate.orm.jdbc.error` logger for translated violations so alerts stay meaningful. |

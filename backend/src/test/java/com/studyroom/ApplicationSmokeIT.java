@@ -2,6 +2,7 @@ package com.studyroom;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.studyroom.support.TestcontainersConfiguration;
 import java.net.http.HttpClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -9,6 +10,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
@@ -17,8 +19,12 @@ import org.springframework.test.web.servlet.client.RestTestClient;
 /**
  * Boots the complete application on a random port and checks over real HTTP that the operational
  * endpoints and the API documentation are served.
+ *
+ * <p>The application now needs a database, so this test runs against a throwaway PostgreSQL
+ * container. Flyway migrates it and Hibernate validates the schema before any check runs.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Import(TestcontainersConfiguration.class)
 class ApplicationSmokeIT {
 
     @LocalServerPort
