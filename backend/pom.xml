@@ -85,6 +85,19 @@
             <artifactId>postgresql</artifactId>
         </dependency>
 
+        <!-- Security: Spring Security and its OAuth2 resource server, which validates the HS256 JWT
+             access tokens this service issues. Encoding and decoding use Spring Security's own JWT
+             support (spring-security-oauth2-jose); there's no separate JWT library. Method security
+             (@PreAuthorize) is part of spring-security-config. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+        </dependency>
+
         <!-- Boot 4 pairs each starter with a test starter; together they bring in
              spring-boot-starter-test (JUnit Jupiter, AssertJ, Mockito, Spring Test). -->
         <dependency>
@@ -110,6 +123,16 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-resource-server-test</artifactId>
             <scope>test</scope>
         </dependency>
 

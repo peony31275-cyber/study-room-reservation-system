@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -30,6 +31,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.AuthenticationCredentialsNotFoundException;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
@@ -46,8 +49,12 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <p>The controller is nested in this test class, so component scanning ignores it everywhere
  * else, and {@code @Import} registers it only here. No production endpoint exists for these tests.
+ *
+ * <p>The security filters are left out ({@code addFilters = false}): this test is about Spring
+ * MVC's error handling. Security has its own tests, including problem responses for 401 and 403.
  */
 @WebMvcTest(controllers = GlobalExceptionHandlerTest.ProbeController.class)
+@AutoConfigureMockMvc(addFilters = false)
 @Import({GlobalExceptionHandlerTest.ProbeController.class, TestClockConfiguration.class})
 class GlobalExceptionHandlerTest {
 
@@ -215,6 +222,22 @@ class GlobalExceptionHandlerTest {
                 .hasRootCauseInstanceOf(StackOverflowError.class);
     }
 
+    @Test
+    void accessDeniedExceptionsAreLeftToSpringSecurity() {
+        // Thrown by @PreAuthorize, for example. Declined, it reaches Spring Security's exception
+        // translation (not part of this slice), which answers 401 or 403 instead of a 500.
+        assertThatThrownBy(() -> get("/test/errors/access-denied"))
+                .isInstanceOf(ServletException.class)
+                .hasRootCauseInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void authenticationExceptionsAreLeftToSpringSecurity() {
+        assertThatThrownBy(() -> get("/test/errors/authentication-required"))
+                .isInstanceOf(ServletException.class)
+                .hasRootCauseInstanceOf(AuthenticationCredentialsNotFoundException.class);
+    }
+
     // ---- Spring MVC's own errors use the same format ----
 
     @Test
@@ -357,6 +380,16 @@ class GlobalExceptionHandlerTest {
         @GetMapping("/fatal")
         void fatal() {
             throw new StackOverflowError("simulated");
+        }
+
+        @GetMapping("/access-denied")
+        void accessDenied() {
+            throw new AccessDeniedException("simulated");
+        }
+
+        @GetMapping("/authentication-required")
+        void authenticationRequired() {
+            throw new AuthenticationCredentialsNotFoundException("simulated");
         }
     }
 }

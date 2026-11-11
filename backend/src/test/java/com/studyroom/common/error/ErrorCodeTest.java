@@ -30,6 +30,10 @@ class ErrorCodeTest {
                 entry("BUSINESS_RULE_VIOLATION", 400),
                 entry("DATA_INTEGRITY_VIOLATION", 400),
                 entry("INVALID_REQUEST", 400),
+                entry("AUTHENTICATION_REQUIRED", 401),
+                entry("INVALID_ACCESS_TOKEN", 401),
+                entry("INVALID_CREDENTIALS", 401),
+                entry("ACCESS_DENIED", 403),
                 entry("RESOURCE_NOT_FOUND", 404),
                 entry("METHOD_NOT_ALLOWED", 405),
                 entry("NOT_ACCEPTABLE", 406),
@@ -45,6 +49,8 @@ class ErrorCodeTest {
     @ParameterizedTest
     @CsvSource({
             "400, INVALID_PARAMETER",
+            "401, AUTHENTICATION_REQUIRED",
+            "403, ACCESS_DENIED",
             "404, RESOURCE_NOT_FOUND",
             "405, METHOD_NOT_ALLOWED",
             "406, NOT_ACCEPTABLE",

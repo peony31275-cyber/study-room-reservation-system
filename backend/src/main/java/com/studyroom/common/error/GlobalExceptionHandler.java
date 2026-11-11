@@ -24,6 +24,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.util.ClassUtils;
 import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -113,18 +115,27 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     // ---- Anything else ----
 
     /**
-     * The catch-all for unexpected exceptions, except fatal JVM errors.
+     * The catch-all for unexpected exceptions. Two kinds are declined by rethrowing them, which
+     * tells Spring that this handler doesn't apply:
      *
-     * <p>Spring MVC wraps an {@link Error} thrown by a controller (such as {@code OutOfMemoryError} or
-     * {@code StackOverflowError}) in a {@code ServletException}, which would otherwise land here and
-     * become an ordinary 500. Rethrowing the original exception tells Spring that this handler
-     * doesn't apply, so the error propagates to the servlet container. The container logs it, and
-     * Spring Boot's fallback error response (configured to reveal no internals) answers the client.
+     * <ul>
+     *   <li><strong>Fatal JVM errors.</strong> Spring MVC wraps an {@link Error} thrown by a
+     *       controller (such as {@code OutOfMemoryError} or {@code StackOverflowError}) in a
+     *       {@code ServletException}, which would otherwise land here and become an ordinary 500.
+     *       Declined, the error propagates to the servlet container, which logs it, and Spring
+     *       Boot's fallback error response (configured to reveal no internals) answers.</li>
+     *   <li><strong>Spring Security's {@link AuthenticationException} and
+     *       {@link AccessDeniedException}</strong>, thrown for example by {@code @PreAuthorize}.
+     *       Declined, they reach Spring Security's exception translation, which answers 401 for an
+     *       anonymous request and 403 for an authenticated one, in this API's problem format.</li>
+     * </ul>
      */
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ProblemDetail> handleUnexpectedException(Exception exception, HttpServletRequest request)
             throws Exception {
-        if (causedByError(exception)) {
+        if (causedByError(exception)
+                || exception instanceof AuthenticationException
+                || exception instanceof AccessDeniedException) {
             throw exception;
         }
         log.error("Unexpected error while handling {} {}", request.getMethod(), request.getRequestURI(), exception);

@@ -28,6 +28,17 @@ public enum ErrorCode {
     /** Any other client error; the HTTP status tells which. */
     INVALID_REQUEST(HttpStatus.BAD_REQUEST),
 
+    // ---- 401 Unauthorized, 403 Forbidden ----
+
+    /** The request needs an access token and carries none. */
+    AUTHENTICATION_REQUIRED(HttpStatus.UNAUTHORIZED),
+    /** The access token is malformed, expired, or wasn't issued by this service. */
+    INVALID_ACCESS_TOKEN(HttpStatus.UNAUTHORIZED),
+    /** The email address and password of a login don't match an active account. */
+    INVALID_CREDENTIALS(HttpStatus.UNAUTHORIZED),
+    /** The authenticated account's role doesn't allow the request. */
+    ACCESS_DENIED(HttpStatus.FORBIDDEN),
+
     // ---- 404, 405, 406, 415 ----
 
     /** The resource, or the URL itself, doesn't exist. */
@@ -66,6 +77,8 @@ public enum ErrorCode {
     static ErrorCode forStatus(HttpStatusCode status) {
         return switch (status.value()) {
             case 400 -> INVALID_PARAMETER;
+            case 401 -> AUTHENTICATION_REQUIRED;
+            case 403 -> ACCESS_DENIED;
             case 404 -> RESOURCE_NOT_FOUND;
             case 405 -> METHOD_NOT_ALLOWED;
             case 406 -> NOT_ACCEPTABLE;

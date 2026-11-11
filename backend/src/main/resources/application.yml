@@ -62,14 +62,25 @@ management:
       probes:
         enabled: true            # adds /actuator/health/liveness and /actuator/health/readiness
 
-# API docs are deliberately enabled: this is a portfolio/demo service and Swagger UI is part of
-# the developer experience. A production profile would set both 'enabled' flags to false.
+# API docs are off unless a profile turns them on: application-dev.yml does, and a demo deployment
+# can set SPRINGDOC_API_DOCS_ENABLED and SPRINGDOC_SWAGGER_UI_ENABLED. SecurityConfig makes the
+# docs public exactly when they're enabled; when they're off, their paths don't exist.
 springdoc:
   api-docs:
-    enabled: true
+    enabled: false
     path: /v3/api-docs
   swagger-ui:
-    enabled: true
+    enabled: false
     path: /swagger-ui.html       # redirects to /swagger-ui/index.html
     operations-sorter: alpha
     tags-sorter: alpha
+
+studyroom:
+  security:
+    jwt:
+      issuer: study-room-reservation
+      # Required. No default exists anywhere in the source: the application refuses to start
+      # without a Base64-encoded random key of at least 32 bytes (256 bits). Locally it comes
+      # from the git-ignored .env file (see .env.example), elsewhere from the environment.
+      secret: ${STUDYROOM_JWT_SECRET:}
+      access-token-lifetime: 60m

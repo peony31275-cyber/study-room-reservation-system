@@ -4,12 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
+import com.studyroom.security.TokenService;
 import com.studyroom.support.TestcontainersConfiguration;
+import com.studyroom.user.Role;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
@@ -26,7 +29,9 @@ import org.springframework.web.bind.annotation.RestController;
  * checks that the client still gets a 500, and that the fallback reveals nothing: the
  * {@code server.error.*} settings exclude messages, exception names and stack traces.
  *
- * <p>The test-only controller is nested here, so no other context contains it.
+ * <p>The test-only controller is nested here, so no other context contains it. The request carries
+ * a student's access token, so it reaches the controller; Spring Security lets the error dispatch to
+ * {@code /error} through, so the fallback keeps its real status.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import({TestcontainersConfiguration.class, FatalErrorHandlingIT.ProbeController.class})
@@ -37,12 +42,16 @@ class FatalErrorHandlingIT {
     @LocalServerPort
     private int port;
 
+    @Autowired
+    private TokenService tokens;
+
     private final HttpClient http = HttpClient.newHttpClient();
 
     @Test
     void aFatalErrorReachesTheClientAsAGeneric500FromTheContainer() throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/test/fatal-errors"))
                 .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokens.issue(1, Role.STUDENT).value())
                 .GET()
                 .build();
 

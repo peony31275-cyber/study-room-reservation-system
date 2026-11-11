@@ -7,8 +7,8 @@ import org.springframework.data.jpa.repository.JpaRepository;
  * Spring Data JPA repository for {@link User}. Saving and lookup by id come from
  * {@link JpaRepository}.
  *
- * <p>Package-private on purpose. Other modules must go through the user module's services (added
- * with registration and login), never through this repository directly.
+ * <p>Package-private on purpose. Other modules go through {@link UserService}, never through this
+ * repository directly.
  */
 interface UserRepository extends JpaRepository<User, Long> {
 

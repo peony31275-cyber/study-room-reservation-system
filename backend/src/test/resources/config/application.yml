@@ -1,0 +1,10 @@
+# Test-only settings. Spring Boot reads classpath:/config/application.yml after
+# classpath:/application.yml, so these values win over src/main/resources/application.yml. This
+# file exists only on the test classpath.
+
+studyroom:
+  security:
+    jwt:
+      # A dedicated test-only signing key: 32 random bytes, Base64-encoded. It's public on purpose
+      # and signs tokens only in automated tests. Never use it anywhere else.
+      secret: 2fxfPbXa1Ihbf7uFj+UOhAsiZVbLO/KTGgtiMErl/zs=

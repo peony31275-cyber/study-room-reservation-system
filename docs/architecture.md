@@ -1,10 +1,10 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–5 are
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–6 are
 implemented: the project skeleton, the local PostgreSQL database, the persistence layer, the
-`app_user`, `room`, `seat` and `room_amenity` tables, and RFC 9457 error handling. Everything else
-described here is planned.
+`app_user`, `room`, `seat` and `room_amenity` tables, RFC 9457 error handling, and stateless JWT
+security (login, `/users/me`, role-based access). Everything else described here is planned.
 
 ## Contents
 
@@ -78,12 +78,12 @@ students and realistic sample reservations.
 
 | Module | Responsibility | Phase |
 |---|---|---|
-| `auth` | Registration, login, issuing JWT access tokens | 1 |
-| `user` | Student and administrator accounts: `User` entity, `Role`, `UserRepository` (Step 3) | 1 |
+| `auth` | Login: `AuthController`, `AuthService` (Step 6); registration (Step 7) | 1 |
+| `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6) | 1 |
 | `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for students and management for admins later | 1 |
 | `reservation` | Booking, cancellation, check-in, no-show detection, completion; admin reservation management | 2–3 |
 | `availability` | Availability queries (Phase 2) and cache-aside caching (Phase 3) | 2–3 |
-| `security` | Spring Security configuration, JWT validation, access rules | 1 |
+| `security` | Spring Security configuration, token issuing (`TokenService`) and validation, access rules, `CurrentUser` (Step 6) | 1 |
 | `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types | 1 |
 | `config` | Application-wide configuration: `Clock`, JPA auditing, OpenAPI metadata | 1 |
 
@@ -113,7 +113,7 @@ students and realistic sample reservations.
 | Testing | JUnit Jupiter 6, AssertJ, Mockito 5, Spring Boot Test | JUnit 6 succeeds JUnit 5 and keeps the same Jupiter API |
 | Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). Testcontainers uses the same image tag, and CI will too. |
 | Persistence | Spring Data JPA 4.1, Hibernate 7.4, Flyway 12.4, HikariCP 7, PostgreSQL JDBC 42.7 | All versions from Spring Boot's dependency management (Step 3) |
-| Security *(Phase 1, Step 6+)* | Spring Security; HS256 JWTs via its built-in resource-server support | No hand-written token filter |
+| Security | Spring Security 7.1: OAuth2 resource server with HS256 JWTs (`spring-security-oauth2-jose`, built on Nimbus JOSE+JWT), BCrypt password hashes | No hand-written token filter and no separate JWT library (Step 6) |
 | Integration tests | Testcontainers 2.0.5 | Real PostgreSQL 18.6 (Step 3); Redis joins in Phase 3. No H2. |
 | Cache *(Phase 3)* | Redis 8, Spring Data Redis (Lettuce) | |
 | Load testing *(Phase 3)* | k6 | |
@@ -484,22 +484,191 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 
 ## 10. Security
 
-- **Stateless JWT authentication.** `POST /api/v1/auth/login` issues a short-lived HS256 access token
-  (default 60 minutes). Claims: `sub` (user id), `roles`, `iss`, `iat`, `exp`. Spring Security's
-  built-in resource-server JWT support validates it. The signing secret comes from an environment
-  variable. Only the development profile has a labeled local default; every other profile refuses to
-  start without it.
-- **Roles.** `STUDENT` and `ADMIN`. Self-registration always creates a `STUDENT`.
-- **Authorization in three layers:**
-  - URL rules, with `/api/v1/admin/**` requiring `ADMIN`
-  - `@PreAuthorize` on admin services
-  - ownership-scoped queries such as `findByIdAndUserId`. Requesting another user's reservation
-    returns 404, so its existence isn't revealed.
-- **Passwords** are stored as BCrypt hashes and limited to 8–72 bytes (BCrypt's input limit).
-- **Write paths re-check account status.** The booking transaction already locks the user row, which
-  partly offsets the lack of server-side token revocation.
-- **Operations endpoints.** Only `health` is exposed, and it shows no component details to anonymous
-  callers.
+Implemented in Phase 1, Step 6 (packages `security`, `auth` and `user`). Spring Security 7.1 and its
+OAuth2 resource server validate the tokens. There's no hand-written token filter and no separate JWT
+library: encoding and decoding use Spring Security's own support (`spring-security-oauth2-jose`).
+
+### 10.1 Authentication flow
+
+```text
+POST /api/v1/auth/login  {email, password}
+  AuthController ─▶ AuthService ─▶ DaoAuthenticationProvider ─▶ UserService.findCredentials(email)
+                                       │ BCrypt comparison
+                                       ▼
+                                   TokenService ─▶ NimbusJwtEncoder (HS256) ─▶ {accessToken, tokenType, expiresIn}
+
+Any other request, with "Authorization: Bearer <token>"
+  BearerTokenAuthenticationFilter ─▶ NimbusJwtDecoder: signature and algorithm, then the claim checks
+      ─▶ JwtAuthenticationToken with authority ROLE_STUDENT or ROLE_ADMIN
+      ─▶ URL rules ─▶ controller ─▶ @PreAuthorize on services
+```
+
+### 10.2 Access tokens
+
+**Format.** One HS256 key signs and verifies; the issuer and the verifier are the same application,
+so a symmetric key is the simplest sound choice. If another service ever has to verify tokens,
+switch to an asymmetric key (RS256 or ES256), so it never needs the signing secret.
+
+- **Header:** `alg: HS256`, `typ: JWT`, and `kid`. Spring Security sets `kid` to the key's RFC 7638
+  thumbprint, a SHA-256 hash that identifies the key without revealing it. It's what key rotation
+  can build on later.
+- **Claims:**
+
+  | Claim | Value |
+  |---|---|
+  | `iss` | `studyroom.security.jwt.issuer` (`study-room-reservation`) |
+  | `sub` | The account id, from the database |
+  | `role` | `STUDENT` or `ADMIN`, from the database |
+  | `iat`, `exp` | From the injected `Clock`, in whole seconds. The lifetime is `studyroom.security.jwt.access-token-lifetime`: 60 minutes by default, 1 minute to 24 hours allowed. |
+  | `jti` | A random UUID per token |
+
+- **Server-derived.** The login request has no role field, and Jackson ignores any extra member a
+  client sends. Editing a token's role breaks its signature.
+- **No refresh tokens yet.** A client logs in again when its token expires.
+
+**Validation.** Any failure is 401 `INVALID_ACCESS_TOKEN` (§10.6).
+
+- **Before any claim is read, the decoder rejects:**
+  - signatures made with another key
+  - every algorithm but HS256: unsigned tokens (`alg: none`), HS384 or HS512 (even with the right
+    key) and RSA
+  - malformed tokens
+- **The claim checks** are Spring Security's default validators, made stricter:
+  - `typ` must be `JWT`. The default also accepts a token without one.
+  - `exp` and `iat` are required; the defaults accept tokens without them. `exp` mustn't have passed
+    and `iat` mustn't be in the future, both against the application clock with no leeway, because
+    the service only verifies tokens it issued itself.
+  - `iss` must be the configured issuer, `sub` a positive id, `jti` present, and `role` exactly one
+    of the roles.
+- **Claims of an unexpected JSON type** (a number for `role`, say) are invalid, never exceptions.
+- **Not Spring Security's `JwtIssuedAtValidator`.** It accepts only tokens issued within its clock
+  skew of now. That check is made for DPoP proofs, and it would reject an access token seconds after
+  issue.
+- **Tests:** `AccessTokenValidationTest` covers every case.
+
+**The signing key** is `studyroom.security.jwt.secret`, set through `STUDYROOM_JWT_SECRET`: Base64
+of at least 32 random bytes (256 bits).
+
+- **No default exists in any source file or profile.**
+  - Development reads the key from the git-ignored `.env`.
+  - Automated tests use a dedicated, public test-only key in
+    `src/test/resources/config/application.yml`.
+- **The application refuses to start** when the key is missing, blank, not Base64 or shorter than
+  256 bits. `JwtPropertiesTest` covers each case.
+- **The error message says how to generate a key and never quotes the secret.**
+  - The Base64 decoder's message is dropped, because it can quote characters of the secret.
+  - The length check runs outside Spring Boot's binding validation, whose failure report prints the
+    rejected value.
+- **`JwtProperties.toString()` redacts the secret.**
+- **Changing the key invalidates every issued token**, so all users log in again.
+
+### 10.3 Login hardening
+
+- **One answer for every failure.** An unknown email, a wrong password and a disabled account all
+  get 401 `INVALID_CREDENTIALS` with the same detail and headers. The response never reveals whether
+  an account exists.
+- **The same cost for every failure.** With Spring Security 7.1's defaults, `DaoAuthenticationProvider`:
+  - compares the password against a dummy hash when the email is unknown
+  - checks the password of a disabled account before rejecting it
+
+  The response time therefore doesn't reveal which case applied. `AuthServiceTest` pins both
+  behaviors, in case a default changes.
+- **Emails are normalized like stored emails** (`User.normalizeEmail`: trimmed, lower-cased). Their
+  format isn't validated at login: an address that matches no account is just another failed login.
+- **Passwords over 72 bytes are rejected without a lookup.** BCrypt reads only the first 72 bytes,
+  and Spring Security refuses to hash longer passwords, so a longer one can't belong to anyone.
+- **A failed account lookup is a server error.** If the database is down, the login answers 500,
+  never "invalid credentials".
+- **The response forbids caching:** `Cache-Control: no-store` and `Pragma: no-cache`, as RFC 6749
+  requires for token responses.
+- **A stale `Authorization` header doesn't block the login.** The login endpoint ignores bearer
+  tokens altogether.
+- **Nothing secret is logged.**
+  - The service logs the outcome and, on success, the user id.
+  - Never the email, password, hash or token: the DTOs' `toString()` methods redact them.
+  - `AuthenticationIT` checks the captured log output.
+- **Passwords are BCrypt hashes,** with Spring Security's default cost (10). Registration (Step 7)
+  will enforce 8–72 bytes.
+
+### 10.4 Authorization rules
+
+| Requests | Rule |
+|---|---|
+| Error dispatches (Spring Boot's `/error` page rendering another request's error) | Permitted, so the fallback keeps its real status instead of answering 401 |
+| `POST /api/v1/auth/login` | Public |
+| `GET /actuator/health`, `/actuator/health/**` | Public. The status only, never component details. |
+| `GET /v3/api-docs/**`, `/swagger-ui.html`, `/swagger-ui/**` | Public only while springdoc enables them, which the dev profile does. Otherwise the paths don't exist. |
+| `/actuator`, `/actuator/**` (everything else there) | `ADMIN`. Nothing else is exposed today, so even admins get 404. |
+| `/api/v1/admin/**` | `ADMIN` |
+| Everything else, including unknown paths | Any authenticated user |
+
+- **Deny by default.** A new endpoint needs a token until a rule says otherwise.
+- **Role authorities.** The `role` claim maps to one authority, `ROLE_STUDENT` or `ROLE_ADMIN`.
+- **Method security** is enabled for finer rules, such as `@PreAuthorize("hasRole('ADMIN')")` on
+  admin services. A denial thrown inside a controller call is declined by
+  `GlobalExceptionHandler`'s catch-all and reaches Spring Security's exception translation. That
+  answers 401 for anonymous requests and 403 for authenticated ones (§11.5).
+- **There's no role hierarchy or permission table:** two roles in one column (§6). Each endpoint
+  states which roles it allows.
+- **Ownership checks come with reservations (Phase 2)**, as scoped queries such as
+  `findByIdAndUserId`. Another user's reservation returns 404, so its existence isn't revealed.
+- **Role and status changes take effect at the next login.** A token keeps the role it was issued
+  with, and stays valid for its lifetime (§16). `/users/me` reads the current account. Phase 2's
+  booking transaction re-checks the account, because it locks the user row anyway.
+
+### 10.5 Statelessness, CSRF and headers
+
+- **No sessions.**
+  - The session policy is `STATELESS`, the request cache is off, and form login, HTTP Basic and
+    logout are disabled.
+  - Nothing sets a cookie: `SecurityRulesIT` checks for the absence of `Set-Cookie`.
+- **Tokens come only from the `Authorization: Bearer` header.** Query-parameter and form-body
+  tokens are ignored, because URLs end up in logs, browser history and `Referer` headers.
+- **CSRF protection is off, deliberately.**
+  - CSRF abuses credentials that browsers attach to requests automatically: session cookies and HTTP
+    Basic. This API has neither.
+  - Its only credential is a header the client sets explicitly, which a cross-site request can't
+    add.
+  - If a cookie ever carries a credential (a refresh token in Phase 4, say), CSRF protection must
+    return for those endpoints.
+- **Spring Security's default headers are kept:** `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Cache-Control: no-cache, no-store`, and HSTS over HTTPS.
+- **CORS isn't configured,** so browsers refuse cross-origin calls. The frontend (Phase 4) will
+  allow exactly its own origin.
+
+### 10.6 Security errors
+
+Spring Security rejects requests in its filter chain, where `GlobalExceptionHandler` can't see them.
+`ProblemAuthenticationEntryPoint` and `ProblemAccessDeniedHandler` answer instead. Both write
+through `SecurityProblemWriter`, which uses `ProblemDetailFactory` and a JSON converter built from
+Spring Boot's `JsonMapper`, so the documents match the rest of the API exactly.
+
+| Case | Status and `code` | `WWW-Authenticate` (RFC 6750) |
+|---|---|---|
+| No token, or not a Bearer token | 401 `AUTHENTICATION_REQUIRED` | `Bearer` |
+| Malformed, expired, forged or otherwise invalid token | 401 `INVALID_ACCESS_TOKEN` | `Bearer error="invalid_token"` |
+| More than one token | 400 `INVALID_REQUEST` | `Bearer error="invalid_request"` |
+| Authenticated, but the role doesn't allow it | 403 `ACCESS_DENIED` | `Bearer error="insufficient_scope"` |
+| Rejected login | 401 `INVALID_CREDENTIALS` (from `GlobalExceptionHandler`) | None: the login doesn't use HTTP authentication |
+
+- **The response never says why a token failed.** The reason (expired, bad signature and so on) is
+  logged at debug level.
+- **Denied access is logged at info level,** with the user id and role, as an audit trail.
+
+### 10.7 The current user
+
+`CurrentUser` (id and role, read from the validated token) is the authenticated identity in code:
+
+- **Controllers** declare it as a method parameter, which `CurrentUserArgumentResolver` fills in.
+- **Services** receive it as an argument instead of reading the security context, so the identity a
+  service acts for is always explicit.
+- **Where none exists,** for example on a public endpoint without a token, the request gets a 401.
+
+### 10.8 Operations endpoints
+
+Only `health` is exposed, with liveness and readiness probes. It shows no component details. Every
+other actuator path needs `ADMIN`, so exposing a sensitive endpoint by mistake still wouldn't make
+it public.
 
 ## 11. API conventions and errors
 
@@ -531,7 +700,10 @@ which keep the status Spring MVC chose (413 or 503, for example):
 | 400 | `INVALID_PARAMETER` | A query, path or header parameter is missing or has the wrong type |
 | 400 | `BUSINESS_RULE_VIOLATION` | A well-formed request breaks a business rule |
 | 400 | `DATA_INTEGRITY_VIOLATION` | The database rejected the data with an unmapped rule (check, not-null, invalid value) |
-| 401, 403 | *(Step 6)* | Missing or invalid token, wrong role |
+| 401 | `AUTHENTICATION_REQUIRED` | No access token, or credentials that aren't a Bearer token |
+| 401 | `INVALID_ACCESS_TOKEN` | A malformed, expired, forged or otherwise invalid token |
+| 401 | `INVALID_CREDENTIALS` | A rejected login: unknown email, wrong password or disabled account, indistinguishably |
+| 403 | `ACCESS_DENIED` | The account's role doesn't allow the request |
 | 404 | `RESOURCE_NOT_FOUND` | No such resource or URL. Another user's reservation will also return 404. |
 | 405, 406, 415 | `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `UNSUPPORTED_MEDIA_TYPE` | Protocol-level errors from Spring MVC |
 | 409 | `RESOURCE_CONFLICT` | A conflict with the current data, including unmapped unique, foreign-key, restrict and exclusion violations |
@@ -559,6 +731,7 @@ anything else ─────────────▶ INTERNAL_SERVER_ERROR (
                                          ▼
                GlobalExceptionHandler ── ProblemDetailFactory ──▶ application/problem+json
 
+Spring Security filters (401, 403) ──▶ SecurityProblemWriter ── ProblemDetailFactory ──▶ (§10.6)
 Errors (OutOfMemoryError, ...) ──▶ declined ──▶ servlet container ──▶ Spring Boot's fallback 500
 ```
 
@@ -633,20 +806,21 @@ transactions.
   errors. It's configured never to include messages, exception names, stack traces or binding
   errors. `FatalErrorHandlingIT` checks it over real HTTP.
 
-### 11.5 Security errors (Step 6)
+### 11.5 Security errors (implemented in Step 6)
 
 Spring Security rejects requests in its filter chain, before any controller runs, so the
-`@RestControllerAdvice` can't see those errors. Step 6 will reuse the same format:
+`@RestControllerAdvice` can't see those errors. They use the same format all the same:
 
-- **An `AuthenticationEntryPoint` (401) and an `AccessDeniedHandler` (403)** will build the
-  problem with `ProblemDetailFactory` and the injected `Clock`, using new codes such as
-  `UNAUTHORIZED` and `FORBIDDEN`. They'll write it as `application/problem+json`, and the 401 will
-  keep the `WWW-Authenticate` header.
-- **Method-security denials** (`@PreAuthorize`) are thrown inside controllers, so they reach
-  `GlobalExceptionHandler`. Step 6 must map `AccessDeniedException` and `AuthenticationException`
-  there to 403 and 401. Otherwise the catch-all would turn them into 500.
-- **Spring Security also authorizes the error dispatch to `/error`.** Step 6 must permit it, so
-  the fallback response keeps its real status instead of becoming a 401.
+- **401 and 403 problem documents.** `ProblemAuthenticationEntryPoint` and
+  `ProblemAccessDeniedHandler` write them, with the RFC 6750 `WWW-Authenticate` challenges
+  (§10.6).
+- **Method-security denials** (`@PreAuthorize`) are thrown inside the controller call, so they
+  reach `GlobalExceptionHandler`. Its catch-all declines `AccessDeniedException` and
+  `AuthenticationException`, like fatal errors. They propagate to Spring Security's
+  `ExceptionTranslationFilter`, which answers 401 for anonymous requests and 403 otherwise. A
+  denial can't become a 500: `GlobalExceptionHandlerTest` and `SecurityRulesIT` check this.
+- **The error dispatch to `/error` is permitted,** so Spring Boot's fallback keeps the real status
+  (`FatalErrorHandlingIT` still gets its 500) instead of answering 401.
 
 ### 11.6 Writing endpoints
 
@@ -660,6 +834,10 @@ Spring Security rejects requests in its filter chain, before any controller runs
 - **Validate input before it reaches an entity.** Entities guard their own invariants with
   `IllegalArgumentException`, which the API treats as a bug and answers with a 500.
 - **When a constraint deserves its own code**, add an `ErrorCode` and one `KnownConstraint` entry.
+- **Take the caller as a `CurrentUser` parameter,** never from a request field. Pass it on to the
+  service.
+- **Put administrative endpoints under `/api/v1/admin/**`,** which requires `ADMIN`. Guard
+  administrative services with `@PreAuthorize("hasRole('ADMIN')")` as well.
 
 ## 12. Time handling
 
@@ -673,15 +851,15 @@ Spring Security rejects requests in its filter chain, before any controller runs
 
 | Level | Tooling | Runs in | Examples |
 |---|---|---|---|
-| Unit | JUnit Jupiter, Mockito, AssertJ | Surefire (`*Test`) | `UserTest`, `RoomTest`, `SeatTest`, `ErrorCodeTest`, `ApplicationExceptionsTest`, `DatabaseErrorTranslatorTest` **(implemented)**; booking rules with a fixed `Clock` |
-| Web slice | `@WebMvcTest` with a test-only controller nested in the test class | Surefire (`*Test`) | `GlobalExceptionHandlerTest`: every error category over HTTP **(implemented)**; later, access rules |
+| Unit | JUnit Jupiter, Mockito, AssertJ | Surefire (`*Test`) | `UserTest`, `RoomTest`, `SeatTest`, `ErrorCodeTest`, `ApplicationExceptionsTest`, `DatabaseErrorTranslatorTest`; JWT configuration, issuing and validation (`JwtPropertiesTest`, `TokenServiceTest`, `AccessTokenValidationTest`); login rules (`AuthServiceTest`); `UserServiceTest` **(implemented)**; booking rules with a fixed `Clock` |
+| Web slice | `@WebMvcTest`, with a test-only controller nested in the test class where no real one exists | Surefire (`*Test`) | `GlobalExceptionHandlerTest`: every error category over HTTP, security filters left out. `AuthControllerTest`: the login endpoint with the real security configuration. **(implemented)** |
 | Error handling over real HTTP | `@SpringBootTest(RANDOM_PORT)` + Testcontainers + nested test-only controllers (and a `@Repository` probe) | Failsafe (`*IT`) | `DatabaseErrorHandlingIT`: real constraint violations, stale updates and SQL errors, translated. `FatalErrorHandlingIT`: a fatal JVM error reaches the client as a generic 500. **(implemented)** |
 | JPA slice | `@PostgresJpaTest` (`@DataJpaTest` + Testcontainers) | Failsafe (`*IT`) | `UserRepositoryIT`, `RoomRepositoryIT`, `SeatRepositoryIT`, `AppUserTableIT`, `RoomTablesIT`, `DatabaseMigrationIT` **(implemented)** |
 | Optimistic locking | `@PostgresJpaTest` with the test transaction switched off; explicit `TransactionTemplate` boundaries | Failsafe (`*IT`) | `RoomOptimisticLockingIT`: interleaved, committed transactions **(implemented)** |
 | Database role | Testcontainers + Flyway API, no Spring | Failsafe (`*IT`) | `DatabaseRoleIT`: the role script, and all migrations run as the non-superuser role **(implemented)** |
-| Integration | `@SpringBootTest` + Testcontainers | Failsafe (`*IT`) | Full HTTP flows with JWTs |
+| Security over real HTTP | `@SpringBootTest(RANDOM_PORT)` + Testcontainers; fixture accounts (`TestUsers`); hand-built tokens (`TestJwts`); test-only probes nested in the test | Failsafe (`*IT`) | `AuthenticationIT`: login, token claims, `/users/me`, indistinguishable rejections, nothing secret logged. `SecurityRulesIT`: public and protected paths, invalid tokens, roles, method security, actuator and docs exposure, no sessions. **(implemented)** |
 | Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds |
-| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers | Failsafe (`*IT`) | Health, probes, OpenAPI document, Swagger UI **(implemented)** |
+| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, OpenAPI document with its Bearer scheme, Swagger UI, protected actuator paths **(implemented)** |
 
 - **`./mvnw test`** runs only the fast unit and slice tests, with no Docker needed.
 - **`./mvnw verify`** runs everything.
@@ -703,6 +881,9 @@ Spring Security rejects requests in its filter chain, before any controller runs
   container therefore stays clean for the rolled-back tests.
 - **Mockito is loaded as a Java agent** at JVM startup instead of self-attaching at runtime, which
   current JDKs warn about.
+- **Tests sign tokens with their own key.** `src/test/resources/config/application.yml` holds a
+  dedicated, public test-only key. Spring Boot reads that file after `application.yml`, on the test
+  classpath only. Integration tests send real tokens from `TokenService`, as clients do.
 
 ## 14. Repository layout
 
@@ -721,8 +902,9 @@ Spring Security rejects requests in its filter chain, before any controller runs
 │   └── src/
 │       ├── main/java/com/studyroom/
 │       │   ├── StudyRoomApplication.java
-│       │   ├── auth/  user/  room/  reservation/  availability/
-│       │   ├── security/                Spring Security and JWT
+│       │   ├── auth/                    login (Step 6); registration (Step 7)
+│       │   ├── user/  room/  reservation/  availability/
+│       │   ├── security/                Spring Security, JWT issuing and validation, CurrentUser
 │       │   ├── config/                  Clock, JPA auditing, OpenAPI
 │       │   └── common/                  persistence base class; error handling, shared web types
 │       ├── main/resources/
@@ -730,8 +912,9 @@ Spring Security rejects requests in its filter chain, before any controller runs
 │       │   ├── application-dev.yml      local development database
 │       │   ├── db/migration/            Flyway migrations (V1__create_app_user.sql, ...)
 │       │   └── db/seed/                 demo data, development profile only (Phase 1, Step 8)
-│       └── test/java/com/studyroom/     *Test = unit/slice, *IT = integration;
-│                                        support/ = Testcontainers config, test clock, helpers
+│       ├── test/java/com/studyroom/     *Test = unit/slice, *IT = integration;
+│       │                                support/ = Testcontainers config, test clock, token helpers
+│       └── test/resources/config/       test-only settings, such as the test signing key
 ├── frontend/                            (Phase 4) Vite + React + TypeScript
 └── benchmarks/                          (Phase 3) k6 scripts, data generator, results
 ```
@@ -754,7 +937,7 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | 3 | Persistence foundation (JPA, Flyway, Testcontainers) and the users table | Done |
 | 4 | Rooms and seats schema | Done |
 | 5 | Error handling (RFC 9457 problem details) | Done |
-| 6 | JWT security: login and `/users/me` | Planned |
+| 6 | JWT security: login and `/users/me` | Done |
 | 7 | Student registration | Planned |
 | 8 | Demo seed data (development profile) | Planned |
 | 9 | Room browsing API | Planned |
@@ -768,15 +951,19 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | Simultaneous conflicting inserts can deadlock (`40P01`) and surface as HTTP 500 | Bounded retry outside the transaction, plus explicit error mapping. The concurrency test asserts zero 5xx. |
 | Concurrency tests that end up measuring the connection pool instead of the database | Size the pool explicitly; assert outcomes, not timings |
 | Benchmark noise on a developer laptop; small datasets understate cache benefits | Synthetic history at realistic volume, warm-up, repeated runs, recorded hardware, committed raw output. Results are reported as measured, even if the gain is modest. |
-| JWTs can't be revoked before expiry, and the token is stored in the browser | Short TTL; write paths re-check account status; refresh-token strategy decided in Phase 4 |
+| Access tokens can't be revoked before they expire. Disabling an account or changing its role takes effect at the next login, up to 60 minutes later, and the token is stored in the browser. | Short lifetime; `/users/me`, and in Phase 2 the booking transaction, read the current account; refresh tokens and revocation decided in Phase 4 |
+| Login has no rate limiting, so passwords can be guessed online, at BCrypt speed | The response never reveals whether an account exists, and BCrypt cost 10 slows every attempt. Rate limiting per client and per account comes with Redis in Phase 3. |
+| One shared HS256 secret: whoever holds it can mint tokens for any role | Never in source or logs, at least 256 bits, checked at startup. Rotating it logs everyone out. Switch to an asymmetric key if another service must verify tokens. |
+| A rejected login's 401 carries no `WWW-Authenticate` challenge, which RFC 9110 asks of every 401 | The login doesn't use HTTP authentication, so no challenge applies; clients switch on `INVALID_CREDENTIALS`. Protected endpoints send RFC 6750 challenges. |
+| CORS isn't configured, so browsers refuse cross-origin calls | Deliberate until the frontend (Phase 4) settles its origin; then exactly that origin is allowed |
 | Daylight-saving transitions break slot arithmetic | UTC storage, `ZoneId`-based rules, fixed-`Clock` tests on transition days |
 | Line endings: CRLF breaks shell scripts in Linux containers and CI | `.gitattributes` enforces LF (CRLF only for `*.cmd`) |
 | Building on the wrong JDK | The Maven Enforcer fails the build with a clear message below JDK 21 |
 | Spring Boot 4 is newer than most published examples (modular starters, Jackson 3, Testcontainers 2, JUnit 6) | Follow Boot 4 conventions from the start; verify APIs against the actual jars |
 | Most tests connect as the container's superuser, so a migration needing superuser rights would pass the tests but fail in development | `DatabaseRoleIT` runs every migration as the non-superuser application role on a fresh database initialized by the real role script |
 | Hibernate logs every constraint violation at WARN, values included, even ones the application expects and turns into HTTP 409 | Resolved in Step 5: `org.hibernate.orm.jdbc.error` is limited to ERROR, and `GlobalExceptionHandler` logs translated errors itself, without values |
-| Errors raised outside Spring MVC (servlet filters, the container), and fatal JVM errors (which `GlobalExceptionHandler` declines), get Boot's `/error` JSON instead of a problem document | That fallback is configured never to reveal internals, and `FatalErrorHandlingIT` checks it. Step 6 writes security errors as problem documents itself. |
-| `AccessDeniedException` from method security would hit the catch-all handler and become HTTP 500 | Step 6 maps authentication and authorization exceptions in `GlobalExceptionHandler` |
+| Errors raised outside Spring MVC (servlet filters, the container), and fatal JVM errors (which `GlobalExceptionHandler` declines), get Boot's `/error` JSON instead of a problem document | That fallback is configured never to reveal internals, and `FatalErrorHandlingIT` checks it. Security errors (401, 403) are written as problem documents by the security handlers. |
+| `AccessDeniedException` from method security would hit the catch-all handler and become HTTP 500 | Resolved in Step 6: the catch-all declines Spring Security's exceptions, and `SecurityRulesIT` shows that a `@PreAuthorize` denial answers 403 |
 | Unmapped integrity violations return a generic 400 or 409, which is less helpful to clients | Each one is logged at WARN with its SQLSTATE and constraint, so a specific code or input validation can be added |
 | Time-zone conversions can silently shift local times (`LocalTime` opening hours) | No `hibernate.jdbc.time_zone`; test JVMs run outside UTC; a regression test checks that hours are stored as wall-clock times |
 | Spring Data derives query paths from getters, so a convenience getter such as `Seat.getRoomId()` can hijack a method name | Explicit traversal (`findByRoom_Id…`); the repository tests run every query against PostgreSQL |

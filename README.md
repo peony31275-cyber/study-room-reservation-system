@@ -9,10 +9,11 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–5 are complete: the project
+> **Status: early development (Phase 1, foundation).** Steps 1–6 are complete: the project
 > skeleton, the local PostgreSQL database, the persistence layer, the schema for user accounts,
-> rooms, seats and amenities, and RFC 9457 error handling. Items marked *planned* below don't exist
-> yet. See the [roadmap](#roadmap).
+> rooms, seats and amenities, RFC 9457 error handling, and stateless JWT security (login,
+> `/users/me`, role-based access). Items marked *planned* below don't exist yet. See the
+> [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -26,7 +27,7 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 | Operations | Spring Boot Actuator (health, liveness and readiness probes) |
 | Build | Maven, via the Maven Wrapper |
 | Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test, Testcontainers (real PostgreSQL 18) |
-| Security *(planned)* | Spring Security with stateless JWT; `STUDENT` and `ADMIN` roles |
+| Security | Spring Security 7 (OAuth2 resource server): stateless HS256 JWTs, BCrypt, `STUDENT` and `ADMIN` roles |
 | Cache *(planned)* | Redis 8, cache-aside, never authoritative |
 | Frontend *(planned)* | React, TypeScript, Vite |
 | CI *(planned)* | GitHub Actions |
@@ -49,10 +50,17 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 Copy-Item .env.example .env
 docker compose up -d --wait
 
+# A random JWT signing key, written into .env (the backend refuses to start without one)
+$k = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($k)
+(Get-Content .env) -replace '^STUDYROOM_JWT_SECRET=.*', "STUDYROOM_JWT_SECRET=$([Convert]::ToBase64String($k))" | Set-Content .env
+
 # Then the backend, with the development profile
 cd backend
 .\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
 ```
+
+In bash, generate the key with
+`sed -i "s|^STUDYROOM_JWT_SECRET=.*|STUDYROOM_JWT_SECRET=$(openssl rand -base64 32)|" .env`.
 
 On first start, Flyway creates the schema in the local database. Then open
 <http://localhost:8080/actuator/health> (expect `{"status":"UP"}`) or
@@ -84,20 +92,29 @@ them from the repository's `.env`, the same file Docker Compose uses. It finds t
 | `POSTGRES_PORT` | Compose, `dev` profile | Host port of the database (`5432`) |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD` | Compose | Bootstrap superuser, for maintenance through `psql` only |
 | `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
+| `STUDYROOM_JWT_SECRET` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
 
 - **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
   Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
   `SPRING_DATASOURCE_PASSWORD` instead.
-- **Passwords are never logged.** Only the JDBC URL appears in the logs, and it holds no credentials.
+- **Without a valid `STUDYROOM_JWT_SECRET` it refuses to start too.** The message explains how to
+  generate a key, and never prints the configured value.
+- **Passwords, keys and tokens are never logged.** Only the JDBC URL appears in the logs, and it
+  holds no credentials.
 
 The app listens on port 8080; set `SERVER_PORT` to change it.
 
 | URL | What it serves |
 |---|---|
-| <http://localhost:8080/actuator/health> | Health status: `{"status":"UP"}`, which includes the database check |
-| <http://localhost:8080/actuator/health/liveness>, `/readiness` | Liveness and readiness probes |
-| <http://localhost:8080/swagger-ui.html> | Swagger UI (interactive API docs) |
-| <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON) |
+| <http://localhost:8080/actuator/health> | Health status: `{"status":"UP"}`, which includes the database check. Public. |
+| <http://localhost:8080/actuator/health/liveness>, `/readiness` | Liveness and readiness probes. Public. |
+| <http://localhost:8080/swagger-ui.html> | Swagger UI (interactive API docs; "Authorize" takes an access token). `dev` profile only. |
+| <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON). `dev` profile only. |
+| `POST /api/v1/auth/login` | Exchanges an email and password for an access token (see [Security](#security)) |
+| `GET /api/v1/users/me` | The caller's own account. Needs a token. |
+
+The API docs are off by default, and in that case their paths don't exist. A demo deployment can
+turn them on with `SPRINGDOC_API_DOCS_ENABLED=true` and `SPRINGDOC_SWAGGER_UI_ENABLED=true`.
 
 ## Building and testing
 
@@ -131,7 +148,13 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, no leaks |
 | `DatabaseErrorHandlingIT` | Real PostgreSQL errors (duplicates, stale updates, unmapped violations, an overlong value, bad SQL) translated over real HTTP |
 | `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
-| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI, Swagger UI, problem responses for unknown paths |
+| `JwtPropertiesTest` | The JWT settings are checked at startup: a missing, malformed or short key stops the application, and the error never quotes it |
+| `TokenServiceTest`, `AccessTokenValidationTest` | Issued tokens carry exactly the server's claims. The decoder rejects every kind of bad token: unsigned, other algorithms or keys, tampered, expired, missing or malformed claims. |
+| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, normalized emails, credentials never exposed |
+| `AuthControllerTest` | The login endpoint with the real security configuration: public, validated, `no-store`, stale tokens ignored |
+| `AuthenticationIT` | Login over real HTTP with PostgreSQL fixture accounts: token claims, `/users/me`, indistinguishable rejections, nothing secret in the logs |
+| `SecurityRulesIT` | The access rules over real HTTP: public and protected paths, invalid tokens, roles and method security, hidden actuator endpoints and docs, no sessions |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, Swagger UI, protected actuator endpoints, problem responses for unknown paths |
 
 The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
 conversion shows up on every machine, including UTC build servers.
@@ -156,6 +179,8 @@ docker compose ps                # STATUS should read "Up ... (healthy)"
 
 `.env` holds local-development-only values. Docker Compose reads it automatically, and every
 variable is required: without it, Compose stops with `required variable ... is missing a value`.
+The backend also needs `STUDYROOM_JWT_SECRET`, which the template leaves empty on purpose. Generate
+your own key as shown in the [quick start](#quick-start-windows-powershell).
 
 ### Everyday commands
 
@@ -248,6 +273,7 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 | Port 5432 is "already allocated" or "not available" | Another program is using it. Find it with `Get-NetTCPConnection -LocalPort 5432 -State Listen`, then stop that program or set `POSTGRES_PORT=5433` in `.env`. |
 | The container stays `starting` or turns `unhealthy` | Check `docker compose logs postgres` and `docker inspect --format '{{json .State.Health}}' studyroom-postgres`. |
 | The backend fails with `Could not resolve placeholder 'STUDYROOM_DB_USERNAME'` | `.env` lacks the application-role variables, or the backend wasn't started from `backend/`. |
+| The backend fails with `Binding to target ... JwtProperties failed ... studyroom.security.jwt.secret`, or `... must be a Base64-encoded key of at least 32 bytes` | `STUDYROOM_JWT_SECRET` is missing, empty, not Base64 or too short. Generate a key as in the [quick start](#quick-start-windows-powershell). |
 | `password authentication failed for user "studyroom_app"` | The role doesn't exist yet, or its password changed. Run the role script (see [The application role](#the-application-role)). |
 | `Validate failed ... checksum mismatch` at startup | An already-applied migration file was edited. Restore it and put the change in a new migration. |
 | `verify` fails with `Could not find a valid Docker environment` | Docker Desktop isn't running. The integration tests need it. |
@@ -355,6 +381,8 @@ fails validation:
 | Status | Codes | When |
 |---|---|---|
 | 400 | `VALIDATION_FAILED`, `MALFORMED_REQUEST`, `INVALID_PARAMETER`, `BUSINESS_RULE_VIOLATION`, `DATA_INTEGRITY_VIOLATION` | Invalid input, malformed JSON, a bad or missing parameter, a broken business rule, data the database rejects |
+| 401 | `AUTHENTICATION_REQUIRED`, `INVALID_ACCESS_TOKEN`, `INVALID_CREDENTIALS` | No access token; an invalid or expired one; a rejected login |
+| 403 | `ACCESS_DENIED` | The account's role doesn't allow the request |
 | 404 | `RESOURCE_NOT_FOUND` | The resource, or the URL itself, doesn't exist |
 | 405, 406, 415 | `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `UNSUPPORTED_MEDIA_TYPE` | Wrong HTTP method, unservable `Accept`, unsupported `Content-Type` |
 | 409 | `RESOURCE_CONFLICT`, `DUPLICATE_EMAIL`, `DUPLICATE_ROOM_CODE`, `DUPLICATE_SEAT_LABEL`, `OPTIMISTIC_LOCK_CONFLICT` | Conflicts with the current data: duplicates, references, a stale version |
@@ -404,6 +432,80 @@ themselves, and database duplicates and stale versions are translated automatica
   offending values.
 - **Validation messages** are always English, whatever the client's `Accept-Language`.
 
+## Security
+
+The API is stateless: every request after login carries a signed JWT access token in the
+`Authorization` header. Spring Security's OAuth2 resource server validates the token; there's no
+hand-written token filter. The full design is in [docs/architecture.md §10](docs/architecture.md#10-security).
+
+**Logging in.** There's no registration yet (Step 7) and no demo data (Step 8), so in development
+an account has to exist in the database first. The tests create their own fixture accounts.
+
+```powershell
+$login = Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/login `
+    -ContentType "application/json" -Body '{"email": "student@example.com", "password": "ExamplePassword123"}'
+Invoke-RestMethod http://localhost:8080/api/v1/users/me -Headers @{ Authorization = "Bearer $($login.accessToken)" }
+```
+
+A successful login answers with `Cache-Control: no-store`:
+
+```json
+{ "accessToken": "<jwt>", "tokenType": "Bearer", "expiresIn": 3600 }
+```
+
+**The token.** It's signed with HS256 and carries only claims the server sets:
+
+| Claim | Value |
+|---|---|
+| `sub` | The account id |
+| `role` | `STUDENT` or `ADMIN`, read from the database at login, never from the request |
+| `iss` | `study-room-reservation` |
+| `iat`, `exp` | Issue and expiry time. The lifetime is 60 minutes by default (`studyroom.security.jwt.access-token-lifetime`). |
+| `jti` | A unique token id |
+
+Only HS256 signatures made with the configured key are accepted. Unsigned tokens, other algorithms,
+tampered or expired tokens, and tokens with missing or invalid claims are all rejected. There are
+no refresh tokens yet: a client logs in again when its token expires.
+
+**Who may call what.**
+
+| Endpoint | Access |
+|---|---|
+| `POST /api/v1/auth/login`, `GET /actuator/health` (and its probes) | Public |
+| Swagger UI and `/v3/api-docs` | Public in the `dev` profile only. Off, and absent, elsewhere. |
+| `/api/v1/admin/**`, and every actuator endpoint besides health | `ADMIN` only |
+| Everything else, including `GET /api/v1/users/me` and unknown paths | Any valid token |
+
+Roles map to Spring Security authorities `ROLE_STUDENT` and `ROLE_ADMIN`, and `@PreAuthorize`
+method security is enabled for administrative services.
+
+**Errors** are problem documents like any other (see [Error responses](#error-responses)), with the
+RFC 6750 `WWW-Authenticate` challenge:
+
+| Situation | Status, `code` | `WWW-Authenticate` |
+|---|---|---|
+| No token | 401 `AUTHENTICATION_REQUIRED` | `Bearer` |
+| Invalid or expired token | 401 `INVALID_ACCESS_TOKEN` | `Bearer error="invalid_token"` |
+| Wrong role | 403 `ACCESS_DENIED` | `Bearer error="insufficient_scope"` |
+| Rejected login | 401 `INVALID_CREDENTIALS` | None (the login doesn't use HTTP authentication) |
+
+**Security properties.**
+
+- **A failed login reveals nothing.** An unknown email, a wrong password and a disabled account get
+  the same answer, after the same BCrypt work.
+- **Passwords are stored as BCrypt hashes.** Passwords over BCrypt's 72-byte limit are rejected.
+- **Nothing secret leaves the server.** Passwords, hashes, tokens and the signing key are never
+  logged or returned. The account response has no password field.
+- **No sessions, no cookies, no CSRF exposure.** The only credential is the `Authorization` header,
+  which browsers never attach on their own, so CSRF protection is off by design. Tokens in query
+  strings or form bodies are ignored.
+- **The signing key** comes only from external configuration and must be at least 256 bits. The
+  application fails fast without it. Changing it logs everyone out.
+- **Known limits:**
+  - A token stays valid until it expires, so a role change or a disabled account takes effect at
+    the next login.
+  - Login has no rate limiting yet; it comes with Redis in Phase 3.
+
 ## Project layout
 
 ```text
@@ -411,19 +513,20 @@ themselves, and database duplicates and stale versions are translated automatica
 ├── backend/                     Spring Boot application (Maven)
 │   └── src/
 │       ├── main/java/com/studyroom/
-│       │   ├── auth/            registration and login (planned)
-│       │   ├── user/            accounts: User entity, Role, UserRepository
+│       │   ├── auth/            login (registration planned)
+│       │   ├── user/            accounts: User entity, Role, UserService, GET /users/me
 │       │   ├── room/            Room, Seat, RoomType, Amenity, RoomRepository, SeatRepository
 │       │   ├── reservation/     reservations and their lifecycle (planned)
 │       │   ├── availability/    availability queries and caching (planned)
-│       │   ├── security/        Spring Security and JWT (planned)
+│       │   ├── security/        Spring Security: JWT issuing and validation, access rules, CurrentUser
 │       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class)
 │       │   └── config/          clock, JPA auditing, OpenAPI
 │       ├── main/resources/
 │       │   ├── application.yml       shared settings (no credentials)
 │       │   ├── application-dev.yml   local development database
 │       │   └── db/migration/         Flyway migrations
-│       └── test/java/com/studyroom/  unit (*Test) and integration (*IT) tests; support/ helpers
+│       ├── test/java/com/studyroom/  unit (*Test) and integration (*IT) tests; support/ helpers
+│       └── test/resources/config/    test-only settings, such as the test signing key
 ├── infra/postgres/initdb/       database init scripts (application role)
 ├── frontend/                    React + TypeScript app (Phase 4)
 ├── benchmarks/                  load tests and recorded results (Phase 3)
@@ -461,7 +564,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 3: persistence foundation (JPA, Flyway, Testcontainers) and the users table
   - [x] Step 4: rooms and seats schema
   - [x] Step 5: error handling (RFC 9457 problem details)
-  - [ ] Step 6: JWT security, login and `/users/me`
+  - [x] Step 6: JWT security, login and `/users/me`
   - [ ] Step 7: student registration
   - [ ] Step 8: demo seed data
   - [ ] Step 9: room browsing API

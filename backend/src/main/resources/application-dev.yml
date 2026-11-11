@@ -13,3 +13,14 @@ spring:
     url: jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/${POSTGRES_DB:studyroom}?ApplicationName=study-room-reservation
     username: ${STUDYROOM_DB_USERNAME}
     password: ${STUDYROOM_DB_PASSWORD}
+
+# The JWT signing key comes from STUDYROOM_JWT_SECRET, in the environment or in .env like the
+# database credentials (see .env.example and README.md).
+
+# API docs and Swagger UI are a development convenience, off by default. SecurityConfig makes them
+# public while they're enabled.
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    enabled: true

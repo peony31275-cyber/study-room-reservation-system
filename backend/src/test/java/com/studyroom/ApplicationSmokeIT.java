@@ -2,12 +2,15 @@ package com.studyroom;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.studyroom.security.TokenService;
 import com.studyroom.support.TestcontainersConfiguration;
+import com.studyroom.user.Role;
 import java.net.http.HttpClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
@@ -22,13 +25,21 @@ import org.springframework.test.web.servlet.client.RestTestClient;
  *
  * <p>The application now needs a database, so this test runs against a throwaway PostgreSQL
  * container. Flyway migrates it and Hibernate validates the schema before any check runs.
+ *
+ * <p>The API docs are off by default. This test turns them on, as the dev profile does;
+ * {@code SecurityRulesIT} checks that they stay hidden otherwise.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "springdoc.api-docs.enabled=true",
+        "springdoc.swagger-ui.enabled=true"})
 @Import(TestcontainersConfiguration.class)
 class ApplicationSmokeIT {
 
     @LocalServerPort
     private int port;
+
+    @Autowired
+    private TokenService tokens;
 
     private RestTestClient client;
 
@@ -66,7 +77,13 @@ class ApplicationSmokeIT {
     @ParameterizedTest
     @ValueSource(strings = {"/actuator/env", "/actuator/beans", "/actuator/configprops"})
     void sensitiveActuatorEndpointsAreNotExposed(String endpointPath) {
+        // Anonymous callers are turned away before the endpoint is even looked up...
         client.get().uri(endpointPath)
+                .exchange()
+                .expectStatus().isUnauthorized();
+        // ...and the endpoints don't exist, even for an administrator.
+        client.get().uri(endpointPath)
+                .header(HttpHeaders.AUTHORIZATION, bearer(Role.ADMIN))
                 .exchange()
                 .expectStatus().isNotFound();
     }
@@ -81,6 +98,22 @@ class ApplicationSmokeIT {
                 .jsonPath("$.openapi").<String>value(version -> assertThat(version).startsWith("3."))
                 .jsonPath("$.info.title").isEqualTo("Study Room Reservation API")
                 .jsonPath("$.info.version").isEqualTo("v1");
+    }
+
+    @Test
+    void openApiDocumentDeclaresBearerAuthentication() {
+        client.get().uri("/v3/api-docs")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.components.securitySchemes.bearerAuth.type").isEqualTo("http")
+                .jsonPath("$.components.securitySchemes.bearerAuth.scheme").isEqualTo("bearer")
+                .jsonPath("$.components.securitySchemes.bearerAuth.bearerFormat").isEqualTo("JWT")
+                .jsonPath("$.security[0].bearerAuth").exists()
+                // The login opts out: it's the one operation that needs no token.
+                .jsonPath("$.paths['/api/v1/auth/login'].post.security").isArray()
+                .jsonPath("$.paths['/api/v1/auth/login'].post.security").isEmpty()
+                .jsonPath("$.paths['/api/v1/users/me'].get").exists();
     }
 
     @Test
@@ -105,6 +138,7 @@ class ApplicationSmokeIT {
     @Test
     void unknownPathsAnswerWithAProblemDocument() {
         client.get().uri("/api/v1/no-such-endpoint")
+                .header(HttpHeaders.AUTHORIZATION, bearer(Role.STUDENT))
                 .exchange()
                 .expectStatus().isNotFound()
                 .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON)
@@ -123,5 +157,10 @@ class ApplicationSmokeIT {
                 .expectStatus().isOk()
                 .expectBody()
                 .jsonPath("$.url").isEqualTo("/v3/api-docs");
+    }
+
+    /** An Authorization header for an account with this role. No account is needed for these paths. */
+    private String bearer(Role role) {
+        return "Bearer " + tokens.issue(1, role).value();
     }
 }

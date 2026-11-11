@@ -7,6 +7,7 @@ import com.jayway.jsonpath.JsonPath;
 import com.studyroom.room.Room;
 import com.studyroom.room.RoomType;
 import com.studyroom.room.Seat;
+import com.studyroom.security.TokenService;
 import com.studyroom.support.TestcontainersConfiguration;
 import com.studyroom.user.Role;
 import com.studyroom.user.User;
@@ -22,9 +23,11 @@ import java.time.LocalTime;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -44,7 +47,7 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>A test-only controller calls a {@code @Repository} probe. The probe writes through JPA and
  * JDBC exactly as production code will, so the exceptions are genuine PostgreSQL errors, wrapped
  * the way Spring and Hibernate wrap them. Both classes are nested here, so no other context
- * contains them.
+ * contains them. Requests carry a student's access token, as every API call must.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import({TestcontainersConfiguration.class, DatabaseErrorHandlingIT.DatabaseProbe.class, DatabaseErrorHandlingIT.ProbeController.class})
@@ -55,6 +58,9 @@ class DatabaseErrorHandlingIT {
 
     @LocalServerPort
     private int port;
+
+    @Autowired
+    private TokenService tokens;
 
     private final HttpClient http = HttpClient.newHttpClient();
 
@@ -163,6 +169,7 @@ class DatabaseErrorHandlingIT {
 
     private HttpResponse<String> post(String pathAndQuery) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + pathAndQuery))
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokens.issue(1, Role.STUDENT).value())
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
         return http.send(request, HttpResponse.BodyHandlers.ofString());
