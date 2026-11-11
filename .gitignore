@@ -37,6 +37,8 @@ dist/
 .env
 .env.*
 !.env.example
+# The PostgreSQL superuser's password (template: infra/postgres/superuser.env.example)
+infra/postgres/superuser.env
 
 # ---- Logs and OS files ----
 *.log

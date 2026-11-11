@@ -11,6 +11,7 @@ import jakarta.persistence.EntityManager;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import javax.sql.DataSource;
+import org.hibernate.Session;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -157,6 +158,35 @@ class UserRepositoryIT {
                 .isTrue();
         entityManager.clear();
         assertThat(users.findById(id).orElseThrow().getCreatedAt()).isEqualTo(START);
+    }
+
+    // ---- The status read by authorization ----
+
+    @Test
+    void readsAnAccountsStatusWithoutLoadingTheEntity() {
+        Long id = users.saveAndFlush(new User("kim@example.com", "hash-kim", "Kim", Role.ADMIN)).getId();
+        entityManager.clear();
+
+        assertThat(users.findStatusById(id)).contains(new AccountStatus(id, Role.ADMIN, true));
+        // Only the three columns were read; no User, and so no password hash, entered the session.
+        assertThat(entityManager.unwrap(Session.class).getStatistics().getEntityCount()).isZero();
+    }
+
+    @Test
+    void theStatusIsReadFromTheCurrentRow() {
+        User disabled = new User("lee@example.com", "hash-lee", "Lee", Role.STUDENT);
+        disabled.disable();
+        Long id = users.saveAndFlush(disabled).getId();
+        // Changed behind JPA's back, as an administrator might.
+        jdbc.update("UPDATE app_user SET role = 'ADMIN' WHERE id = ?", id);
+        entityManager.clear();
+
+        assertThat(users.findStatusById(id)).contains(new AccountStatus(id, Role.ADMIN, false));
+    }
+
+    @Test
+    void anUnknownIdHasNoStatus() {
+        assertThat(users.findStatusById(Long.MAX_VALUE)).isEmpty();
     }
 
     private String storedRole(Long id) {

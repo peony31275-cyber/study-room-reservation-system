@@ -69,6 +69,27 @@ class UserServiceTest {
                 .hasMessage("User 99 was not found.");
     }
 
+    @Test
+    void theAccountStatusComesFromTheStatusProjection() {
+        when(repository.findStatusById(7L)).thenReturn(Optional.of(new AccountStatus(7L, Role.ADMIN, false)));
+
+        assertThat(users.findAccountStatus(7L)).contains(new AccountStatus(7L, Role.ADMIN, false));
+    }
+
+    @Test
+    void aMissingAccountHasNoStatus() {
+        when(repository.findStatusById(99L)).thenReturn(Optional.empty());
+
+        assertThat(users.findAccountStatus(99L)).isEmpty();
+    }
+
+    @Test
+    void theAccountStatusCarriesNeitherCredentialsNorPersonalData() {
+        assertThat(AccountStatus.class.getRecordComponents())
+                .extracting(component -> component.getName())
+                .containsExactly("userId", "role", "enabled");
+    }
+
     private static User storedUser(long id, String email, Role role) {
         User user = new User(email, HASH, role == Role.ADMIN ? "Ada Admin" : "Sam Student", role);
         ReflectionTestUtils.setField(user, "id", id);

@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.studyroom.security.TokenService;
 import com.studyroom.support.TestcontainersConfiguration;
 import com.studyroom.user.Role;
+import com.studyroom.user.TestUsers;
 import java.net.http.HttpClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,7 +33,7 @@ import org.springframework.test.web.servlet.client.RestTestClient;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "springdoc.api-docs.enabled=true",
         "springdoc.swagger-ui.enabled=true"})
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestUsers.class})
 class ApplicationSmokeIT {
 
     @LocalServerPort
@@ -40,6 +41,9 @@ class ApplicationSmokeIT {
 
     @Autowired
     private TokenService tokens;
+
+    @Autowired
+    private TestUsers testUsers;
 
     private RestTestClient client;
 
@@ -159,8 +163,11 @@ class ApplicationSmokeIT {
                 .jsonPath("$.url").isEqualTo("/v3/api-docs");
     }
 
-    /** An Authorization header for an account with this role. No account is needed for these paths. */
+    /**
+     * An Authorization header for a new fixture account with this role. The account must exist:
+     * every request is authorized with its account as stored in the database.
+     */
     private String bearer(Role role) {
-        return "Bearer " + tokens.issue(1, role).value();
+        return "Bearer " + tokens.issue(testUsers.withRole(role).id(), role).value();
     }
 }

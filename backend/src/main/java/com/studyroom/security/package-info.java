@@ -12,6 +12,10 @@
  *       parameter</li>
  * </ul>
  *
- * <p>Status: implemented in Phase 1, Step 6.
+ * <p>The token proves who the caller is. What the caller may do follows the database: every
+ * request with a valid token reads the account's current role and enabled flag, so disabling an
+ * account or changing its role applies to the very next request.
+ *
+ * <p>Status: implemented in Phase 1, Step 6; authorization from the database added in Step 6.1.
  */
 package com.studyroom.security;

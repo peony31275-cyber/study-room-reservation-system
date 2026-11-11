@@ -18,8 +18,9 @@ import org.springframework.security.web.AuthenticationEntryPoint;
  * <ul>
  *   <li>No access token, or credentials that aren't a Bearer token: 401
  *       {@code AUTHENTICATION_REQUIRED}, challenge {@code Bearer}.</li>
- *   <li>A malformed, expired, forged or otherwise invalid token: 401 {@code INVALID_ACCESS_TOKEN},
- *       challenge {@code Bearer error="invalid_token"}.</li>
+ *   <li>A malformed, expired, forged or otherwise invalid token, or a valid one whose account has
+ *       since been deleted or disabled: 401 {@code INVALID_ACCESS_TOKEN}, challenge
+ *       {@code Bearer error="invalid_token"}.</li>
  *   <li>An ambiguous request, such as one carrying two tokens: 400 {@code INVALID_REQUEST},
  *       challenge {@code Bearer error="invalid_request"}.</li>
  * </ul>
@@ -30,7 +31,8 @@ final class ProblemAuthenticationEntryPoint implements AuthenticationEntryPoint 
 
     static final String AUTHENTICATION_REQUIRED_DETAIL =
             "This request needs an access token. Log in, then send the token as 'Authorization: Bearer <token>'.";
-    static final String INVALID_TOKEN_DETAIL = "The access token is invalid or has expired. Log in again to get a new one.";
+    static final String INVALID_TOKEN_DETAIL =
+            "The access token is invalid or has expired, or its account is no longer active. Log in again to get a new one.";
     static final String INVALID_REQUEST_DETAIL =
             "The request's access token is ambiguous. Send exactly one token, in the Authorization header.";
 

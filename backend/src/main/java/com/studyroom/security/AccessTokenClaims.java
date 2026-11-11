@@ -16,7 +16,12 @@ import java.util.stream.Collectors;
  */
 final class AccessTokenClaims {
 
-    /** The account's role, one of {@link Role}'s names. Only the server sets it, at login. */
+    /**
+     * The account's role at login, one of {@link Role}'s names. Only the server sets it, and it's
+     * informational: a client may use it to adapt its interface. Authorization never reads it. The
+     * role in force is read from the database on every request ({@link AccountPrincipalConverter}),
+     * so a claim made stale by a role change grants nothing.
+     */
     static final String ROLE = "role";
 
     /** Spring Security's prefix for role authorities: {@code STUDENT} becomes {@code ROLE_STUDENT}. */

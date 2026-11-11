@@ -32,7 +32,10 @@ public enum ErrorCode {
 
     /** The request needs an access token and carries none. */
     AUTHENTICATION_REQUIRED(HttpStatus.UNAUTHORIZED),
-    /** The access token is malformed, expired, or wasn't issued by this service. */
+    /**
+     * The access token is malformed, expired, or wasn't issued by this service, or its account has
+     * since been deleted or disabled.
+     */
     INVALID_ACCESS_TOKEN(HttpStatus.UNAUTHORIZED),
     /** The email address and password of a login don't match an active account. */
     INVALID_CREDENTIALS(HttpStatus.UNAUTHORIZED),

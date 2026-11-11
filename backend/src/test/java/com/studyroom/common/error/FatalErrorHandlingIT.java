@@ -7,6 +7,7 @@ import com.jayway.jsonpath.JsonPath;
 import com.studyroom.security.TokenService;
 import com.studyroom.support.TestcontainersConfiguration;
 import com.studyroom.user.Role;
+import com.studyroom.user.TestUsers;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -30,11 +31,11 @@ import org.springframework.web.bind.annotation.RestController;
  * {@code server.error.*} settings exclude messages, exception names and stack traces.
  *
  * <p>The test-only controller is nested here, so no other context contains it. The request carries
- * a student's access token, so it reaches the controller; Spring Security lets the error dispatch to
- * {@code /error} through, so the fallback keeps its real status.
+ * a fixture student's access token, so it reaches the controller; Spring Security lets the error
+ * dispatch to {@code /error} through, so the fallback keeps its real status.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Import({TestcontainersConfiguration.class, FatalErrorHandlingIT.ProbeController.class})
+@Import({TestcontainersConfiguration.class, TestUsers.class, FatalErrorHandlingIT.ProbeController.class})
 class FatalErrorHandlingIT {
 
     private static final String SECRET = "secret-7f3a";
@@ -45,13 +46,16 @@ class FatalErrorHandlingIT {
     @Autowired
     private TokenService tokens;
 
+    @Autowired
+    private TestUsers testUsers;
+
     private final HttpClient http = HttpClient.newHttpClient();
 
     @Test
     void aFatalErrorReachesTheClientAsAGeneric500FromTheContainer() throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/test/fatal-errors"))
                 .header(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
-                .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokens.issue(1, Role.STUDENT).value())
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + tokens.issue(testUsers.student().id(), Role.STUDENT).value())
                 .GET()
                 .build();
 

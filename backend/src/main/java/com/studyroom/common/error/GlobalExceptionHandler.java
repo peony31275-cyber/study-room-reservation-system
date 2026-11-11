@@ -67,7 +67,11 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     static final String NOT_FOUND_DETAIL = "No resource exists at this path.";
     static final String OPTIMISTIC_LOCK_DETAIL =
             "The resource was changed by someone else in the meantime. Reload it and try again.";
-    static final String UNEXPECTED_DETAIL = "An unexpected error occurred.";
+    /**
+     * The detail of every 500 problem, wherever it's written: here, and in the security filter chain
+     * when an access token can't be checked.
+     */
+    public static final String UNEXPECTED_DETAIL = "An unexpected error occurred.";
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 

@@ -12,6 +12,7 @@ import com.studyroom.security.AccessToken;
 import com.studyroom.security.JwtConfig;
 import com.studyroom.security.SecurityConfig;
 import com.studyroom.support.TestClockConfiguration;
+import com.studyroom.user.UserService;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
@@ -45,6 +46,13 @@ class AuthControllerTest {
 
     @MockitoBean
     private AuthService authService;
+
+    /**
+     * Needed by the security configuration, which loads the account of every bearer token. The
+     * login itself reads no token, so it never calls this mock.
+     */
+    @MockitoBean
+    private UserService users;
 
     @Test
     void aSuccessfulLoginReturnsTheTokenAndForbidsCaching() throws Exception {

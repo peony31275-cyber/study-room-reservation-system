@@ -32,16 +32,29 @@ final class SecurityProblemWriter {
     }
 
     /**
-     * Writes a problem with the status of {@code code}.
+     * Writes a problem with the status of {@code code}, and an authentication challenge.
      *
      * @param wwwAuthenticate the RFC 6750 challenge for the {@code WWW-Authenticate} header
      */
     void write(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail,
             String wwwAuthenticate) throws IOException {
+        writeProblem(request, response, code, detail, wwwAuthenticate);
+    }
+
+    /** Writes a problem with the status of {@code code}, without a challenge: for server errors. */
+    void write(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail)
+            throws IOException {
+        writeProblem(request, response, code, detail, null);
+    }
+
+    private void writeProblem(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail,
+            String wwwAuthenticate) throws IOException {
         ProblemDetail problem = problems.create(code, detail, request.getRequestURI());
         ServletServerHttpResponse output = new ServletServerHttpResponse(response);
         output.setStatusCode(code.status());
-        output.getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, wwwAuthenticate);
+        if (wwwAuthenticate != null) {
+            output.getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, wwwAuthenticate);
+        }
         json.write(problem, MediaType.APPLICATION_PROBLEM_JSON, output);
         output.flush();
     }

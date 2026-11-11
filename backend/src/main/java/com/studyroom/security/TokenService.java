@@ -19,6 +19,10 @@ import org.springframework.stereotype.Service;
  * <p>Every claim comes from the server: the user id and role from the caller (which reads them
  * from the database), the issuer and lifetime from {@link JwtProperties}, and the time from the
  * application {@link Clock}. Nothing a client sends ends up in a token.
+ *
+ * <p>A token identifies its account; it doesn't decide what the account may do. The
+ * {@code role} claim records the role at issue time only. Each request is authorized with the
+ * role the database holds then (see {@link SecurityConfig}).
  */
 @Service
 public class TokenService {

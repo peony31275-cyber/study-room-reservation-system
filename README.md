@@ -9,11 +9,11 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–6 are complete: the project
-> skeleton, the local PostgreSQL database, the persistence layer, the schema for user accounts,
-> rooms, seats and amenities, RFC 9457 error handling, and stateless JWT security (login,
-> `/users/me`, role-based access). Items marked *planned* below don't exist yet. See the
-> [roadmap](#roadmap).
+> **Status: early development (Phase 1, foundation).** Steps 1–6 and the Step 6.1 security
+> hardening are complete: the project skeleton, the local PostgreSQL database, the persistence
+> layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling, and
+> stateless JWT security (login, `/users/me`, role-based access checked against the database on
+> every request). Items marked *planned* below don't exist yet. See the [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -46,8 +46,9 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 ### Quick start (Windows PowerShell)
 
 ```powershell
-# From the repository root: local settings and the database
+# From the repository root: local settings, the database superuser's password file, the database
 Copy-Item .env.example .env
+Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env
 docker compose up -d --wait
 
 # A random JWT signing key, written into .env (the backend refuses to start without one)
@@ -86,13 +87,19 @@ them from the repository's `.env`, the same file Docker Compose uses. It finds t
 `../.env`, so start the backend from `backend/`. Variables set in your shell (for example
 `$env:STUDYROOM_DB_PASSWORD = "..."`) take precedence over the file.
 
-| Variable | Used by | Meaning |
-|---|---|---|
-| `POSTGRES_DB` | Compose, `dev` profile | Database name (`studyroom`) |
-| `POSTGRES_PORT` | Compose, `dev` profile | Host port of the database (`5432`) |
-| `POSTGRES_USER`, `POSTGRES_PASSWORD` | Compose | Bootstrap superuser, for maintenance through `psql` only |
-| `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
-| `STUDYROOM_JWT_SECRET` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
+**The `dev` profile imports every variable in `.env`, so `.env` holds nothing the backend
+shouldn't see.** The database superuser's password lives in `infra/postgres/superuser.env`, which
+only the PostgreSQL container reads. The backend connects as a non-superuser role and never needs
+it.
+
+| Variable | Where | Used by | Meaning |
+|---|---|---|---|
+| `POSTGRES_DB` | `.env` | Compose, `dev` profile | Database name (`studyroom`) |
+| `POSTGRES_PORT` | `.env` | Compose, `dev` profile | Host port of the database (`5432`) |
+| `POSTGRES_USER` | `.env` | Compose | The bootstrap superuser's name, for maintenance through `psql` only |
+| `POSTGRES_PASSWORD` | `infra/postgres/superuser.env` | The PostgreSQL container only | The bootstrap superuser's password. Applied only when the volume is first initialized. |
+| `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | `.env` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
+| `STUDYROOM_JWT_SECRET` | `.env` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
 
 - **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
   Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
@@ -112,6 +119,7 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 | <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON). `dev` profile only. |
 | `POST /api/v1/auth/login` | Exchanges an email and password for an access token (see [Security](#security)) |
 | `GET /api/v1/users/me` | The caller's own account. Needs a token. |
+| `GET /.well-known/oauth-protected-resource` | OAuth 2.0 protected-resource metadata (RFC 9728), served by Spring Security. Public by design. |
 
 The API docs are off by default, and in that case their paths don't exist. A demo deployment can
 turn them on with `SPRINGDOC_API_DOCS_ENABLED=true` and `SPRINGDOC_SWAGGER_UI_ENABLED=true`.
@@ -136,7 +144,7 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | Test class | Verifies |
 |---|---|
 | `UserTest`, `RoomTest`, `SeatTest` | The entities' own rules: normalization, required fields, opening hours, amenities |
-| `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps |
+| `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps, the status projection that authorization reads |
 | `RoomRepositoryIT` | Saving and finding rooms, unique codes, amenities, timestamps, version increments, wall-clock opening hours |
 | `SeatRepositoryIT` | Seats per room, unique labels, active-seat counts (capacity), lazy room loading, delete restrictions |
 | `RoomOptimisticLockingIT` | Stale concurrent updates rejected, across real committed transactions |
@@ -153,7 +161,11 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, normalized emails, credentials never exposed |
 | `AuthControllerTest` | The login endpoint with the real security configuration: public, validated, `no-store`, stale tokens ignored |
 | `AuthenticationIT` | Login over real HTTP with PostgreSQL fixture accounts: token claims, `/users/me`, indistinguishable rejections, nothing secret in the logs |
-| `SecurityRulesIT` | The access rules over real HTTP: public and protected paths, invalid tokens, roles and method security, hidden actuator endpoints and docs, no sessions |
+| `SecurityRulesIT` | The access rules over real HTTP: public and protected paths, invalid tokens, roles and method security, hidden actuator endpoints and docs, the RFC 9728 metadata, no sessions |
+| `AccountPrincipalConverterTest` | Authorities come from the stored account, never the token's `role` claim. Disabled and deleted accounts are invalid tokens, and a failed lookup is a server error. |
+| `BearerTokenAuthenticationTest` | The real filter chain with a mocked account lookup: one lookup per request and none for anonymous or invalid tokens; disabled and deleted accounts get identical 401s; a failed lookup is a 500 problem |
+| `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
+| `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
 | `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, Swagger UI, protected actuator endpoints, problem responses for unknown paths |
 
 The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
@@ -173,6 +185,7 @@ unchanged in other shells, except `Copy-Item` (use `cp`).
 
 ```powershell
 Copy-Item .env.example .env      # local settings; .env is git-ignored
+Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env   # git-ignored too
 docker compose up -d --wait      # start PostgreSQL and wait until it reports healthy
 docker compose ps                # STATUS should read "Up ... (healthy)"
 ```
@@ -181,6 +194,16 @@ docker compose ps                # STATUS should read "Up ... (healthy)"
 variable is required: without it, Compose stops with `required variable ... is missing a value`.
 The backend also needs `STUDYROOM_JWT_SECRET`, which the template leaves empty on purpose. Generate
 your own key as shown in the [quick start](#quick-start-windows-powershell).
+
+`infra/postgres/superuser.env` holds only `POSTGRES_PASSWORD`, the bootstrap superuser's password.
+It's kept out of `.env` because the backend's `dev` profile imports `.env` in full, and the backend
+must never hold superuser credentials. Compose passes this file to the PostgreSQL container alone.
+PostgreSQL applies the password only when it first initializes the volume.
+
+**Upgrading a checkout from before Step 6.1**, whose `.env` still has a `POSTGRES_PASSWORD` line:
+move that line into `infra/postgres/superuser.env` (create the file from its template), then delete
+it from `.env`. The database and its data are unaffected: the value is unchanged, and Compose keeps
+the running container.
 
 ### Everyday commands
 
@@ -210,7 +233,7 @@ restarts and container recreation.
 | Port | `5432` (`POSTGRES_PORT` in `.env`) |
 | Database | `studyroom` (`POSTGRES_DB`) |
 | Application user (what the backend uses) | `studyroom_app` (`STUDYROOM_DB_USERNAME`), password `STUDYROOM_DB_PASSWORD` |
-| Maintenance user (superuser) | `studyroom` (`POSTGRES_USER`), password `POSTGRES_PASSWORD` |
+| Maintenance user (superuser) | `studyroom` (`POSTGRES_USER`), password `POSTGRES_PASSWORD` in `infra/postgres/superuser.env` |
 | JDBC URL | `jdbc:postgresql://localhost:5432/studyroom` |
 
 - **`psql` through `docker compose exec`** runs inside the container and connects without a
@@ -270,6 +293,7 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 |---|---|
 | `docker` commands fail with `error during connect` (often mentioning `dockerDesktopLinuxEngine`) | Docker Desktop isn't running. Start it and retry once `docker info` succeeds. |
 | `required variable ... is missing a value` | `.env` is missing, or lacks a variable that `.env.example` has. Copy the template or add the variable. |
+| `env file ...\infra\postgres\superuser.env not found` | Create it: `Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env`. For a database initialized before Step 6.1, move the `POSTGRES_PASSWORD` line from `.env` into it instead (see [First start](#first-start)). |
 | Port 5432 is "already allocated" or "not available" | Another program is using it. Find it with `Get-NetTCPConnection -LocalPort 5432 -State Listen`, then stop that program or set `POSTGRES_PORT=5433` in `.env`. |
 | The container stays `starting` or turns `unhealthy` | Check `docker compose logs postgres` and `docker inspect --format '{{json .State.Health}}' studyroom-postgres`. |
 | The backend fails with `Could not resolve placeholder 'STUDYROOM_DB_USERNAME'` | `.env` lacks the application-role variables, or the backend wasn't started from `backend/`. |
@@ -278,7 +302,7 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 | `Validate failed ... checksum mismatch` at startup | An already-applied migration file was edited. Restore it and put the change in a new migration. |
 | `verify` fails with `Could not find a valid Docker environment` | Docker Desktop isn't running. The integration tests need it. |
 | In Git Bash, `-f /docker-entrypoint-initdb.d/...` reports "No such file" | Git Bash rewrites Unix-style paths. Prefix the command with `MSYS_NO_PATHCONV=1`, or use PowerShell. |
-| A changed `POSTGRES_PASSWORD` in `.env` has no effect | It applies only when the volume is first initialized. Change it in place with `docker compose exec postgres psql -U studyroom -d studyroom -c "ALTER ROLE studyroom PASSWORD 'new-password';"`, then update `.env` to match. |
+| A changed `POSTGRES_PASSWORD` in `infra/postgres/superuser.env` has no effect | It applies only when the volume is first initialized. Change it in place with `docker compose exec postgres psql -U studyroom -d studyroom -c "ALTER ROLE studyroom PASSWORD 'new-password';"`, then update the file to match. |
 | You want to start over with an empty database (**deletes all data**) | `docker compose down -v`, then `docker compose up -d --wait`. The role script runs again automatically. |
 
 ## Database migrations (Flyway)
@@ -436,7 +460,8 @@ themselves, and database duplicates and stale versions are translated automatica
 
 The API is stateless: every request after login carries a signed JWT access token in the
 `Authorization` header. Spring Security's OAuth2 resource server validates the token; there's no
-hand-written token filter. The full design is in [docs/architecture.md §10](docs/architecture.md#10-security).
+hand-written token filter. **The token proves who the caller is; PostgreSQL decides what they may
+do,** on every request. The full design is in [docs/architecture.md §10](docs/architecture.md#10-security).
 
 **Logging in.** There's no registration yet (Step 7) and no demo data (Step 8), so in development
 an account has to exist in the database first. The tests create their own fixture accounts.
@@ -458,7 +483,7 @@ A successful login answers with `Cache-Control: no-store`:
 | Claim | Value |
 |---|---|
 | `sub` | The account id |
-| `role` | `STUDENT` or `ADMIN`, read from the database at login, never from the request |
+| `role` | `STUDENT` or `ADMIN`, read from the database at login, never from the request. Informational only: clients may use it to adapt their interface, but authorization never reads it. |
 | `iss` | `study-room-reservation` |
 | `iat`, `exp` | Issue and expiry time. The lifetime is 60 minutes by default (`studyroom.security.jwt.access-token-lifetime`). |
 | `jti` | A unique token id |
@@ -467,17 +492,34 @@ Only HS256 signatures made with the configured key are accepted. Unsigned tokens
 tampered or expired tokens, and tokens with missing or invalid claims are all rejected. There are
 no refresh tokens yet: a client logs in again when its token expires.
 
+**Authorization reads the database, on every request.** Once a token's signature and claims check
+out, the backend reads the account's current role and enabled flag from PostgreSQL. It's one
+primary-key lookup, which loads neither the password hash nor the email.
+
+| The account in the database | What a request with an existing token gets |
+|---|---|
+| Enabled | Access according to the role stored *now* |
+| Role changed since login | The new role, from the very next request. A promotion applies at once, and a demoted admin loses admin access at once. |
+| Disabled | 401 `INVALID_ACCESS_TOKEN` |
+| Deleted | The same 401: the response doesn't reveal which case applied |
+| Can't be read (database unavailable) | 500 `INTERNAL_SERVER_ERROR`. Access is never granted. |
+
+The token's `role` claim never becomes an authority, so an outdated `ADMIN` claim grants nothing.
+Requests without a token, and tokens that fail validation, are turned away before any database
+access.
+
 **Who may call what.**
 
 | Endpoint | Access |
 |---|---|
 | `POST /api/v1/auth/login`, `GET /actuator/health` (and its probes) | Public |
 | Swagger UI and `/v3/api-docs` | Public in the `dev` profile only. Off, and absent, elsewhere. |
+| `GET /.well-known/oauth-protected-resource` | Public: RFC 9728 metadata (base URL, token in the header only), served by Spring Security |
 | `/api/v1/admin/**`, and every actuator endpoint besides health | `ADMIN` only |
 | Everything else, including `GET /api/v1/users/me` and unknown paths | Any valid token |
 
-Roles map to Spring Security authorities `ROLE_STUDENT` and `ROLE_ADMIN`, and `@PreAuthorize`
-method security is enabled for administrative services.
+The account's current role maps to Spring Security authority `ROLE_STUDENT` or `ROLE_ADMIN`, and
+`@PreAuthorize` method security is enabled for administrative services.
 
 **Errors** are problem documents like any other (see [Error responses](#error-responses)), with the
 RFC 6750 `WWW-Authenticate` challenge:
@@ -485,8 +527,9 @@ RFC 6750 `WWW-Authenticate` challenge:
 | Situation | Status, `code` | `WWW-Authenticate` |
 |---|---|---|
 | No token | 401 `AUTHENTICATION_REQUIRED` | `Bearer` |
-| Invalid or expired token | 401 `INVALID_ACCESS_TOKEN` | `Bearer error="invalid_token"` |
-| Wrong role | 403 `ACCESS_DENIED` | `Bearer error="insufficient_scope"` |
+| Invalid or expired token, or its account disabled or deleted since | 401 `INVALID_ACCESS_TOKEN` | `Bearer error="invalid_token"` |
+| Wrong role (the role stored now) | 403 `ACCESS_DENIED` | `Bearer error="insufficient_scope"` |
+| The token's account can't be read (database unavailable) | 500 `INTERNAL_SERVER_ERROR` | None (the token isn't at fault) |
 | Rejected login | 401 `INVALID_CREDENTIALS` | None (the login doesn't use HTTP authentication) |
 
 **Security properties.**
@@ -501,9 +544,14 @@ RFC 6750 `WWW-Authenticate` challenge:
   strings or form bodies are ignored.
 - **The signing key** comes only from external configuration and must be at least 256 bits. The
   application fails fast without it. Changing it logs everyone out.
+- **The database superuser's password never reaches the backend.** It lives in
+  `infra/postgres/superuser.env`, which only the PostgreSQL container reads, not in the `.env` that
+  the `dev` profile imports.
 - **Known limits:**
-  - A token stays valid until it expires, so a role change or a disabled account takes effect at
-    the next login.
+  - A single token can't be revoked before it expires (no logout yet). Disabling the account stops
+    all of its tokens at once.
+  - Every authenticated request costs one primary-key query. While the database is down,
+    authenticated requests fail with 500 (by design: fail closed).
   - Login has no rate limiting yet; it comes with Redis in Phase 3.
 
 ## Project layout
@@ -527,7 +575,9 @@ RFC 6750 `WWW-Authenticate` challenge:
 │       │   └── db/migration/         Flyway migrations
 │       ├── test/java/com/studyroom/  unit (*Test) and integration (*IT) tests; support/ helpers
 │       └── test/resources/config/    test-only settings, such as the test signing key
-├── infra/postgres/initdb/       database init scripts (application role)
+├── infra/postgres/
+│   ├── initdb/                  database init scripts (application role)
+│   └── superuser.env.example    template for the git-ignored superuser password file (container only)
 ├── frontend/                    React + TypeScript app (Phase 4)
 ├── benchmarks/                  load tests and recorded results (Phase 3)
 ├── docs/                        architecture and decision records
@@ -565,6 +615,8 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 4: rooms and seats schema
   - [x] Step 5: error handling (RFC 9457 problem details)
   - [x] Step 6: JWT security, login and `/users/me`
+  - [x] Step 6.1: security hardening (authorization from the database on every request; the
+    superuser password kept out of the backend)
   - [ ] Step 7: student registration
   - [ ] Step 8: demo seed data
   - [ ] Step 9: room browsing API

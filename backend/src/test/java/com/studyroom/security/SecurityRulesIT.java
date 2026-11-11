@@ -1,5 +1,8 @@
 package com.studyroom.security;
 
+import static com.studyroom.security.SecurityProbes.ADMIN_PROBE;
+import static com.studyroom.security.SecurityProbes.ADMIN_SERVICE;
+import static com.studyroom.security.SecurityProbes.WHOAMI;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.jayway.jsonpath.DocumentContext;
@@ -7,6 +10,8 @@ import com.jayway.jsonpath.JsonPath;
 import com.studyroom.support.TestJwts;
 import com.studyroom.support.TestcontainersConfiguration;
 import com.studyroom.user.Role;
+import com.studyroom.user.TestUsers;
+import com.studyroom.user.TestUsers.TestUser;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -26,22 +31,19 @@ import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.security.access.prepost.PreAuthorize;
-import org.springframework.stereotype.Service;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
 
 /**
  * The HTTP security rules over real HTTP, against the complete application and a real PostgreSQL
  * container: which endpoints are public, how anonymous and invalid requests are answered, and what
  * each role may do.
  *
- * <p>Endpoints that don't exist yet stand in as test-only probes nested here: an admin endpoint, an
- * authenticated one, and one calling a {@code @PreAuthorize} service. No other context contains
- * them. Every request uses the default configuration, in which the API docs are off.
+ * <p>Endpoints that don't exist yet stand in as test-only probes ({@link SecurityProbes}). Tokens
+ * belong to committed fixture accounts ({@link TestUsers}), because every request is authorized
+ * with its account as stored in the database. Every request uses the default configuration, in
+ * which the API docs are off.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@Import({TestcontainersConfiguration.class, SecurityRulesIT.ProbeController.class, SecurityRulesIT.AdminOnlyService.class})
+@Import({TestcontainersConfiguration.class, TestUsers.class, SecurityProbes.class})
 class SecurityRulesIT {
 
     @LocalServerPort
@@ -49,6 +51,9 @@ class SecurityRulesIT {
 
     @Autowired
     private TokenService tokens;
+
+    @Autowired
+    private TestUsers testUsers;
 
     @Autowired
     private JwtProperties jwtProperties;
@@ -66,6 +71,19 @@ class SecurityRulesIT {
         assertThat(get(path, null).statusCode()).isEqualTo(200);
     }
 
+    @Test
+    void theProtectedResourceMetadataIsPublicAndAccurate() throws Exception {
+        // Spring Security's RFC 9728 discovery document, public by design. The exact content is
+        // pinned, so anything a future version adds gets reviewed.
+        HttpResponse<String> response = get("/.well-known/oauth-protected-resource", null);
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(JsonPath.parse(response.body()).read("$", Map.class)).isEqualTo(Map.of(
+                "resource", "http://localhost:" + port,
+                "bearer_methods_supported", List.of("header"),
+                "tls_client_certificate_bound_access_tokens", false));
+    }
+
     // ---- Everything else needs a token ----
 
     @ParameterizedTest
@@ -80,19 +98,19 @@ class SecurityRulesIT {
 
     @Test
     void aTokenInTheQueryStringIsIgnored() throws Exception {
-        String token = tokens.issue(1, Role.STUDENT).value();
+        String token = token(testUsers.student());
 
-        HttpResponse<String> response = get("/api/v1/test-probe/whoami?access_token=" + token, null);
+        HttpResponse<String> response = get(WHOAMI + "?access_token=" + token, null);
 
-        assertProblem(response, 401, "AUTHENTICATION_REQUIRED", "/api/v1/test-probe/whoami");
+        assertProblem(response, 401, "AUTHENTICATION_REQUIRED", WHOAMI);
     }
 
     @Test
     void otherAuthorizationSchemesAreNotAccepted() throws Exception {
-        HttpResponse<String> response = send(request("/api/v1/test-probe/whoami")
+        HttpResponse<String> response = send(request(WHOAMI)
                 .header(HttpHeaders.AUTHORIZATION, "Basic c3R1ZGVudDpwYXNzd29yZA=="));
 
-        assertProblem(response, 401, "AUTHENTICATION_REQUIRED", "/api/v1/test-probe/whoami");
+        assertProblem(response, 401, "AUTHENTICATION_REQUIRED", WHOAMI);
     }
 
     // ---- Invalid tokens ----
@@ -125,11 +143,11 @@ class SecurityRulesIT {
 
     @Test
     void aStudentCannotPromoteThemselvesByEditingTheirToken() throws Exception {
-        String studentToken = tokens.issue(1, Role.STUDENT).value();
+        String studentToken = token(testUsers.student());
         Map<String, Object> claims = TestJwts.payload(studentToken);
         claims.put("role", "ADMIN");
 
-        assertInvalidToken(TestJwts.withPayload(studentToken, claims), "/api/v1/admin/test-probe");
+        assertInvalidToken(TestJwts.withPayload(studentToken, claims), ADMIN_PROBE);
     }
 
     // ---- Roles ----
@@ -137,26 +155,28 @@ class SecurityRulesIT {
     @Test
     void bothRolesCanUseAuthenticatedEndpoints() throws Exception {
         for (Role role : Role.values()) {
-            HttpResponse<String> response = get("/api/v1/test-probe/whoami", tokens.issue(7, role).value());
+            TestUser account = testUsers.withRole(role);
+
+            HttpResponse<String> response = get(WHOAMI, token(account));
 
             assertThat(response.statusCode()).isEqualTo(200);
             assertThat(JsonPath.parse(response.body()).read("$", Map.class))
-                    .isEqualTo(Map.of("id", 7, "role", role.name()));
+                    .isEqualTo(Map.of("id", (int) account.id(), "role", role.name()));
         }
     }
 
     @Test
     void aStudentIsDeniedAdminEndpoints() throws Exception {
-        HttpResponse<String> response = get("/api/v1/admin/test-probe", tokens.issue(1, Role.STUDENT).value());
+        HttpResponse<String> response = get(ADMIN_PROBE, token(testUsers.student()));
 
-        assertProblem(response, 403, "ACCESS_DENIED", "/api/v1/admin/test-probe");
+        assertProblem(response, 403, "ACCESS_DENIED", ADMIN_PROBE);
         assertThat(response.headers().firstValue(HttpHeaders.WWW_AUTHENTICATE))
                 .hasValue("Bearer error=\"insufficient_scope\"");
     }
 
     @Test
     void anAdminCanUseAdminEndpoints() throws Exception {
-        HttpResponse<String> response = get("/api/v1/admin/test-probe", tokens.issue(2, Role.ADMIN).value());
+        HttpResponse<String> response = get(ADMIN_PROBE, token(testUsers.admin()));
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(JsonPath.parse(response.body()).read("$.role", String.class)).isEqualTo("ADMIN");
@@ -164,14 +184,14 @@ class SecurityRulesIT {
 
     @Test
     void methodSecurityDeniesAStudentWith403NotA500() throws Exception {
-        HttpResponse<String> response = get("/api/v1/test-probe/admin-service", tokens.issue(1, Role.STUDENT).value());
+        HttpResponse<String> response = get(ADMIN_SERVICE, token(testUsers.student()));
 
-        assertProblem(response, 403, "ACCESS_DENIED", "/api/v1/test-probe/admin-service");
+        assertProblem(response, 403, "ACCESS_DENIED", ADMIN_SERVICE);
     }
 
     @Test
     void methodSecurityAllowsAnAdmin() throws Exception {
-        HttpResponse<String> response = get("/api/v1/test-probe/admin-service", tokens.issue(2, Role.ADMIN).value());
+        HttpResponse<String> response = get(ADMIN_SERVICE, token(testUsers.admin()));
 
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(JsonPath.parse(response.body()).read("$.result", String.class)).isEqualTo("admin work done");
@@ -184,33 +204,33 @@ class SecurityRulesIT {
             "/actuator/heapdump", "/actuator/threaddump"})
     void managementEndpointsBeyondHealthAreNeitherPublicNorExposed(String path) throws Exception {
         assertThat(get(path, null).statusCode()).as("anonymous").isEqualTo(401);
-        assertThat(get(path, tokens.issue(1, Role.STUDENT).value()).statusCode()).as("student").isEqualTo(403);
-        assertThat(get(path, tokens.issue(2, Role.ADMIN).value()).statusCode()).as("admin: not exposed").isEqualTo(404);
+        assertThat(get(path, token(testUsers.student())).statusCode()).as("student").isEqualTo(403);
+        assertThat(get(path, token(testUsers.admin())).statusCode()).as("admin: not exposed").isEqualTo(404);
     }
 
     @Test
     void theActuatorIndexIsForAdminsOnly() throws Exception {
         assertThat(get("/actuator", null).statusCode()).isEqualTo(401);
-        assertThat(get("/actuator", tokens.issue(1, Role.STUDENT).value()).statusCode()).isEqualTo(403);
+        assertThat(get("/actuator", token(testUsers.student())).statusCode()).isEqualTo(403);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"/v3/api-docs", "/swagger-ui.html", "/swagger-ui/index.html"})
     void apiDocsAreNeitherPublicNorServedByDefault(String path) throws Exception {
         assertThat(get(path, null).statusCode()).as("anonymous").isEqualTo(401);
-        assertThat(get(path, tokens.issue(2, Role.ADMIN).value()).statusCode()).as("admin: docs are off").isEqualTo(404);
+        assertThat(get(path, token(testUsers.admin())).statusCode()).as("admin: docs are off").isEqualTo(404);
     }
 
     // ---- Statelessness and default headers ----
 
     @Test
     void noResponseCreatesASession() throws Exception {
-        String token = tokens.issue(1, Role.STUDENT).value();
+        String token = token(testUsers.student());
 
         List<HttpResponse<String>> responses = List.of(
-                get("/api/v1/test-probe/whoami", token),     // 200
-                get("/api/v1/users/me", null),                 // 401
-                get("/api/v1/admin/test-probe", token));     // 403
+                get(WHOAMI, token),                 // 200
+                get("/api/v1/users/me", null),      // 401
+                get(ADMIN_PROBE, token));           // 403
 
         assertThat(responses).allSatisfy(response ->
                 assertThat(response.headers().firstValue(HttpHeaders.SET_COOKIE)).isEmpty());
@@ -218,7 +238,7 @@ class SecurityRulesIT {
 
     @Test
     void springSecuritysDefaultHeadersAreKept() throws Exception {
-        HttpResponse<String> response = get("/api/v1/test-probe/whoami", tokens.issue(1, Role.STUDENT).value());
+        HttpResponse<String> response = get(WHOAMI, token(testUsers.student()));
 
         assertThat(response.headers().firstValue("X-Content-Type-Options")).hasValue("nosniff");
         assertThat(response.headers().firstValue("X-Frame-Options")).hasValue("DENY");
@@ -228,8 +248,13 @@ class SecurityRulesIT {
 
     // ---- Helpers ----
 
+    /** A genuine token for a committed account, as its login would issue. */
+    private String token(TestUser account) {
+        return tokens.issue(account.id(), account.role()).value();
+    }
+
     private void assertInvalidToken(String token) throws Exception {
-        assertInvalidToken(token, "/api/v1/test-probe/whoami");
+        assertInvalidToken(token, WHOAMI);
     }
 
     private void assertInvalidToken(String token, String path) throws Exception {
@@ -273,42 +298,5 @@ class SecurityRulesIT {
 
     private HttpResponse<String> send(HttpRequest.Builder request) throws Exception {
         return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
-    }
-
-    /** Test-only endpoints for rules that no production endpoint exercises yet. */
-    @RestController
-    static class ProbeController {
-
-        private final AdminOnlyService adminOnly;
-
-        ProbeController(AdminOnlyService adminOnly) {
-            this.adminOnly = adminOnly;
-        }
-
-        @GetMapping("/api/v1/test-probe/whoami")
-        Map<String, Object> whoAmI(CurrentUser user) {
-            return Map.of("id", user.id(), "role", user.role().name());
-        }
-
-        @GetMapping("/api/v1/admin/test-probe")
-        Map<String, Object> adminProbe(CurrentUser user) {
-            return Map.of("id", user.id(), "role", user.role().name());
-        }
-
-        /** Open to any authenticated user by URL; the service's method security decides. */
-        @GetMapping("/api/v1/test-probe/admin-service")
-        Map<String, String> adminService() {
-            return Map.of("result", adminOnly.run());
-        }
-    }
-
-    /** Stands in for a future administrative service. */
-    @Service
-    static class AdminOnlyService {
-
-        @PreAuthorize("hasRole('ADMIN')")
-        public String run() {
-            return "admin work done";
-        }
     }
 }
