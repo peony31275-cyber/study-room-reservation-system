@@ -1,9 +1,10 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–4 are
-implemented: the project skeleton, the local PostgreSQL database, the persistence layer, and the
-`app_user`, `room`, `seat` and `room_amenity` tables. Everything else described here is planned.
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–5 are
+implemented: the project skeleton, the local PostgreSQL database, the persistence layer, the
+`app_user`, `room`, `seat` and `room_amenity` tables, and RFC 9457 error handling. Everything else
+described here is planned.
 
 ## Contents
 
@@ -504,16 +505,161 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 
 - **Paths and formats.** REST over JSON under `/api/v1`. Timestamps are ISO-8601 with an explicit
   offset.
-- **Errors** use RFC 9457 `application/problem+json` everywhere, including 401 and 403 responses from
-  the security filter chain. Each carries a stable machine-readable `code`, a `timestamp`, and
-  per-field `errors` for validation failures. Stack traces never leak.
-- **Status codes:**
-  - 400: invalid input or a broken business rule
-  - 401: missing or invalid token
-  - 403: wrong role
-  - 404: not found, or not yours
-  - 409: a conflict with current state (seat taken, overlap, quota, stale version)
 - **Pagination** uses a stable page DTO, a maximum page size and an allow-list of sort fields.
+
+### 11.1 Error responses (implemented in Step 5, package `com.studyroom.common.error`)
+
+**Format.** Every error is an RFC 9457 problem document served as `application/problem+json`,
+whatever the client's `Accept` header:
+
+- the standard members `type` (`about:blank`), `title` (the reason phrase), `status`, `detail`, and
+  `instance` (the request path, without the query string)
+- the extensions `code` (an `ErrorCode`) and `timestamp` (UTC, ISO-8601, milliseconds, from the
+  injected `Clock`)
+- for validation failures, `fieldErrors`: a sorted list of `{field, message}`
+
+Spring Framework 7 leaves `ProblemDetail.type` unset by default, which RFC 9457 reads as
+`about:blank`. `ProblemDetailFactory` sets it explicitly, so it always appears.
+
+**Status codes and error codes.** Each `ErrorCode` has one status, except the two fallbacks,
+which keep the status Spring MVC chose (413 or 503, for example):
+
+| Status | Codes | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_FAILED` | Bean Validation failed on a body or parameter; see `fieldErrors` |
+| 400 | `MALFORMED_REQUEST` | Body missing, not JSON, or the wrong structure |
+| 400 | `INVALID_PARAMETER` | A query, path or header parameter is missing or has the wrong type |
+| 400 | `BUSINESS_RULE_VIOLATION` | A well-formed request breaks a business rule |
+| 400 | `DATA_INTEGRITY_VIOLATION` | The database rejected the data with an unmapped rule (check, not-null, invalid value) |
+| 401, 403 | *(Step 6)* | Missing or invalid token, wrong role |
+| 404 | `RESOURCE_NOT_FOUND` | No such resource or URL. Another user's reservation will also return 404. |
+| 405, 406, 415 | `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `UNSUPPORTED_MEDIA_TYPE` | Protocol-level errors from Spring MVC |
+| 409 | `RESOURCE_CONFLICT` | A conflict with the current data, including unmapped unique, foreign-key, restrict and exclusion violations |
+| 409 | `DUPLICATE_EMAIL`, `DUPLICATE_ROOM_CODE`, `DUPLICATE_SEAT_LABEL` | Known unique constraints |
+| 409 | `OPTIMISTIC_LOCK_CONFLICT` | A stale version |
+| 500, other 5xx | `INTERNAL_SERVER_ERROR` | Anything unexpected; the detail is generic |
+| other 4xx | `INVALID_REQUEST` | Fallback for rarer client errors |
+
+Codes are part of the API contract. `ErrorCodeTest` pins every name and status, so a code can be
+added but never silently renamed or re-mapped.
+
+**How errors flow**
+
+```text
+application code ──throws──▶ ResourceNotFoundException        (404, RESOURCE_NOT_FOUND)
+                             BusinessRuleViolationException   (400 or another 4xx code)
+                             ResourceConflictException        (409, a conflict code)
+                               all extend ApplicationException(ErrorCode, client-safe detail)
+Spring Data / Hibernate ───▶ DataIntegrityViolationException → DatabaseErrorTranslator
+                             OptimisticLockingFailureException → OPTIMISTIC_LOCK_CONFLICT
+Spring MVC ────────────────▶ validation, malformed JSON, type mismatch, 404/405/406/415
+                               (ResponseEntityExceptionHandler, with refined messages)
+anything else ─────────────▶ INTERNAL_SERVER_ERROR (logged with stack trace)
+                                         │
+                                         ▼
+               GlobalExceptionHandler ── ProblemDetailFactory ──▶ application/problem+json
+
+Errors (OutOfMemoryError, ...) ──▶ declined ──▶ servlet container ──▶ Spring Boot's fallback 500
+```
+
+`GlobalExceptionHandler` extends Spring's `ResponseEntityExceptionHandler`, so Spring's own MVC
+errors keep their correct statuses and headers (`Allow` on 405, for example). The handler then:
+
+- **Rewrites three of Spring's default messages** for API clients:
+  - malformed JSON: Spring says only "Failed to read request"
+  - a parameter of the wrong type: Spring echoes the rejected value, and the API names the
+    expected type instead
+  - an unknown URL: Spring says "No static resource ..."
+- **Adds the API's members** to every response in `handleExceptionInternal`.
+- **Declines fatal errors.** Spring MVC wraps an `Error` thrown by a controller
+  (`OutOfMemoryError`, `StackOverflowError` and so on) in a `ServletException`. The `Exception`
+  catch-all would otherwise turn it into an ordinary 500. Instead, the catch-all rethrows anything
+  caused by an `Error`, which tells Spring the handler doesn't apply. The error reaches the servlet
+  container, which logs it, and Spring Boot's fallback 500 answers the client.
+
+### 11.2 PostgreSQL error translation
+
+`DatabaseErrorTranslator` finds the driver's `PSQLException` anywhere in the cause chain. It
+follows `getCause()` and chained `SQLException`s, and guards against cycles. JPA, JDBC and batch
+inserts each wrap the error differently. It reads two structured fields, the SQLSTATE and the
+violated constraint's name, and never parses the message. The message varies with server version
+and locale, and it can contain the offending values. Classification:
+
+1. **Known constraints** (matched on name and SQLSTATE) get specific codes:
+   - `app_user_email_unique` → `DUPLICATE_EMAIL`
+   - `room_code_unique` → `DUPLICATE_ROOM_CODE`
+   - `seat_room_label_unique` → `DUPLICATE_SEAT_LABEL`
+
+   Phase 2 adds the reservation exclusion constraints here (e.g. `SEAT_ALREADY_RESERVED`) as one
+   entry each.
+2. **Conflicts with existing data** that aren't mapped (`23505` unique, `23503` foreign key, `23001`
+   restrict, `23P01` exclusion) become 409 `RESOURCE_CONFLICT`. A foreign-key violation counts as
+   a conflict because services look a parent row up first and answer 404 if it's missing. A
+   violation on insert then means the parent was deleted concurrently.
+3. **Other integrity errors** (`23514` check, `23502` not-null, and class `22` data errors such as
+   `22001`, a value too long for its column) mean invalid data reached the database. They become 400 `DATA_INTEGRITY_VIOLATION` and are logged at WARN, so
+   the missing validation can be added. Not every integrity violation is a 409.
+4. **Other database failures** (bad SQL, lost connections) aren't integrity errors. They become a
+   generic 500.
+
+The client always receives a fixed, safe sentence. Constraint names, SQL and values stay on the
+server.
+
+### 11.3 Optimistic-locking conflicts
+
+Optimistic locking prevents **lost updates**. Without it, when two clients load the same room and
+both save changes, the second save silently overwrites the first. With `@Version`, the second
+`UPDATE ... WHERE version = ?` matches no row. Spring raises `OptimisticLockingFailureException`
+(the raw JPA `OptimisticLockException` is handled too), and the client gets 409
+`OPTIMISTIC_LOCK_CONFLICT` and reloads. No locks are held while a user edits.
+`RoomOptimisticLockingIT` and `DatabaseErrorHandlingIT` exercise this against real committed
+transactions.
+
+### 11.4 Security, logging and locale
+
+- **Responses never contain** stack traces, SQL, constraint or class names, rejected values, or
+  exception messages of unexpected errors.
+- **Field errors are curated.** `fieldErrors` carry the field name and the validation message
+  only. Binding failures get a generic message instead of the converter's.
+- **Logging:**
+  - unexpected errors: ERROR, with stack trace
+  - unmapped database violations: WARN, with SQLSTATE and constraint name but never the values
+  - expected client errors: DEBUG
+  - Hibernate's own SQL-error log (`org.hibernate.orm.jdbc.error`) is limited to ERROR: it would
+    log every expected duplicate at WARN, including values such as emails.
+- **Locale is fixed.** `spring.web.locale-resolver=fixed` with `en` keeps validation messages in
+  English whatever the client's `Accept-Language` or the server's default locale.
+- **Boot's fallback `/error` response** answers errors raised outside Spring MVC, and fatal
+  errors. It's configured never to include messages, exception names, stack traces or binding
+  errors. `FatalErrorHandlingIT` checks it over real HTTP.
+
+### 11.5 Security errors (Step 6)
+
+Spring Security rejects requests in its filter chain, before any controller runs, so the
+`@RestControllerAdvice` can't see those errors. Step 6 will reuse the same format:
+
+- **An `AuthenticationEntryPoint` (401) and an `AccessDeniedHandler` (403)** will build the
+  problem with `ProblemDetailFactory` and the injected `Clock`, using new codes such as
+  `UNAUTHORIZED` and `FORBIDDEN`. They'll write it as `application/problem+json`, and the 401 will
+  keep the `WWW-Authenticate` header.
+- **Method-security denials** (`@PreAuthorize`) are thrown inside controllers, so they reach
+  `GlobalExceptionHandler`. Step 6 must map `AccessDeniedException` and `AuthenticationException`
+  there to 403 and 401. Otherwise the catch-all would turn them into 500.
+- **Spring Security also authorizes the error dispatch to `/error`.** Step 6 must permit it, so
+  the fallback response keeps its real status instead of becoming a 401.
+
+### 11.6 Writing endpoints
+
+- **Throw an `ApplicationException` subclass** and never build error responses by hand. The
+  exception message is the `detail` the client sees, so write it for API users.
+- **Use `@Valid` request bodies and constraint annotations** on `@RequestParam`/`@PathVariable`;
+  they produce `VALIDATION_FAILED` without extra code.
+- **Let duplicates and stale versions surface** from the repository; they're translated centrally.
+  A pre-check (`existsBy...`) never replaces the constraint, because two requests can pass it at
+  the same time.
+- **Validate input before it reaches an entity.** Entities guard their own invariants with
+  `IllegalArgumentException`, which the API treats as a bug and answers with a 500.
+- **When a constraint deserves its own code**, add an `ErrorCode` and one `KnownConstraint` entry.
 
 ## 12. Time handling
 
@@ -527,8 +673,9 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 
 | Level | Tooling | Runs in | Examples |
 |---|---|---|---|
-| Unit | JUnit Jupiter, Mockito, AssertJ | Surefire (`*Test`) | `UserTest` **(implemented)**; booking rules with a fixed `Clock` |
-| Web slice | `@WebMvcTest` | Surefire (`*Test`) | Validation, error mapping, access rules |
+| Unit | JUnit Jupiter, Mockito, AssertJ | Surefire (`*Test`) | `UserTest`, `RoomTest`, `SeatTest`, `ErrorCodeTest`, `ApplicationExceptionsTest`, `DatabaseErrorTranslatorTest` **(implemented)**; booking rules with a fixed `Clock` |
+| Web slice | `@WebMvcTest` with a test-only controller nested in the test class | Surefire (`*Test`) | `GlobalExceptionHandlerTest`: every error category over HTTP **(implemented)**; later, access rules |
+| Error handling over real HTTP | `@SpringBootTest(RANDOM_PORT)` + Testcontainers + nested test-only controllers (and a `@Repository` probe) | Failsafe (`*IT`) | `DatabaseErrorHandlingIT`: real constraint violations, stale updates and SQL errors, translated. `FatalErrorHandlingIT`: a fatal JVM error reaches the client as a generic 500. **(implemented)** |
 | JPA slice | `@PostgresJpaTest` (`@DataJpaTest` + Testcontainers) | Failsafe (`*IT`) | `UserRepositoryIT`, `RoomRepositoryIT`, `SeatRepositoryIT`, `AppUserTableIT`, `RoomTablesIT`, `DatabaseMigrationIT` **(implemented)** |
 | Optimistic locking | `@PostgresJpaTest` with the test transaction switched off; explicit `TransactionTemplate` boundaries | Failsafe (`*IT`) | `RoomOptimisticLockingIT`: interleaved, committed transactions **(implemented)** |
 | Database role | Testcontainers + Flyway API, no Spring | Failsafe (`*IT`) | `DatabaseRoleIT`: the role script, and all migrations run as the non-superuser role **(implemented)** |
@@ -606,7 +753,7 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 | 2 | PostgreSQL via Docker Compose | Done |
 | 3 | Persistence foundation (JPA, Flyway, Testcontainers) and the users table | Done |
 | 4 | Rooms and seats schema | Done |
-| 5 | Error handling (RFC 9457 problem details) | Planned |
+| 5 | Error handling (RFC 9457 problem details) | Done |
 | 6 | JWT security: login and `/users/me` | Planned |
 | 7 | Student registration | Planned |
 | 8 | Demo seed data (development profile) | Planned |
@@ -627,7 +774,10 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 | Building on the wrong JDK | The Maven Enforcer fails the build with a clear message below JDK 21 |
 | Spring Boot 4 is newer than most published examples (modular starters, Jackson 3, Testcontainers 2, JUnit 6) | Follow Boot 4 conventions from the start; verify APIs against the actual jars |
 | Most tests connect as the container's superuser, so a migration needing superuser rights would pass the tests but fail in development | `DatabaseRoleIT` runs every migration as the non-superuser application role on a fresh database initialized by the real role script |
-| Hibernate logs every constraint violation at `WARN`/`ERROR`, even ones the application expects and turns into HTTP 409 | Acceptable in tests now. In Phase 2, where booking conflicts are routine, lower the `org.hibernate.orm.jdbc.error` logger for translated violations so alerts stay meaningful. |
+| Hibernate logs every constraint violation at WARN, values included, even ones the application expects and turns into HTTP 409 | Resolved in Step 5: `org.hibernate.orm.jdbc.error` is limited to ERROR, and `GlobalExceptionHandler` logs translated errors itself, without values |
+| Errors raised outside Spring MVC (servlet filters, the container), and fatal JVM errors (which `GlobalExceptionHandler` declines), get Boot's `/error` JSON instead of a problem document | That fallback is configured never to reveal internals, and `FatalErrorHandlingIT` checks it. Step 6 writes security errors as problem documents itself. |
+| `AccessDeniedException` from method security would hit the catch-all handler and become HTTP 500 | Step 6 maps authentication and authorization exceptions in `GlobalExceptionHandler` |
+| Unmapped integrity violations return a generic 400 or 409, which is less helpful to clients | Each one is logged at WARN with its SQLSTATE and constraint, so a specific code or input validation can be added |
 | Time-zone conversions can silently shift local times (`LocalTime` opening hours) | No `hibernate.jdbc.time_zone`; test JVMs run outside UTC; a regression test checks that hours are stored as wall-clock times |
 | Spring Data derives query paths from getters, so a convenience getter such as `Seat.getRoomId()` can hijack a method name | Explicit traversal (`findByRoom_Id…`); the repository tests run every query against PostgreSQL |
 | Seat labels sort as text (`A10` before `A2`) | Fine for the schema. The browsing API (Step 9) decides on display order, for example natural sorting. |

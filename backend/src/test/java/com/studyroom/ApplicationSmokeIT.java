@@ -103,6 +103,20 @@ class ApplicationSmokeIT {
     }
 
     @Test
+    void unknownPathsAnswerWithAProblemDocument() {
+        client.get().uri("/api/v1/no-such-endpoint")
+                .exchange()
+                .expectStatus().isNotFound()
+                .expectHeader().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON)
+                .expectBody()
+                .jsonPath("$.title").isEqualTo("Not Found")
+                .jsonPath("$.status").isEqualTo(404)
+                .jsonPath("$.code").isEqualTo("RESOURCE_NOT_FOUND")
+                .jsonPath("$.instance").isEqualTo("/api/v1/no-such-endpoint")
+                .jsonPath("$.timestamp").exists();
+    }
+
+    @Test
     void swaggerUiLoadsThisApplicationsApiDocument() {
         client.get().uri("/v3/api-docs/swagger-config")
                 .exchange()

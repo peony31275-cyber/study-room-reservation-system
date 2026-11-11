@@ -1,0 +1,257 @@
+package com.studyroom.common.error;
+
+import jakarta.persistence.OptimisticLockException;
+import jakarta.servlet.http.HttpServletRequest;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
+import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.TypeMismatchException;
+import org.springframework.context.i18n.LocaleContextHolder;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.util.ClassUtils;
+import org.springframework.web.ErrorResponse;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.ServletWebRequest;
+import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
+
+/**
+ * Turns every exception raised while handling an API request into an RFC 9457 problem response,
+ * always served as {@code application/problem+json} (see {@link ProblemDetailFactory}).
+ *
+ * <p>Responses never contain stack traces, SQL, constraint names, rejected values or other
+ * internals. Unexpected errors are logged on the server with their stack trace. Expected client
+ * errors are logged at debug level only.
+ *
+ * <ul>
+ *   <li>{@link ApplicationException}s become their own code and status.</li>
+ *   <li>Optimistic-locking failures become 409 {@code OPTIMISTIC_LOCK_CONFLICT}.</li>
+ *   <li>Database integrity errors are classified by {@link DatabaseErrorTranslator}.</li>
+ *   <li>Spring MVC's own exceptions (validation, malformed JSON, wrong method, unknown URL and so
+ *       on) are handled by the {@link ResponseEntityExceptionHandler} base class. This class
+ *       refines their messages and adds the API's members in
+ *       {@link #handleExceptionInternal handleExceptionInternal}.</li>
+ *   <li>Anything else becomes a generic 500.</li>
+ * </ul>
+ *
+ * <p>{@link Error}s, such as {@code OutOfMemoryError}, are deliberately not handled: they propagate
+ * to the servlet container (see {@link #handleUnexpectedException handleUnexpectedException}).
+ */
+@RestControllerAdvice
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
+
+    static final String VALIDATION_FAILED_DETAIL = "Request validation failed.";
+    static final String MALFORMED_REQUEST_DETAIL = "The request body is missing or isn't valid JSON.";
+    static final String NOT_FOUND_DETAIL = "No resource exists at this path.";
+    static final String OPTIMISTIC_LOCK_DETAIL =
+            "The resource was changed by someone else in the meantime. Reload it and try again.";
+    static final String UNEXPECTED_DETAIL = "An unexpected error occurred.";
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    private final ProblemDetailFactory problems;
+    private final DatabaseErrorTranslator databaseErrors = new DatabaseErrorTranslator();
+
+    public GlobalExceptionHandler(Clock clock) {
+        this.problems = new ProblemDetailFactory(clock);
+    }
+
+    // ---- Exceptions thrown by application code ----
+
+    @ExceptionHandler(ApplicationException.class)
+    public ResponseEntity<ProblemDetail> handleApplicationException(
+            ApplicationException exception, HttpServletRequest request) {
+        log.debug("{} {} rejected with {}", request.getMethod(), request.getRequestURI(), exception.getErrorCode());
+        return respond(problems.create(exception.getErrorCode(), exception.getDetail(), request.getRequestURI()));
+    }
+
+    // ---- Persistence ----
+
+    /** Spring translates Hibernate's stale-version errors; the raw JPA exception is covered just in case. */
+    @ExceptionHandler({OptimisticLockingFailureException.class, OptimisticLockException.class})
+    public ResponseEntity<ProblemDetail> handleOptimisticLockingFailure(Exception exception, HttpServletRequest request) {
+        log.debug("{} {} lost an optimistic-locking race ({})",
+                request.getMethod(), request.getRequestURI(), exception.getClass().getSimpleName());
+        return respond(problems.create(ErrorCode.OPTIMISTIC_LOCK_CONFLICT, OPTIMISTIC_LOCK_DETAIL, request.getRequestURI()));
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ResponseEntity<ProblemDetail> handleDataIntegrityViolation(
+            DataIntegrityViolationException exception, HttpServletRequest request) {
+        DatabaseErrorTranslator.Translation translation = databaseErrors.translate(exception);
+        if (translation.recognized()) {
+            log.debug("{} {} rejected by constraint {} ({})", request.getMethod(), request.getRequestURI(),
+                    translation.constraint(), translation.code());
+        } else {
+            // Values are deliberately not logged: the database message can contain personal data.
+            log.warn("{} {} violated a database rule without a specific API error: SQLSTATE={}, constraint={}",
+                    request.getMethod(), request.getRequestURI(), translation.sqlState(), translation.constraint());
+        }
+        return respond(problems.create(translation.code(), translation.detail(), request.getRequestURI()));
+    }
+
+    // ---- Anything else ----
+
+    /**
+     * The catch-all for unexpected exceptions, except fatal JVM errors.
+     *
+     * <p>Spring MVC wraps an {@link Error} thrown by a controller (such as {@code OutOfMemoryError} or
+     * {@code StackOverflowError}) in a {@code ServletException}, which would otherwise land here and
+     * become an ordinary 500. Rethrowing the original exception tells Spring that this handler
+     * doesn't apply, so the error propagates to the servlet container. The container logs it, and
+     * Spring Boot's fallback error response (configured to reveal no internals) answers the client.
+     */
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ProblemDetail> handleUnexpectedException(Exception exception, HttpServletRequest request)
+            throws Exception {
+        if (causedByError(exception)) {
+            throw exception;
+        }
+        log.error("Unexpected error while handling {} {}", request.getMethod(), request.getRequestURI(), exception);
+        return respond(problems.create(ErrorCode.INTERNAL_SERVER_ERROR, UNEXPECTED_DETAIL, request.getRequestURI()));
+    }
+
+    // ---- Spring MVC exceptions: refined messages and field errors ----
+
+    @Override
+    protected ResponseEntity<Object> handleMethodArgumentNotValid(
+            MethodArgumentNotValidException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail problem = problems.create(ErrorCode.VALIDATION_FAILED, status, VALIDATION_FAILED_DETAIL, path(request));
+        problem.setProperty(ProblemDetailFactory.FIELD_ERRORS, FieldValidationError.from(exception.getBindingResult()));
+        return handleExceptionInternal(exception, problem, headers, status, request);
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleHandlerMethodValidationException(
+            HandlerMethodValidationException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail problem = problems.create(ErrorCode.VALIDATION_FAILED, status, VALIDATION_FAILED_DETAIL, path(request));
+        problem.setProperty(ProblemDetailFactory.FIELD_ERRORS, FieldValidationError.from(exception));
+        return handleExceptionInternal(exception, problem, headers, status, request);
+    }
+
+    /** Spring's own detail, "Failed to read request", doesn't tell the client what's wrong. */
+    @Override
+    protected ResponseEntity<Object> handleHttpMessageNotReadable(
+            HttpMessageNotReadableException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail problem = problems.create(ErrorCode.MALFORMED_REQUEST, status, MALFORMED_REQUEST_DETAIL, path(request));
+        return handleExceptionInternal(exception, problem, headers, status, request);
+    }
+
+    /** Spring's own detail echoes the rejected value and doesn't say which type was expected. */
+    @Override
+    protected ResponseEntity<Object> handleTypeMismatch(
+            TypeMismatchException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        String detail = "Parameter '" + exception.getPropertyName() + "' must be " + describe(exception.getRequiredType()) + ".";
+        ProblemDetail problem = problems.create(ErrorCode.INVALID_PARAMETER, status, detail, path(request));
+        return handleExceptionInternal(exception, problem, headers, status, request);
+    }
+
+    /** Spring's own message talks about "static resources", which means nothing to API clients. */
+    @Override
+    protected ResponseEntity<Object> handleNoResourceFoundException(
+            NoResourceFoundException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        ProblemDetail problem = problems.create(ErrorCode.RESOURCE_NOT_FOUND, status, NOT_FOUND_DETAIL, path(request));
+        return handleExceptionInternal(exception, problem, headers, status, request);
+    }
+
+    /**
+     * Every response built by the base class passes through here, including those built above. It
+     * adds the API's members, replaces the detail of server errors with a generic one, and sets
+     * the content type to {@code application/problem+json} whatever the client's Accept header.
+     */
+    @Override
+    protected ResponseEntity<Object> handleExceptionInternal(
+            Exception exception, Object body, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+        Object resolvedBody = body;
+        if (resolvedBody == null && exception instanceof ErrorResponse errorResponse) {
+            resolvedBody = errorResponse.updateAndGetBody(getMessageSource(), LocaleContextHolder.getLocale());
+        }
+        ProblemDetail problem = resolvedBody instanceof ProblemDetail detail ? detail : ProblemDetail.forStatus(status);
+
+        if (status.is5xxServerError()) {
+            log.error("Request to {} failed with HTTP {}", path(request), status.value(), exception);
+            problem.setDetail(UNEXPECTED_DETAIL);
+        } else {
+            log.debug("Request to {} rejected with HTTP {} ({})",
+                    path(request), status.value(), exception.getClass().getSimpleName());
+        }
+        problems.complete(problem, ErrorCode.forStatus(status), path(request));
+
+        HttpHeaders problemHeaders = HttpHeaders.copyOf(headers);
+        problemHeaders.setContentType(MediaType.APPLICATION_PROBLEM_JSON);
+        return super.handleExceptionInternal(exception, problem, problemHeaders, status, request);
+    }
+
+    private static ResponseEntity<ProblemDetail> respond(ProblemDetail problem) {
+        return ResponseEntity.status(problem.getStatus())
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    private static String path(WebRequest request) {
+        return request instanceof ServletWebRequest servletRequest ? servletRequest.getRequest().getRequestURI() : null;
+    }
+
+    /** Whether the exception is, or was caused by, an {@link Error}. Guards against cyclic cause chains. */
+    private static boolean causedByError(Throwable exception) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = exception; current != null && seen.add(current); current = current.getCause()) {
+            if (current instanceof Error) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** A client-friendly description of the type a parameter must have. */
+    private static String describe(Class<?> requiredType) {
+        if (requiredType == null) {
+            return "a valid value";
+        }
+        if (requiredType.isEnum()) {
+            return "one of " + Arrays.stream(requiredType.getEnumConstants())
+                    .map(Object::toString)
+                    .collect(Collectors.joining(", "));
+        }
+        Class<?> type = ClassUtils.resolvePrimitiveIfNecessary(requiredType);
+        if (type == Integer.class || type == Long.class || type == Short.class || type == Byte.class) {
+            return "an integer";
+        }
+        if (Number.class.isAssignableFrom(type)) {
+            return "a number";
+        }
+        if (type == Boolean.class) {
+            return "true or false";
+        }
+        if (type == LocalDate.class) {
+            return "a date (yyyy-MM-dd)";
+        }
+        if (type == LocalTime.class) {
+            return "a time (HH:mm)";
+        }
+        if (type == Instant.class || type == OffsetDateTime.class) {
+            return "an ISO-8601 timestamp";
+        }
+        return "a valid " + requiredType.getSimpleName();
+    }
+}

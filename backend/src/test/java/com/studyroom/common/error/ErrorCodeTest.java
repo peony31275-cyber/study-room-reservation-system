@@ -1,0 +1,60 @@
+package com.studyroom.common.error;
+
+import static java.util.Map.entry;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.util.Arrays;
+import java.util.Map;
+import java.util.stream.Collectors;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.http.HttpStatusCode;
+
+/** Error codes are part of the API contract. */
+class ErrorCodeTest {
+
+    /**
+     * Clients switch on these names. This list may only grow: adding a code means adding it here,
+     * but an existing entry must never change.
+     */
+    @Test
+    void errorCodesAndTheirStatusesAreStable() {
+        Map<String, Integer> codes = Arrays.stream(ErrorCode.values())
+                .collect(Collectors.toMap(Enum::name, code -> code.status().value()));
+
+        assertThat(codes).containsExactlyInAnyOrderEntriesOf(Map.ofEntries(
+                entry("VALIDATION_FAILED", 400),
+                entry("MALFORMED_REQUEST", 400),
+                entry("INVALID_PARAMETER", 400),
+                entry("BUSINESS_RULE_VIOLATION", 400),
+                entry("DATA_INTEGRITY_VIOLATION", 400),
+                entry("INVALID_REQUEST", 400),
+                entry("RESOURCE_NOT_FOUND", 404),
+                entry("METHOD_NOT_ALLOWED", 405),
+                entry("NOT_ACCEPTABLE", 406),
+                entry("UNSUPPORTED_MEDIA_TYPE", 415),
+                entry("RESOURCE_CONFLICT", 409),
+                entry("DUPLICATE_EMAIL", 409),
+                entry("DUPLICATE_ROOM_CODE", 409),
+                entry("DUPLICATE_SEAT_LABEL", 409),
+                entry("OPTIMISTIC_LOCK_CONFLICT", 409),
+                entry("INTERNAL_SERVER_ERROR", 500)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "400, INVALID_PARAMETER",
+            "404, RESOURCE_NOT_FOUND",
+            "405, METHOD_NOT_ALLOWED",
+            "406, NOT_ACCEPTABLE",
+            "409, RESOURCE_CONFLICT",
+            "415, UNSUPPORTED_MEDIA_TYPE",
+            "413, INVALID_REQUEST",
+            "422, INVALID_REQUEST",
+            "500, INTERNAL_SERVER_ERROR",
+            "503, INTERNAL_SERVER_ERROR"})
+    void statusesRaisedByTheFrameworkMapToCodes(int status, ErrorCode expected) {
+        assertThat(ErrorCode.forStatus(HttpStatusCode.valueOf(status))).isEqualTo(expected);
+    }
+}

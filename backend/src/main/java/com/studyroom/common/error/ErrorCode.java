@@ -1,0 +1,77 @@
+package com.studyroom.common.error;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+
+/**
+ * Stable, machine-readable error codes, sent as the {@code code} member of every problem response.
+ *
+ * <p>Clients may switch on these names, so they're part of the API contract: never rename or
+ * remove one, only add new ones. Each code belongs to one HTTP status, except the two fallbacks,
+ * which keep the status Spring MVC chose: {@link #INVALID_REQUEST} for rarer client errors (such as
+ * 413) and {@link #INTERNAL_SERVER_ERROR} for any server error (such as 503).
+ */
+public enum ErrorCode {
+
+    // ---- 400 Bad Request ----
+
+    /** The request body or parameters failed validation; see the {@code fieldErrors} member. */
+    VALIDATION_FAILED(HttpStatus.BAD_REQUEST),
+    /** The request body is missing, isn't valid JSON, or doesn't match the expected structure. */
+    MALFORMED_REQUEST(HttpStatus.BAD_REQUEST),
+    /** A query, path or header parameter is missing or has the wrong type. */
+    INVALID_PARAMETER(HttpStatus.BAD_REQUEST),
+    /** A well-formed request that breaks a business rule. */
+    BUSINESS_RULE_VIOLATION(HttpStatus.BAD_REQUEST),
+    /** The database rejected the data with a rule (such as a check constraint) that has no more specific code. */
+    DATA_INTEGRITY_VIOLATION(HttpStatus.BAD_REQUEST),
+    /** Any other client error; the HTTP status tells which. */
+    INVALID_REQUEST(HttpStatus.BAD_REQUEST),
+
+    // ---- 404, 405, 406, 415 ----
+
+    /** The resource, or the URL itself, doesn't exist. */
+    RESOURCE_NOT_FOUND(HttpStatus.NOT_FOUND),
+    METHOD_NOT_ALLOWED(HttpStatus.METHOD_NOT_ALLOWED),
+    NOT_ACCEPTABLE(HttpStatus.NOT_ACCEPTABLE),
+    UNSUPPORTED_MEDIA_TYPE(HttpStatus.UNSUPPORTED_MEDIA_TYPE),
+
+    // ---- 409 Conflict ----
+
+    /** The request conflicts with the current state of the data. */
+    RESOURCE_CONFLICT(HttpStatus.CONFLICT),
+    DUPLICATE_EMAIL(HttpStatus.CONFLICT),
+    DUPLICATE_ROOM_CODE(HttpStatus.CONFLICT),
+    DUPLICATE_SEAT_LABEL(HttpStatus.CONFLICT),
+    /** The resource was changed by someone else since the client read it (stale version). */
+    OPTIMISTIC_LOCK_CONFLICT(HttpStatus.CONFLICT),
+
+    // ---- 500 Internal Server Error ----
+
+    /** Something failed on the server. Details are logged, never returned. */
+    INTERNAL_SERVER_ERROR(HttpStatus.INTERNAL_SERVER_ERROR);
+
+    private final HttpStatus status;
+
+    ErrorCode(HttpStatus status) {
+        this.status = status;
+    }
+
+    /** The HTTP status a response with this code carries. */
+    public HttpStatus status() {
+        return status;
+    }
+
+    /** The code for an error the web framework raised with nothing but a status to go on. */
+    static ErrorCode forStatus(HttpStatusCode status) {
+        return switch (status.value()) {
+            case 400 -> INVALID_PARAMETER;
+            case 404 -> RESOURCE_NOT_FOUND;
+            case 405 -> METHOD_NOT_ALLOWED;
+            case 406 -> NOT_ACCEPTABLE;
+            case 409 -> RESOURCE_CONFLICT;
+            case 415 -> UNSUPPORTED_MEDIA_TYPE;
+            default -> status.is5xxServerError() ? INTERNAL_SERVER_ERROR : INVALID_REQUEST;
+        };
+    }
+}

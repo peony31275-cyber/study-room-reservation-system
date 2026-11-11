@@ -9,10 +9,10 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–4 are complete: the project
-> skeleton, the local PostgreSQL database, the persistence layer, and the schema for user accounts,
-> rooms, seats and amenities. Items marked *planned* below don't exist yet. See the
-> [roadmap](#roadmap).
+> **Status: early development (Phase 1, foundation).** Steps 1–5 are complete: the project
+> skeleton, the local PostgreSQL database, the persistence layer, the schema for user accounts,
+> rooms, seats and amenities, and RFC 9457 error handling. Items marked *planned* below don't exist
+> yet. See the [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -126,7 +126,12 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `AppUserTableIT`, `RoomTablesIT` | Columns, constraints, indexes and triggers, exercised with plain SQL that bypasses Java |
 | `DatabaseMigrationIT` | Flyway history (V1 unchanged), schema built from empty, Hibernate schema validation |
 | `DatabaseRoleIT` | The application-role script, and every migration run as that non-superuser role |
-| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI and Swagger UI |
+| `ErrorCodeTest`, `ApplicationExceptionsTest` | Error codes and their statuses stay stable; exceptions only accept matching codes |
+| `DatabaseErrorTranslatorTest` | Translation of PostgreSQL errors by SQLSTATE and constraint name, through JPA, JDBC and batch wrappers |
+| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, no leaks |
+| `DatabaseErrorHandlingIT` | Real PostgreSQL errors (duplicates, stale updates, unmapped violations, an overlong value, bad SQL) translated over real HTTP |
+| `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI, Swagger UI, problem responses for unknown paths |
 
 The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
 conversion shows up on every machine, including UTC build servers.
@@ -316,6 +321,89 @@ room 1 ──< room_amenity    PRIMARY KEY (room_id, amenity); room_id → room.
 
 See [docs/architecture.md](docs/architecture.md#6-data-model) for the full design.
 
+## Error responses
+
+Every API error is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document, served as
+`application/problem+json` whatever the client's `Accept` header. For example, a request body that
+fails validation:
+
+```json
+{
+  "type": "about:blank",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "Request validation failed.",
+  "instance": "/api/v1/example",
+  "code": "VALIDATION_FAILED",
+  "timestamp": "2026-11-10T15:30:00.123Z",
+  "fieldErrors": [
+    { "field": "email", "message": "must be a well-formed email address" },
+    { "field": "password", "message": "size must be between 8 and 72" }
+  ]
+}
+```
+
+| Member | Meaning |
+|---|---|
+| `type`, `title`, `status` | `about:blank`, the HTTP reason phrase, and the HTTP status |
+| `detail` | A safe, human-readable explanation. Never contains SQL, stack traces or internal names. |
+| `instance` | The request path, without the query string |
+| `code` | A stable, machine-readable error code (table below). Clients should switch on this. |
+| `timestamp` | When the error happened: UTC, ISO-8601, millisecond precision |
+| `fieldErrors` | Only for `VALIDATION_FAILED`: the invalid fields or parameters, sorted by field. Rejected values are never echoed. |
+
+| Status | Codes | When |
+|---|---|---|
+| 400 | `VALIDATION_FAILED`, `MALFORMED_REQUEST`, `INVALID_PARAMETER`, `BUSINESS_RULE_VIOLATION`, `DATA_INTEGRITY_VIOLATION` | Invalid input, malformed JSON, a bad or missing parameter, a broken business rule, data the database rejects |
+| 404 | `RESOURCE_NOT_FOUND` | The resource, or the URL itself, doesn't exist |
+| 405, 406, 415 | `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `UNSUPPORTED_MEDIA_TYPE` | Wrong HTTP method, unservable `Accept`, unsupported `Content-Type` |
+| 409 | `RESOURCE_CONFLICT`, `DUPLICATE_EMAIL`, `DUPLICATE_ROOM_CODE`, `DUPLICATE_SEAT_LABEL`, `OPTIMISTIC_LOCK_CONFLICT` | Conflicts with the current data: duplicates, references, a stale version |
+| 500 | `INTERNAL_SERVER_ERROR` | Anything unexpected. The detail is always generic; the cause is logged on the server. |
+| other 4xx | `INVALID_REQUEST` | Rarer client errors the framework rejects |
+
+Codes are part of the API contract: they're only ever added, never renamed or removed.
+`ErrorCodeTest` enforces this.
+
+**Database errors** are translated by SQLSTATE and constraint name, which the PostgreSQL driver
+reports as structured fields; messages are never parsed.
+
+- **Known unique constraints get their own code:** `app_user_email_unique` → `DUPLICATE_EMAIL`,
+  `room_code_unique` → `DUPLICATE_ROOM_CODE`, `seat_room_label_unique` → `DUPLICATE_SEAT_LABEL`.
+- **Other unique, foreign-key, restrict and exclusion violations** become 409 `RESOURCE_CONFLICT`.
+- **Other integrity errors**, such as check and not-null violations or a value too long for its
+  column, become 400 `DATA_INTEGRITY_VIOLATION`.
+- **Any other database failure** becomes a generic 500.
+
+**Stale updates** become 409 `OPTIMISTIC_LOCK_CONFLICT`. Optimistic locking prevents *lost
+updates*: without it, when two people edit the same room at once, the second save silently
+overwrites the first. With it, the second save is rejected, and that client reloads and reapplies
+its change.
+
+**Raising errors from new endpoints.** Throw an application exception, and the handler produces the
+response, so never build error responses by hand:
+
+```java
+throw ResourceNotFoundException.of("Room", roomId);                       // 404 RESOURCE_NOT_FOUND
+throw new BusinessRuleViolationException("A room can't close before it opens."); // 400 BUSINESS_RULE_VIOLATION
+throw new ResourceConflictException(ErrorCode.DUPLICATE_ROOM_CODE,
+        "A room with this code already exists.");                         // 409 DUPLICATE_ROOM_CODE
+```
+
+The message becomes the `detail` sent to the client, so write it for API users. Bean Validation
+on `@Valid` request bodies and `@RequestParam` constraints produce `VALIDATION_FAILED` by
+themselves, and database duplicates and stale versions are translated automatically.
+
+**Security.**
+- **Responses** never contain stack traces, SQL, constraint names, class names or rejected
+  values.
+- **Unexpected errors** are logged on the server with their stack trace.
+- **Fatal JVM errors** (`OutOfMemoryError`, `StackOverflowError` and other `Error`s) are never
+  handled like ordinary exceptions. They propagate to the servlet container, and the client gets
+  Spring Boot's generic 500, which reveals nothing either.
+- **Unmapped database violations** are logged with their SQLSTATE and constraint name, but not the
+  offending values.
+- **Validation messages** are always English, whatever the client's `Accept-Language`.
+
 ## Project layout
 
 ```text
@@ -329,7 +417,7 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 │       │   ├── reservation/     reservations and their lifecycle (planned)
 │       │   ├── availability/    availability queries and caching (planned)
 │       │   ├── security/        Spring Security and JWT (planned)
-│       │   ├── common/          shared building blocks (persistence base class; error handling planned)
+│       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class)
 │       │   └── config/          clock, JPA auditing, OpenAPI
 │       ├── main/resources/
 │       │   ├── application.yml       shared settings (no credentials)
@@ -372,7 +460,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 2: PostgreSQL via Docker Compose
   - [x] Step 3: persistence foundation (JPA, Flyway, Testcontainers) and the users table
   - [x] Step 4: rooms and seats schema
-  - [ ] Step 5: error handling (RFC 9457 problem details)
+  - [x] Step 5: error handling (RFC 9457 problem details)
   - [ ] Step 6: JWT security, login and `/users/me`
   - [ ] Step 7: student registration
   - [ ] Step 8: demo seed data

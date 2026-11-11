@@ -28,8 +28,28 @@ spring:
     locations: classpath:db/migration
     clean-disabled: true         # never allow 'flyway clean', which drops every database object
 
+  # The API speaks English: validation messages don't change with the client's Accept-Language
+  # (or the server's default locale).
+  web:
+    locale: en
+    locale-resolver: fixed
+
 server:
   port: 8080
+  # Errors are reported as RFC 9457 problems by GlobalExceptionHandler. Boot's fallback /error
+  # response, used for errors outside Spring MVC, never reveals internals either.
+  error:
+    include-exception: false
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+
+logging:
+  level:
+    # Hibernate logs every SQL error at WARN, and the message can contain the offending values
+    # (an email in a duplicate-key error, for example). GlobalExceptionHandler translates and logs
+    # these errors itself, without values, so Hibernate's copies are limited to ERROR.
+    org.hibernate.orm.jdbc.error: error
 
 management:
   endpoints:

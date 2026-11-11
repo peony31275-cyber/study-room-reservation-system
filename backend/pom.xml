@@ -77,10 +77,12 @@
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-database-postgresql</artifactId>
         </dependency>
+        <!-- Compile scope, not runtime: the error translation reads PostgreSQL's structured error
+             fields (SQLSTATE, constraint name) from the driver's PSQLException instead of parsing
+             human-readable messages. -->
         <dependency>
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
         </dependency>
 
         <!-- Boot 4 pairs each starter with a test starter; together they bring in
