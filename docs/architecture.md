@@ -1,8 +1,9 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Step 1 (project
-skeleton) is implemented; everything else described here is planned.
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–2 (the
+project skeleton and the local PostgreSQL database) are implemented; everything else described here
+is planned.
 
 ## Contents
 
@@ -108,7 +109,8 @@ students and realistic sample reservations.
 | API docs | springdoc-openapi 3.2.0 | OpenAPI 3.1 and Swagger UI. Its swagger-core library still uses Jackson 2 internally, alongside Spring's Jackson 3; the two use separate packages. |
 | Operations | Spring Boot Actuator | Only `health` is exposed, plus liveness and readiness probes |
 | Testing | JUnit Jupiter 6, AssertJ, Mockito 5, Spring Boot Test | JUnit 6 succeeds JUnit 5 and keeps the same Jupiter API |
-| Database *(Phase 1, Step 2+)* | PostgreSQL 18, Flyway, Spring Data JPA, Hibernate 7 | The same image runs in Compose, Testcontainers and CI |
+| Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). The same image tag will run in Testcontainers and CI. |
+| Persistence *(Phase 1, Step 3+)* | Flyway, Spring Data JPA, Hibernate 7 | |
 | Security *(Phase 1, Step 6+)* | Spring Security; HS256 JWTs via its built-in resource-server support | No hand-written token filter |
 | Integration tests | Testcontainers 2 | Real PostgreSQL and Redis; no H2 |
 | Cache *(Phase 3)* | Redis 8, Spring Data Redis (Lettuce) | |
@@ -119,6 +121,30 @@ students and realistic sample reservations.
 **Why not H2 for tests?** H2 doesn't support PostgreSQL exclusion constraints or range types. Tests
 against it would hide exactly the behavior that matters most, so every database test runs against
 real PostgreSQL through Testcontainers.
+
+**Local development database (Phase 1, Step 2).** [`docker-compose.yml`](../docker-compose.yml)
+runs a single PostgreSQL service:
+
+- **Container and access.** The container is `studyroom-postgres`, with Compose project name
+  `studyroom` and restart policy `unless-stopped`. It's published on `127.0.0.1:5432` only, so it
+  isn't reachable from the network.
+- **Storage.** Data lives in the named volume `studyroom_postgres-data`, mounted at
+  `/var/lib/postgresql`. That's the layout PostgreSQL 18+ images expect: they set `PGDATA` to
+  `/var/lib/postgresql/18/docker` and declare `/var/lib/postgresql` as the volume. Mounting the
+  pre-18 path would silently leave the data in an anonymous volume. The data was verified to
+  survive container recreation even with anonymous volumes discarded.
+- **Initialization:**
+  - UTF-8 with PostgreSQL's builtin `C.UTF-8` locale. Collation is deterministic and doesn't depend
+    on the operating system's C library, so OS updates can't silently change sort order or
+    invalidate text indexes.
+  - Data checksums (a PostgreSQL 18 default), UTC time zone, and SCRAM-SHA-256 password hashing.
+  - Connections from inside the container are trusted; connections through the published port
+    need the password.
+- **Health check.** `pg_isready` runs over TCP, because during first-time initialization the image's
+  temporary server listens only on the Unix socket. The container therefore turns healthy only once
+  initialization has finished.
+- **Configuration.** Values come from a git-ignored `.env` (template: `.env.example`). Every
+  variable is required, so a missing file fails fast instead of starting with hidden defaults.
 
 ## 6. Data model
 
@@ -386,7 +412,8 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 ```text
 .
 ├── README.md
-├── docker-compose.yml                  (Phase 1, Step 2) PostgreSQL; Redis in Phase 3
+├── docker-compose.yml                  local PostgreSQL 18 (Step 2); Redis joins in Phase 3
+├── .env.example                        template for the git-ignored .env
 ├── .github/workflows/                  (Phase 1, Step 11) CI
 ├── docs/
 │   ├── architecture.md                 this document
@@ -423,7 +450,7 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 | Step | Scope | Status |
 |---|---|---|
 | 1 | Repository and backend skeleton: build, health endpoint, OpenAPI/Swagger UI, smoke test | Done |
-| 2 | PostgreSQL via Docker Compose | Planned |
+| 2 | PostgreSQL via Docker Compose | Done |
 | 3 | Persistence foundation (JPA, Flyway, Testcontainers) and the users table | Planned |
 | 4 | Rooms and seats schema | Planned |
 | 5 | Error handling (RFC 9457 problem details) | Planned |

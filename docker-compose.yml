@@ -1,0 +1,52 @@
+# Local development infrastructure for the Study Room Reservation System.
+#
+# First-time setup (Windows PowerShell, from the repository root):
+#   Copy-Item .env.example .env
+#   docker compose up -d --wait
+#
+# Values come from .env (git-ignored). Every variable is required, so a missing
+# .env fails fast with a clear message instead of starting with hidden defaults.
+
+name: studyroom   # fixed project name, so resource names don't depend on the folder name
+
+services:
+  postgres:
+    image: postgres:18.6-alpine
+    container_name: studyroom-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is not set. Copy .env.example to .env}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is not set. Copy .env.example to .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set. Copy .env.example to .env}
+      # UTF-8 with PostgreSQL's built-in C.UTF-8 locale (PostgreSQL 17+): deterministic sorting and
+      # case mapping that don't depend on the container's C library. Applied only when the data
+      # volume is first initialized.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8 --locale-provider=builtin --builtin-locale=C.UTF-8"
+    ports:
+      # Published on the loopback interface only: reachable from this machine, not from the network.
+      - "127.0.0.1:${POSTGRES_PORT:?POSTGRES_PORT is not set. Copy .env.example to .env}:5432"
+    volumes:
+      # PostgreSQL 18+ images keep data in /var/lib/postgresql/18/docker (PGDATA) and declare
+      # /var/lib/postgresql as the volume, so the named volume must be mounted there. Mounting the
+      # pre-18 path (/var/lib/postgresql/data) would leave the data in an anonymous volume.
+      - postgres-data:/var/lib/postgresql
+    shm_size: 256mb          # Docker's 64 MB default is too small for parallel queries on larger data
+    stop_grace_period: 30s   # time for a clean shutdown (the image stops PostgreSQL with SIGINT)
+    healthcheck:
+      # Checks over TCP on purpose: during first-time initialization the image runs a temporary
+      # server that listens only on the Unix socket, so this turns healthy only once the real
+      # server accepts connections.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+      start_interval: 1s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"      # cap container logs for a long-running development database
+        max-file: "3"
+
+volumes:
+  postgres-data:
