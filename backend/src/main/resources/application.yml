@@ -34,11 +34,19 @@ spring:
     locations: classpath:db/migration
     clean-disabled: true         # never allow 'flyway clean', which drops every database object
 
-  # Jackson would otherwise truncate a decimal sent for an integer member without a word: a floor
-  # of 1.5 would become 1, a version of 2.9 would become 2. Refused instead, as 400
-  # MALFORMED_REQUEST. AdminRoomControllerTest checks it.
+  # Request bodies are read strictly, and anything ambiguous is refused with 400 MALFORMED_REQUEST
+  # instead of being guessed at:
+  # - A member the request doesn't have, such as a misspelled "nam" for "name", would otherwise be
+  #   dropped without a word, and the client would believe its change was made. Spring Boot ignores
+  #   unknown members by default. The only JSON this application reads is request bodies, so the
+  #   setting affects nothing else.
+  # - A decimal sent for an integer member would otherwise be truncated: a floor of 1.5 would become
+  #   1, a version of 2.9 would become 2.
+  # GlobalExceptionHandlerTest, AuthControllerTest and AdminRoomControllerTest check the first,
+  # AdminRoomControllerTest the second.
   jackson:
     deserialization:
+      fail-on-unknown-properties: true
       accept-float-as-int: false
 
   # The API speaks English: validation messages don't change with the client's Accept-Language
@@ -84,6 +92,9 @@ management:
 # can set SPRINGDOC_API_DOCS_ENABLED and SPRINGDOC_SWAGGER_UI_ENABLED. SecurityConfig makes the
 # docs public exactly when they're enabled; when they're off, their paths don't exist.
 springdoc:
+  # What successful responses are documented as. They're always JSON, but springdoc can't tell from
+  # the controllers and would document "*/*". Error responses declare application/problem+json.
+  default-produces-media-type: application/json
   api-docs:
     enabled: false
     path: /v3/api-docs

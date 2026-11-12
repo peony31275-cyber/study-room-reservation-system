@@ -115,15 +115,19 @@ class AuthenticationIT {
     }
 
     @Test
-    void aRoleSentByTheClientIsIgnored() throws Exception {
+    void aRoleSentWithTheLoginIsRefusedOutright() throws Exception {
         TestUser student = testUsers.student();
 
         HttpResponse<String> response = login(Map.of(
                 "email", student.email(), "password", student.password(), "role", "ADMIN"));
 
-        assertThat(response.statusCode()).isEqualTo(200);
-        String token = JsonPath.parse(response.body()).read("$.accessToken", String.class);
-        assertThat(jwtDecoder.decode(token).getClaimAsString("role")).isEqualTo("STUDENT");
+        // Request bodies are read strictly: a member the login doesn't have is neither used nor
+        // silently dropped, and no token is issued, whatever role it asks for.
+        assertThat(response.statusCode()).isEqualTo(400);
+        DocumentContext json = JsonPath.parse(response.body());
+        assertThat(json.read("$.code", String.class)).isEqualTo("MALFORMED_REQUEST");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field 'role' isn't recognized.");
+        assertThat(response.body()).doesNotContain("accessToken", student.password(), "ADMIN");
     }
 
     @Test

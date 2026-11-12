@@ -9,15 +9,26 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–10 (with the Step 6.1 security
-> hardening) are complete: the project skeleton, the local PostgreSQL database, the persistence
-> layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling,
-> stateless JWT security (login, `/users/me`, role-based access checked against the database on
-> every request), student registration, development demo data, the room browsing API, and room and
-> seat management for administrators. Items marked *planned* below don't exist yet. See the
-> [roadmap](#roadmap).
+> **Status: Phase 1 (foundation) is complete.** Steps 1–11 (with the Step 6.1 security
+> hardening) are done: the project skeleton, the local PostgreSQL database, the persistence layer,
+> the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling, stateless JWT
+> security (login, `/users/me`, role-based access checked against the database on every request),
+> student registration, development demo data, the room browsing API, room and seat management for
+> administrators, API documentation, and GitHub Actions CI. Reservations come next (Phase 2). Items
+> marked *planned* below don't exist yet. See the [roadmap](#roadmap).
 
-## Tech stack
+**Contents:** [Technology stack](#technology-stack) ·
+[System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
+[PostgreSQL Docker setup](#postgresql-docker-setup) ·
+[Environment configuration](#environment-configuration) ·
+[Starting the backend](#starting-the-backend) · [Running the tests](#running-the-tests) ·
+[Continuous integration](#continuous-integration) ·
+[API documentation](#api-documentation-swagger-ui) · [Demo data](#demo-data-development-only) ·
+[Error responses](#error-responses) · [Security](#security) · [Browsing rooms](#browsing-rooms) ·
+[Managing rooms](#managing-rooms-administrators) · [Migrations](#database-migrations-flyway) ·
+[Data model](#data-model) · [Project layout](#project-layout) · [Roadmap](#roadmap)
+
+## Technology stack
 
 | Area | Technology |
 |---|---|
@@ -27,284 +38,80 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 | Database | PostgreSQL 18 via Docker Compose (local development) |
 | API documentation | springdoc-openapi 3 (OpenAPI 3.1, Swagger UI) |
 | Operations | Spring Boot Actuator (health, liveness and readiness probes) |
-| Build | Maven, via the Maven Wrapper |
+| Build | Maven 3.10, via the Maven Wrapper (checksum-verified); the Maven Enforcer requires JDK 21+ |
 | Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test, Testcontainers (real PostgreSQL 18) |
 | Security | Spring Security 7 (OAuth2 resource server): stateless HS256 JWTs, BCrypt, `STUDENT` and `ADMIN` roles |
 | Cache *(planned)* | Redis 8, cache-aside, never authoritative |
 | Frontend *(planned)* | React, TypeScript, Vite |
-| CI *(planned)* | GitHub Actions |
+| CI | GitHub Actions: the full Maven build, integration tests included, on every push and pull request to `main` |
 
-## Getting started
+## System architecture
 
-### Prerequisites
+The system is a **modular monolith**: one deployable Spring Boot application, organized into feature
+modules (`auth`, `user`, `room`, and later `reservation` and `availability`). Each is layered as
+controller → service → repository → entity, with shared building blocks in `security`, `common` and
+`config`.
+
+```text
+  Clients: Swagger UI, curl or PowerShell, later the React frontend (Phase 4)
+                  |
+                  |  JSON over HTTP, with "Authorization: Bearer <JWT>" (all but login and registration)
+                  v
+  +-------------------------------------------------------------------------+
+  |  Spring Boot 4 application                                              |
+  |                                                                         |
+  |  Spring Security       validates the JWT, then reads the account's      |
+  |  filter chain          current role and status from PostgreSQL          |
+  |        |                                                                |
+  |  REST controllers      /api/v1/auth, /users, /rooms, /admin/...         |
+  |        |               request DTOs read strictly and validated         |
+  |  Services              @Transactional: one transaction per request      |
+  |        |                                                                |
+  |  Repositories          Spring Data JPA, Hibernate 7                     |
+  |                                                                         |
+  |  Every error becomes an RFC 9457 problem document (one handler)         |
+  +-----------------------------------+-------------------------------------+
+                                      |  JDBC (HikariCP); Flyway migrations
+                                      v
+           +-----------------------------------+      +------------------------+
+           |  PostgreSQL 18: the source of     |      |  Redis 8 (Phase 3):    |
+           |  truth; constraints enforce rules |      |  read cache only       |
+           +-----------------------------------+      +------------------------+
+```
+
+- **No double bookings, even under concurrency** (Phase 2). PostgreSQL exclusion constraints reject
+  overlapping active reservations for the same seat (and for the same student) atomically, for every
+  writer, at the default isolation level.
+- **Cancellation frees the slot immediately** (Phase 2). A cancelled row stays in the table for
+  history, but it no longer takes part in the overlap constraints.
+- **Redis can't break correctness** (Phase 3). If the cache is stale or down, at worst a taken seat
+  looks free, and the booking attempt then gets a clean HTTP 409.
+- **The database enforces its own rules.** For example, emails are stored lower-case and unique,
+  and roles are limited to `STUDENT` and `ADMIN`, whatever code writes to the table.
+- **Stateless JWT security, consistent RFC 9457 error responses, and injectable time**, so
+  time-based rules are testable.
+
+The full design is in [docs/architecture.md](docs/architecture.md). It covers the schema, the
+concurrency-control strategy, the reservation lifecycle, caching, security, testing and CI.
+
+## Local prerequisites
 
 - **JDK 21**, with `JAVA_HOME` pointing at it (for example, Eclipse Temurin 21). The build stops
   with a clear message on older JDKs.
 - **No Maven installation needed.** The Maven Wrapper downloads a pinned Maven version and
-  verifies its SHA-256 checksum.
+  verifies its SHA-256 checksum. On Linux and macOS it needs `unzip` and `sha256sum` (or `shasum`)
+  for that, which most systems have; see [Troubleshooting](#troubleshooting) if `unzip` is missing.
 - **Docker Desktop** (WSL 2 backend on Windows), running. It hosts the local database and the
   throwaway databases the integration tests use.
+- **Git**, and a shell: Windows PowerShell 5.1 or 7 (the commands in this README), or bash (shown
+  where it differs).
+- **Nothing else.** No local PostgreSQL, IDE or IDE settings: the database runs in Docker, and the
+  build is the Maven Wrapper's.
 
-### Quick start (Windows PowerShell)
+## PostgreSQL Docker setup
 
-```powershell
-# From the repository root: local settings, the database superuser's password file, the database
-Copy-Item .env.example .env
-Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env
-docker compose up -d --wait
-
-# A random JWT signing key, written into .env (the backend refuses to start without one)
-$k = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($k)
-(Get-Content .env) -replace '^STUDYROOM_JWT_SECRET=.*', "STUDYROOM_JWT_SECRET=$([Convert]::ToBase64String($k))" | Set-Content .env
-
-# Then the backend, with the development profile
-cd backend
-.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
-```
-
-In bash, generate the key with
-`sed -i "s|^STUDYROOM_JWT_SECRET=.*|STUDYROOM_JWT_SECRET=$(openssl rand -base64 32)|" .env`.
-
-On first start, Flyway creates the schema in the local database. Then open
-<http://localhost:8080/actuator/health> (expect `{"status":"UP"}`) or
-<http://localhost:8080/swagger-ui.html>. Stop the backend with Ctrl+C.
-
-The database starts empty. For rooms, seats and accounts to try the API with, seed the
-[demo data](#demo-data-development-only).
-
-The quotes around `-Dspring-boot.run.profiles=dev` matter in PowerShell, which otherwise splits
-the argument at the dots. In bash, use `./mvnw` and no quotes are needed.
-
-## Running the backend
-
-The `dev` profile ([`application-dev.yml`](backend/src/main/resources/application-dev.yml))
-connects to the local PostgreSQL from `docker-compose.yml`. Start the database first, then run one
-of these from `backend/`:
-
-```powershell
-.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
-# or, after a build, the packaged jar:
-java -jar target\study-room-reservation-0.1.0-SNAPSHOT.jar --spring.profiles.active=dev
-```
-
-**Credentials come from environment variables.** For convenience, the `dev` profile also reads
-them from the repository's `.env`, the same file Docker Compose uses. It finds that file as
-`../.env`, so start the backend from `backend/`. Variables set in your shell (for example
-`$env:STUDYROOM_DB_PASSWORD = "..."`) take precedence over the file.
-
-**The `dev` profile imports every variable in `.env`, so `.env` holds nothing the backend
-shouldn't see.** The database superuser's password lives in `infra/postgres/superuser.env`, which
-only the PostgreSQL container reads. The backend connects as a non-superuser role and never needs
-it.
-
-| Variable | Where | Used by | Meaning |
-|---|---|---|---|
-| `POSTGRES_DB` | `.env` | Compose, `dev` profile | Database name (`studyroom`) |
-| `POSTGRES_PORT` | `.env` | Compose, `dev` profile | Host port of the database (`5432`) |
-| `POSTGRES_USER` | `.env` | Compose | The bootstrap superuser's name, for maintenance through `psql` only |
-| `POSTGRES_PASSWORD` | `infra/postgres/superuser.env` | The PostgreSQL container only | The bootstrap superuser's password. Applied only when the volume is first initialized. |
-| `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | `.env` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
-| `STUDYROOM_JWT_SECRET` | `.env` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
-| `STUDYROOM_DEMO_PASSWORD` | `.env` | `dev` profile, only while seeding demo data | The password of every demo account: 8 to 72 bytes in UTF-8. Empty in the template. Never commit it. |
-
-- **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
-  Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
-  `SPRING_DATASOURCE_PASSWORD` instead.
-- **Without a valid `STUDYROOM_JWT_SECRET` it refuses to start too.** The message explains how to
-  generate a key, and never prints the configured value.
-- **Passwords, keys and tokens are never logged.** Only the JDBC URL appears in the logs, and it
-  holds no credentials.
-
-The app listens on port 8080; set `SERVER_PORT` to change it.
-
-| URL | What it serves |
-|---|---|
-| <http://localhost:8080/actuator/health> | Health status: `{"status":"UP"}`, which includes the database check. Public. |
-| <http://localhost:8080/actuator/health/liveness>, `/readiness` | Liveness and readiness probes. Public. |
-| <http://localhost:8080/swagger-ui.html> | Swagger UI (interactive API docs; "Authorize" takes an access token). `dev` profile only. |
-| <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON). `dev` profile only. |
-| `POST /api/v1/auth/register` | Creates a student account (see [Security](#security)). Public. |
-| `POST /api/v1/auth/login` | Exchanges an email and password for an access token (see [Security](#security)) |
-| `GET /api/v1/users/me` | The caller's own account. Needs a token. |
-| `GET /api/v1/rooms` | Searches the active rooms: filters, pages, sorting (see [Browsing rooms](#browsing-rooms)). Needs a token. |
-| `GET /api/v1/rooms/{id}` | One active room, with its seat counts. Needs a token. |
-| `GET /api/v1/rooms/{id}/seats` | The active seats of an active room. Needs a token. |
-| `/api/v1/admin/rooms`, `/api/v1/admin/seats/{id}` | Room and seat management (see [Managing rooms](#managing-rooms-administrators)). `ADMIN` only. |
-| `GET /.well-known/oauth-protected-resource` | OAuth 2.0 protected-resource metadata (RFC 9728), served by Spring Security. Public by design. |
-
-The API docs are off by default, and in that case their paths don't exist. A demo deployment can
-turn them on with `SPRINGDOC_API_DOCS_ENABLED=true` and `SPRINGDOC_SWAGGER_UI_ENABLED=true`.
-
-## Demo data (development only)
-
-The backend can fill the local database with a demo dataset: ten study rooms with 120 seats on
-three floors, one administrator and ten students. It never runs by default, and never outside the
-`dev` profile.
-
-**Seeding it** (Windows PowerShell, from the repository root):
-
-```powershell
-# Once: a password for every demo account, written into .env (8 to 72 bytes; this one is random)
-$d = New-Object byte[] 12; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($d)
-(Get-Content .env) -replace '^STUDYROOM_DEMO_PASSWORD=.*', "STUDYROOM_DEMO_PASSWORD=Demo-$([Convert]::ToBase64String($d))" | Set-Content .env
-
-# Then start the backend with seeding switched on, explicitly
-cd backend
-.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev" "-Dspring-boot.run.arguments=--app.demo.seed-enabled=true"
-# or, after a build, the packaged jar:
-java -jar target\study-room-reservation-0.1.0-SNAPSHOT.jar --spring.profiles.active=dev --app.demo.seed-enabled=true
-```
-
-The log reports what was created:
-
-```text
-Demo data: 10 of 10 rooms created with 120 seats (0 already present); 11 of 11 accounts created (0 already present)
-```
-
-- **Running it again changes nothing.** The next run reports
-  `0 of 10 rooms created with 0 seats (10 already present); 0 of 11 accounts created (11 already present)`.
-- **An `.env` from before Step 8** has no `STUDYROOM_DEMO_PASSWORD=` line, so the command above
-  finds nothing to replace. Add the line yourself (see `.env.example`).
-- **In bash:** `sed -i "s|^STUDYROOM_DEMO_PASSWORD=.*|STUDYROOM_DEMO_PASSWORD=Demo-$(openssl rand -base64 12)|" .env`.
-
-**When it runs.** Only when both of these hold, so neither a forgotten setting nor another profile
-can seed by accident:
-
-- the `dev` profile is active, and
-- `app.demo.seed-enabled=true`, as a command-line argument like above or as the environment
-  variable `APP_DEMO_SEED_ENABLED=true`. It defaults to `false`.
-
-While seeding is enabled, `STUDYROOM_DEMO_PASSWORD` is required: without it, or if it breaks the
-[registration rules](#security), the backend stops at startup with a message that never quotes it.
-
-**What it never does.** It only adds what's missing; it never updates or deletes anything.
-
-- **Existing accounts** keep their password, role, name and enabled flag. An account that already
-  uses a demo address is **never promoted**: if someone registered `admin@example.test` first, it
-  stays a student, and the log warns about it.
-- **Existing rooms** keep their seats and amenities. A room that already holds a demo code but
-  differs from the demo room is left alone, with a warning.
-- **Unrelated data** isn't touched at all.
-- **Several instances starting at once** still create every record exactly once: PostgreSQL's
-  unique constraints decide (`INSERT ... ON CONFLICT DO NOTHING`).
-
-**The rooms:**
-
-| Code | Name | Floor | Type | Seats | Open | Amenities |
-|---|---|---|---|---|---|---|
-| Q01 | Main Quiet Reading Room | 2 | QUIET | 20 | 08:00–22:00 | None |
-| Q02 | East Quiet Study | 2 | QUIET | 16 | 08:00–22:00 | None |
-| Q03 | Silent Study Room | 3 | QUIET | 16 | 07:30–23:00 | None |
-| Q04 | Postgraduate Reading Room | 3 | QUIET | 12 | 09:00–21:00 | None |
-| G01 | Maple Group Room | 1 | GROUP | 6 | 08:00–22:00 | Whiteboard, display screen |
-| G02 | Cedar Group Room | 1 | GROUP | 6 | 08:00–22:00 | Whiteboard |
-| G03 | Birch Project Room | 2 | GROUP | 8 | 08:00–22:00 | Whiteboard, projector |
-| G04 | Willow Seminar Room | 2 | GROUP | 8 | 09:00–21:00 | Whiteboard, projector, display screen |
-| C01 | Computer Lab 1 | 1 | COMPUTER | 14 | 08:00–21:00 | Monitors, projector |
-| C02 | Digital Media Lab | 1 | COMPUTER | 14 | 09:00–21:00 | Monitors, display screen |
-
-- **Seat labels:** lettered rows of numbered desks (`A1`, `A2`, ..., `B1`) in quiet and group rooms,
-  and workstations `PC01` to `PC14` in the labs.
-- **Power outlets** are at the end of each row in quiet rooms, at every desk in Q04, and at every
-  seat in group rooms and labs: 92 seats in all.
-- **Window seats:** 26.
-
-**The accounts** all share the password from `STUDYROOM_DEMO_PASSWORD`:
-
-| Email | Role | Name |
-|---|---|---|
-| `admin@example.test` | `ADMIN` | Demo Administrator |
-| `student01@example.test` to `student10@example.test` | `STUDENT` | Ava Thompson, Liam Chen, Sofia Garcia, Noah Okafor, Mia Kowalski, Ethan Nguyen, Zara Ahmed, Lucas Rossi, Hana Suzuki, Omar Haddad |
-
-`.test` is a reserved top-level domain (RFC 6761), so no real person can own these addresses.
-
-**Logging in as a demo account** (repository root, backend running):
-
-```powershell
-$demoPassword = (Get-Content .env | Where-Object { $_ -like 'STUDYROOM_DEMO_PASSWORD=*' } | Select-Object -First 1) -replace '^STUDYROOM_DEMO_PASSWORD=', ''
-$credentials = @{ email = "admin@example.test"; password = $demoPassword } | ConvertTo-Json
-$login = Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/login -ContentType "application/json" -Body $credentials
-Invoke-RestMethod http://localhost:8080/api/v1/users/me -Headers @{ Authorization = "Bearer $($login.accessToken)" }
-```
-
-**Checking the database:**
-
-```powershell
-docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.room_type, count(DISTINCT r.id) AS rooms, count(s.id) AS seats FROM room r JOIN seat s ON s.room_id = r.id GROUP BY r.room_type ORDER BY r.room_type;"
-docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r.floor, r.name, count(s.id) AS seats FROM room r LEFT JOIN seat s ON s.room_id = r.id GROUP BY r.id ORDER BY r.code;"
-docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT email, role, enabled FROM app_user WHERE email LIKE '%@example.test' ORDER BY email;"
-```
-
-Expect `COMPUTER` 2 rooms with 28 seats, `GROUP` 4 with 28 and `QUIET` 4 with 64, then the ten rooms
-with their seats, and one `ADMIN` with ten `STUDENT`s.
-
-## Building and testing
-
-Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
-
-| Command | What runs | Needs Docker |
-|---|---|---|
-| `.\mvnw.cmd test` | Unit tests only (`*Test`, via Surefire) | No |
-| `.\mvnw.cmd verify` | Unit tests, then integration tests (`*IT`, via Failsafe), then packaging | Yes |
-| `.\mvnw.cmd verify "-Dit.test=UserRepositoryIT"` | All unit tests and a single integration test class | Yes |
-
-- **Integration tests never touch your local database.** Each test context starts a throwaway
-  PostgreSQL 18.6 container (the same image as `docker-compose.yml`), lets Flyway migrate it and
-  Hibernate validate it, and removes the container afterwards. JPA tests roll back after each test,
-  so runs are repeatable.
-- **There's no in-memory database (H2) anywhere.** PostgreSQL-specific behavior is always tested
-  against PostgreSQL.
-
-| Test class | Verifies |
-|---|---|
-| `UserTest`, `RoomTest`, `SeatTest` | The entities' own rules: normalization, required fields, opening hours, amenities (replaced only where they differ), changes checked like new values |
-| `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps, the status projection that authorization reads |
-| `RoomRepositoryIT` | Saving and finding rooms, unique codes, amenities, timestamps, version increments, wall-clock opening hours |
-| `SeatRepositoryIT` | Seats per room, unique labels, active-seat counts (capacity), lazy room loading, delete restrictions |
-| `RoomOptimisticLockingIT` | Stale concurrent updates rejected, across real committed transactions |
-| `AppUserTableIT`, `RoomTablesIT` | Columns, constraints, indexes and triggers, exercised with plain SQL that bypasses Java |
-| `DatabaseMigrationIT` | Flyway history (V1 unchanged), schema built from empty, Hibernate schema validation |
-| `DatabaseRoleIT` | The application-role script, and every migration run as that non-superuser role |
-| `ErrorCodeTest`, `ApplicationExceptionsTest` | Error codes and their statuses stay stable; exceptions only accept matching codes |
-| `DatabaseErrorTranslatorTest` | Translation of PostgreSQL errors by SQLSTATE and constraint name, through JPA, JDBC and batch wrappers |
-| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, a JSON member of the wrong type named, no leaks |
-| `DatabaseErrorHandlingIT` | Real PostgreSQL errors (duplicates, stale updates, unmapped violations, an overlong value, bad SQL) translated over real HTTP |
-| `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
-| `JwtPropertiesTest` | The JWT settings are checked at startup: a missing, malformed or short key stops the application, and the error never quotes it |
-| `TokenServiceTest`, `AccessTokenValidationTest` | Issued tokens carry exactly the server's claims. The decoder rejects every kind of bad token: unsigned, other algorithms or keys, tampered, expired, missing or malformed claims. |
-| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, malformed Unicode, normalized emails, credentials never exposed. Registered accounts are enabled students. |
-| `RegistrationRequestTest` | Every registration rule: email normalization (with the root locale) and format, password bytes in UTF-8 (multibyte, too short, too long, malformed, control characters, never trimmed), full names, `role` and `enabled` rejected |
-| `RegistrationServiceTest` | The password is BCrypt-hashed exactly as sent, before the account is created; rule-breaking passwords are never hashed; duplicates are left to the central translation |
-| `AuthControllerTest` | Login and registration with the real security configuration: public, validated, stale tokens ignored, `no-store` login, 201 registration with the account only, 409 duplicates, and no password in the logs even with Spring MVC's debug logging on |
-| `RegistrationIT` | Registration over real HTTP and PostgreSQL: stored BCrypt hash, register → login → `/users/me`, duplicates in any capitalization, 12 concurrent registrations of one email creating exactly one account, rejected input and roles, no leaks, unchanged access rules |
-| `AuthenticationIT` | Login over real HTTP with PostgreSQL fixture accounts: token claims, `/users/me`, indistinguishable rejections, nothing secret in the logs |
-| `SecurityRulesIT` | The access rules over real HTTP: public and protected paths, invalid tokens, roles and method security, hidden actuator endpoints and docs, the RFC 9728 metadata, no sessions |
-| `AccountPrincipalConverterTest` | Authorities come from the stored account, never the token's `role` claim. Disabled and deleted accounts are invalid tokens, and a failed lookup is a server error. |
-| `BearerTokenAuthenticationTest` | The real filter chain with a mocked account lookup: one lookup per request and none for anonymous or invalid tokens; disabled and deleted accounts get identical 401s; a failed lookup is a 500 problem |
-| `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
-| `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
-| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, the public registration (201, three fields), the room endpoints (parameters with their limits, responses, problem schema) and the admin endpoints (401, 403 and 409 responses, request schemas with their limits, hidden rejected-only fields, no caller parameter), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
-| `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest` | The sort allow-list (pattern and parser agree; id breaks ties), natural label order (a total order, no overflow), search criteria, the page DTO |
-| `RoomControllerTest` | The room endpoints' HTTP contract with the real security configuration: defaults, every parameter bound, every rejection (range, type, sort, injection attempts) before the service is called, the JSON of each response, 404 and 405 |
-| `RoomBrowsingIT` | Room browsing over real HTTP and PostgreSQL: every filter alone and combined, inactive rooms and retired seats left out, pages and totals, all eight sort orders with ties, details and seat counts, seats that never leak across rooms, 404 for inactive rooms, 401 for anonymous and disabled accounts, students and administrators alike |
-| `RoomQueriesIT` | The SQL Hibernate sends, recorded: filters, sort and paging in the database, a fixed number of statements whatever the page size (no N+1), no joins that could duplicate rooms, and in-memory pagination switched off |
-| `RoomAdministrationRequestsTest` | Every rule of the administrators' request bodies, with the exact messages: normalization, codes and labels, names, floors, descriptions, opening hours (whole minutes, closing after opening), versions, distinct labels in a batch, `active` and `roomId` rejected |
-| `AdminRoomControllerTest` | The admin endpoints' HTTP contract with the real security configuration: 401 and 403 before anything else, binding, every rejection before the service is called, wrong JSON types named without their values, decimals refused for integers, 201 with `Location`, 409s, 405 for every way of deleting, the JSON of each response |
-| `AdminRoomManagementIT` | Room management over real HTTP and PostgreSQL: the list and details with inactive rooms, paging and sorting, creating (also inactive), changing every field or a few, removing a description, replacing amenities, duplicate codes rolled back completely, deactivating and reactivating with every seat kept, nothing deletable, and the student API following every change |
-| `AdminSeatManagementIT` | Seat management: batches created in service and in order, labels taken in the room (retired seats included) refusing the whole batch, a batch the database rejects halfway through (a concurrent insert of the same label) leaving no seat behind, relabeling, features, retiring and restoring, no moving to another room |
-| `AdminOptimisticLockingIT` | Versions over real HTTP and committed transactions: every write increments the version and answers with it, stale and unknown versions refused without effect, eight concurrent updates with one winner, six concurrent batches creating the seats once, and a lost update that passes the version check caught by the versioned `UPDATE` |
-| `AdminAccessIT` | Every admin endpoint: anonymous 401 and student 403 without any effect, administrators allowed, a disabled administrator turned away at once, a demoted one too with the same token (and back after promotion), and `@PreAuthorize` on the service itself |
-| `AdminQueriesIT` | The SQL of every admin operation: four statements for a list page whatever its size, two for details, one `INSERT` per new row and nothing per seat otherwise, amenity rows written only where they differ, nothing at all for a change that changes nothing, and `WHERE id=? AND version=?` in every update |
-| `DemoCatalogTest` | The demo dataset itself: 10 rooms and 120 seats in the specified distribution, three floors, values that fit the schema's constraints, amenities, seat labels, power outlets and window seats, eleven accounts at reserved `.test` addresses, and no password anywhere |
-| `DemoDataSeederGateTest` | Spring's own condition evaluation: the seeder exists only with the `dev` profile and `app.demo.seed-enabled=true` together, never with either alone or in another profile. A missing or rule-breaking demo password stops the startup without being quoted. |
-| `DemoDataSeederIT` | Seeding real PostgreSQL: exact counts, types, floors, seats and amenities read back through the JPA mappings; distinct BCrypt hashes; every demo account logs in, and only the administrator gets admin access. Seeding again changes nothing, not even ids or timestamps; later changes and unrelated accounts survive; partial data is completed; a taken room code or demo email is left alone and reported, never promoted; three seeders at once create every record exactly once; no password or hash in the log. |
-
-The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
-conversion shows up on every machine, including UTC build servers.
-
-## Local database (PostgreSQL 18)
-
-PostgreSQL runs in a Docker container defined in [`docker-compose.yml`](docker-compose.yml).
+PostgreSQL 18 runs in a Docker container defined in [`docker-compose.yml`](docker-compose.yml). It's
+for local development only: the tests and CI start disposable databases of their own.
 
 **Docker Desktop must be running before you start the database.** If `docker info` prints an error,
 start Docker Desktop and wait until it says the engine is running.
@@ -435,75 +242,347 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 | `password authentication failed for user "studyroom_app"` | The role doesn't exist yet, or its password changed. Run the role script (see [The application role](#the-application-role)). |
 | `Validate failed ... checksum mismatch` at startup | An already-applied migration file was edited. Restore it and put the change in a new migration. |
 | `verify` fails with `Could not find a valid Docker environment` | Docker Desktop isn't running. The integration tests need it. |
+| `./mvnw` stops with `Failed to validate Maven distribution SHA-256` (Linux, macOS) | `unzip` isn't installed. Without it, the wrapper downloads Maven's `.tar.gz` instead of the `.zip`, and the configured checksum belongs to the `.zip`. Install `unzip` (`sudo apt-get install unzip` on Debian and Ubuntu) and run it again. |
 | In Git Bash, `-f /docker-entrypoint-initdb.d/...` reports "No such file" | Git Bash rewrites Unix-style paths. Prefix the command with `MSYS_NO_PATHCONV=1`, or use PowerShell. |
 | A changed `POSTGRES_PASSWORD` in `infra/postgres/superuser.env` has no effect | It applies only when the volume is first initialized. Change it in place with `docker compose exec postgres psql -U studyroom -d studyroom -c "ALTER ROLE studyroom PASSWORD 'new-password';"`, then update the file to match. |
 | You want to start over with an empty database (**deletes all data**) | `docker compose down -v`, then `docker compose up -d --wait`. The role script runs again automatically. |
 
-## Database migrations (Flyway)
+## Environment configuration
 
-Flyway owns the schema. Hibernate runs with `ddl-auto=validate`: it checks its mappings against
-the schema and refuses to start on a mismatch, but never creates or changes tables.
+**Credentials come from environment variables.** For convenience, the `dev` profile also reads
+them from the repository's `.env`, the same file Docker Compose uses. It finds that file as
+`../.env`, so start the backend from `backend/`. Variables set in your shell (for example
+`$env:STUDYROOM_DB_PASSWORD = "..."`) take precedence over the file.
 
-Migrations live in [`backend/src/main/resources/db/migration`](backend/src/main/resources/db/migration):
+**The `dev` profile imports every variable in `.env`, so `.env` holds nothing the backend
+shouldn't see.** The database superuser's password lives in `infra/postgres/superuser.env`, which
+only the PostgreSQL container reads. The backend connects as a non-superuser role and never needs
+it.
 
-| Version | File | Creates |
-|---|---|---|
-| 1 | `V1__create_app_user.sql` | `app_user`: student and administrator accounts |
-| 2 | `V2__create_room_and_seat.sql` | `room`, `seat`, `room_amenity`, and the trigger that keeps seats in their room |
+| Variable | Where | Used by | Meaning |
+|---|---|---|---|
+| `POSTGRES_DB` | `.env` | Compose, `dev` profile | Database name (`studyroom`) |
+| `POSTGRES_PORT` | `.env` | Compose, `dev` profile | Host port of the database (`5432`) |
+| `POSTGRES_USER` | `.env` | Compose | The bootstrap superuser's name, for maintenance through `psql` only |
+| `POSTGRES_PASSWORD` | `infra/postgres/superuser.env` | The PostgreSQL container only | The bootstrap superuser's password. Applied only when the volume is first initialized. |
+| `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | `.env` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
+| `STUDYROOM_JWT_SECRET` | `.env` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
+| `STUDYROOM_DEMO_PASSWORD` | `.env` | `dev` profile, only while seeding demo data | The password of every demo account: 8 to 72 bytes in UTF-8. Empty in the template. Never commit it. |
 
-**When they run:**
+- **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
+  Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
+  `SPRING_DATASOURCE_PASSWORD` instead.
+- **Without a valid `STUDYROOM_JWT_SECRET` it refuses to start too.** The message explains how to
+  generate a key, and never prints the configured value.
+- **Passwords, keys and tokens are never logged.** Only the JDBC URL appears in the logs, and it
+  holds no credentials.
+- **Tests and CI need none of it.** They never read `.env`: each test context gets a throwaway
+  PostgreSQL container, and tokens are signed with a public test-only key
+  ([`src/test/resources/config/application.yml`](backend/src/test/resources/config/application.yml)).
 
-- **Local database:** at startup with the `dev` profile, as `studyroom_app`. Applied migrations are
-  recorded in `flyway_schema_history`. A later start reports "Schema is up to date".
-- **Tests:** on every throwaway test container. `DatabaseRoleIT` also runs them as the
-  non-superuser application role.
+## Starting the backend
 
-**To add a migration:**
+### Quick start (Windows PowerShell)
 
-1. Create `V<next number>__<what_it_does>.sql` in that folder, for example
-   `V2__create_room_and_seat.sql`. Note the two underscores.
-2. Write plain PostgreSQL SQL. Give constraints explicit names; error handling and tests refer to
-   them.
-3. Add or update the JPA entities to match. Hibernate validation catches any drift.
-4. Run `.\mvnw.cmd verify`. Every integration test applies all migrations to a fresh PostgreSQL 18
-   database, including once as the non-superuser role.
-5. Start the backend with the `dev` profile to apply the migration to your local database.
+```powershell
+# From the repository root: local settings, the database superuser's password file, the database
+Copy-Item .env.example .env
+Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env
+docker compose up -d --wait
 
-**Rules:**
+# A random JWT signing key, written into .env (the backend refuses to start without one)
+$k = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($k)
+(Get-Content .env) -replace '^STUDYROOM_JWT_SECRET=.*', "STUDYROOM_JWT_SECRET=$([Convert]::ToBase64String($k))" | Set-Content .env
 
-- Never edit, rename or delete a migration once it has been applied anywhere. Flyway checks
-  checksums and refuses to start. Fix mistakes with a new migration.
-- Migrations must work as the non-superuser application role. Superuser-only setup, such as roles,
-  belongs in `infra/postgres/initdb/`.
-- `flyway clean`, which drops everything, is disabled.
-
-## Data model
-
-```text
-app_user                                   (accounts; reservations will refer to them in Phase 2)
-
-room 1 ──< seat            seat.room_id → room.id, ON DELETE RESTRICT; label unique per room
-room 1 ──< room_amenity    PRIMARY KEY (room_id, amenity); room_id → room.id, ON DELETE RESTRICT
+# Then the backend, with the development profile
+cd backend
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
 ```
 
-- **The database enforces every rule itself, independently of Java:**
-  - unique, normalized room codes (`L2-Q03`) and seat labels (`B12`, unique within a room)
-  - room types `QUIET`/`GROUP`/`COMPUTER`; amenities `WHITEBOARD`/`PROJECTOR`/`DISPLAY_SCREEN`/`MONITOR`
-  - opening hours within one day (`closes_at > opens_at`)
-  - required columns
-  - a seat can never move to another room (enforced by a trigger)
-- **Capacity isn't stored.** It's the number of the room's *active* seats, counted when needed, so
-  it can't drift.
-- **Nothing with history is deleted.** Rooms and seats are deactivated. PostgreSQL refuses to
-  delete a room that still has seats or amenities.
-- **Optimistic locking.** `room` and `seat` have a `version` column. Every update increments it,
-  and an update based on a stale copy fails instead of silently overwriting newer data.
-- **Indexes.** Only one exists beyond those of the primary keys and unique constraints:
-  `seat_active_room_idx` (partial, active seats only), for capacity counts and, later, availability
-  queries. Lookups of a room's seats or amenities use the existing `(room_id, …)` indexes, so no
-  separate foreign-key indexes are needed.
+In bash, generate the key with
+`sed -i "s|^STUDYROOM_JWT_SECRET=.*|STUDYROOM_JWT_SECRET=$(openssl rand -base64 32)|" .env`.
 
-See [docs/architecture.md](docs/architecture.md#6-data-model) for the full design.
+On first start, Flyway creates the schema in the local database. Then open
+<http://localhost:8080/actuator/health> (expect `{"status":"UP"}`) or
+<http://localhost:8080/swagger-ui.html>. Stop the backend with Ctrl+C.
+
+The database starts empty. For rooms, seats and accounts to try the API with, seed the
+[demo data](#demo-data-development-only).
+
+The quotes around `-Dspring-boot.run.profiles=dev` matter in PowerShell, which otherwise splits
+the argument at the dots. In bash, use `./mvnw` and no quotes are needed.
+
+### Running it
+
+The `dev` profile ([`application-dev.yml`](backend/src/main/resources/application-dev.yml))
+connects to the local PostgreSQL from `docker-compose.yml`. Start the database first, then run one
+of these from `backend/`:
+
+```powershell
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev"
+# or, after a build, the packaged jar:
+java -jar target\study-room-reservation-0.1.0-SNAPSHOT.jar --spring.profiles.active=dev
+```
+
+The app listens on port 8080; set `SERVER_PORT` to change it.
+
+| URL | What it serves |
+|---|---|
+| <http://localhost:8080/actuator/health> | Health status: `{"status":"UP"}`, which includes the database check. Public. |
+| <http://localhost:8080/actuator/health/liveness>, `/readiness` | Liveness and readiness probes. Public. |
+| <http://localhost:8080/swagger-ui.html> | Swagger UI: interactive API docs; "Authorize" takes an access token (see [API documentation](#api-documentation-swagger-ui)). `dev` profile only. |
+| <http://localhost:8080/v3/api-docs> | OpenAPI 3.1 document (JSON). `dev` profile only. |
+| `POST /api/v1/auth/register` | Creates a student account (see [Security](#security)). Public. |
+| `POST /api/v1/auth/login` | Exchanges an email and password for an access token (see [Security](#security)) |
+| `GET /api/v1/users/me` | The caller's own account. Needs a token. |
+| `GET /api/v1/rooms` | Searches the active rooms: filters, pages, sorting (see [Browsing rooms](#browsing-rooms)). Needs a token. |
+| `GET /api/v1/rooms/{id}` | One active room, with its seat counts. Needs a token. |
+| `GET /api/v1/rooms/{id}/seats` | The active seats of an active room. Needs a token. |
+| `/api/v1/admin/rooms`, `/api/v1/admin/seats/{id}` | Room and seat management (see [Managing rooms](#managing-rooms-administrators)). `ADMIN` only. |
+| `GET /.well-known/oauth-protected-resource` | OAuth 2.0 protected-resource metadata (RFC 9728), served by Spring Security. Public by design. |
+
+The API docs exist only in the `dev` profile; see [API documentation](#api-documentation-swagger-ui).
+
+## Running the tests
+
+Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
+
+| Command | What runs | Needs Docker |
+|---|---|---|
+| `.\mvnw.cmd test` | Unit tests only (`*Test`, via Surefire) | No |
+| `.\mvnw.cmd verify` | Unit tests, then integration tests (`*IT`, via Failsafe), then packaging | Yes |
+| `.\mvnw.cmd verify "-Dit.test=UserRepositoryIT"` | All unit tests and a single integration test class | Yes |
+
+- **Integration tests never touch your local database.** Each test context starts a throwaway
+  PostgreSQL 18.6 container (the same image as `docker-compose.yml`), lets Flyway migrate it and
+  Hibernate validate it, and removes the container afterwards. JPA tests roll back after each test,
+  so runs are repeatable.
+- **There's no in-memory database (H2) anywhere.** PostgreSQL-specific behavior is always tested
+  against PostgreSQL.
+- **Nothing local is needed besides Docker.** The tests don't read `.env` and never connect to the
+  development database, so they run the same on a fresh clone, on Linux and in
+  [CI](#continuous-integration), which runs exactly `./mvnw -B -ntp clean verify`.
+
+| Test class | Verifies |
+|---|---|
+| `UserTest`, `RoomTest`, `SeatTest` | The entities' own rules: normalization, required fields, opening hours, amenities (replaced only where they differ), changes checked like new values |
+| `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps, the status projection that authorization reads |
+| `RoomRepositoryIT` | Saving and finding rooms, unique codes, amenities, timestamps, version increments, wall-clock opening hours |
+| `SeatRepositoryIT` | Seats per room, unique labels, active-seat counts (capacity), lazy room loading, delete restrictions |
+| `RoomOptimisticLockingIT` | Stale concurrent updates rejected, across real committed transactions |
+| `AppUserTableIT`, `RoomTablesIT` | Columns, constraints, indexes and triggers, exercised with plain SQL that bypasses Java |
+| `DatabaseMigrationIT` | Flyway history (V1 unchanged), schema built from empty, Hibernate schema validation |
+| `DatabaseRoleIT` | The application-role script, and every migration run as that non-superuser role |
+| `ErrorCodeTest`, `ApplicationExceptionsTest` | Error codes and their statuses stay stable; exceptions only accept matching codes |
+| `DatabaseErrorTranslatorTest` | Translation of PostgreSQL errors by SQLSTATE and constraint name, through JPA, JDBC and batch wrappers |
+| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, a JSON member of the wrong type named, a member the request doesn't have named with its path (but never an unusual name, such as markup or control characters), no leaks |
+| `DatabaseErrorHandlingIT` | Real PostgreSQL errors (duplicates, stale updates, unmapped violations, an overlong value, bad SQL) translated over real HTTP |
+| `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
+| `JwtPropertiesTest` | The JWT settings are checked at startup: a missing, malformed or short key stops the application, and the error never quotes it |
+| `TokenServiceTest`, `AccessTokenValidationTest` | Issued tokens carry exactly the server's claims. The decoder rejects every kind of bad token: unsigned, other algorithms or keys, tampered, expired, missing or malformed claims. |
+| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, malformed Unicode, normalized emails, credentials never exposed. Registered accounts are enabled students. |
+| `RegistrationRequestTest` | Every registration rule: email normalization (with the root locale) and format, password bytes in UTF-8 (multibyte, too short, too long, malformed, control characters, never trimmed), full names, `role` and `enabled` rejected |
+| `RegistrationServiceTest` | The password is BCrypt-hashed exactly as sent, before the account is created; rule-breaking passwords are never hashed; duplicates are left to the central translation |
+| `AuthControllerTest` | Login and registration with the real security configuration: public, validated, members the requests don't have rejected before anything is checked, stale tokens ignored, `no-store` login, 201 registration with the account only, 409 duplicates, and no password in the logs even with Spring MVC's debug logging on |
+| `RegistrationIT` | Registration over real HTTP and PostgreSQL: stored BCrypt hash, register → login → `/users/me`, duplicates in any capitalization, 12 concurrent registrations of one email creating exactly one account, rejected input and roles, unknown members (`Role`, `isAdmin`, ...) refused without creating an account, no leaks, unchanged access rules |
+| `AuthenticationIT` | Login over real HTTP with PostgreSQL fixture accounts: token claims, `/users/me`, a role sent with the login refused, indistinguishable rejections, nothing secret in the logs |
+| `SecurityRulesIT` | The access rules over real HTTP: public and protected paths, invalid tokens, roles and method security, hidden actuator endpoints and docs, the RFC 9728 metadata, no sessions |
+| `AccountPrincipalConverterTest` | Authorities come from the stored account, never the token's `role` claim. Disabled and deleted accounts are invalid tokens, and a failed lookup is a server error. |
+| `BearerTokenAuthenticationTest` | The real filter chain with a mocked account lookup: one lookup per request and none for anonymous or invalid tokens; disabled and deleted accounts get identical 401s; a failed lookup is a 500 problem |
+| `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
+| `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, Swagger UI, protected actuator endpoints, problem responses for unknown paths, and the OpenAPI document checked against the controllers as a contract: every operation with exactly its parameters (no caller parameter), the errors each kind of operation answers as problem documents, real problem documents matching the documented schema, only the API's own schemas (no entities), tags, Bearer authentication, request schemas with their limits, hidden rejected-only fields |
+| `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest` | The sort allow-list (pattern and parser agree; id breaks ties), natural label order (a total order, no overflow), search criteria, the page DTO |
+| `RoomControllerTest` | The room endpoints' HTTP contract with the real security configuration: defaults, every parameter bound, every rejection (range, type, sort, injection attempts) before the service is called, the JSON of each response, 404 and 405 |
+| `RoomBrowsingIT` | Room browsing over real HTTP and PostgreSQL: every filter alone and combined, inactive rooms and retired seats left out, pages and totals, all eight sort orders with ties, details and seat counts, seats that never leak across rooms, 404 for inactive rooms, 401 for anonymous and disabled accounts, students and administrators alike |
+| `RoomQueriesIT` | The SQL Hibernate sends, recorded: filters, sort and paging in the database, a fixed number of statements whatever the page size (no N+1), no joins that could duplicate rooms, and in-memory pagination switched off |
+| `RoomAdministrationRequestsTest` | Every rule of the administrators' request bodies, with the exact messages: normalization, codes and labels, names, floors, descriptions, opening hours (whole minutes, closing after opening), versions, distinct labels in a batch, `active` and `roomId` rejected |
+| `AdminRoomControllerTest` | The admin endpoints' HTTP contract with the real security configuration: 401 and 403 before anything else, binding, every rejection before the service is called, wrong JSON types and unknown members named without their values, explicit nulls in changes kept as "unchanged", decimals refused for integers, 201 with `Location`, 409s, 405 for every way of deleting, the JSON of each response |
+| `AdminRoomManagementIT` | Room management over real HTTP and PostgreSQL: the list and details with inactive rooms, paging and sorting, creating (also inactive), changing every field or a few, removing a description, replacing amenities, a misspelled member changing nothing, duplicate codes rolled back completely, deactivating and reactivating with every seat kept, nothing deletable, and the student API following every change |
+| `AdminSeatManagementIT` | Seat management: batches created in service and in order, labels taken in the room (retired seats included) refusing the whole batch, a batch the database rejects halfway through (a concurrent insert of the same label) leaving no seat behind, relabeling, features, retiring and restoring, no moving to another room, unknown members in a batch or a change refused without effect |
+| `AdminOptimisticLockingIT` | Versions over real HTTP and committed transactions: every write increments the version and answers with it, stale and unknown versions refused without effect, eight concurrent updates with one winner, six concurrent batches creating the seats once, and a lost update that passes the version check caught by the versioned `UPDATE` |
+| `AdminAccessIT` | Every admin endpoint: anonymous 401 and student 403 without any effect, administrators allowed, a disabled administrator turned away at once, a demoted one too with the same token (and back after promotion), and `@PreAuthorize` on the service itself |
+| `AdminQueriesIT` | The SQL of every admin operation: four statements for a list page whatever its size, two for details, one `INSERT` per new row and nothing per seat otherwise, amenity rows written only where they differ, nothing at all for a change that changes nothing, and `WHERE id=? AND version=?` in every update |
+| `DemoCatalogTest` | The demo dataset itself: 10 rooms and 120 seats in the specified distribution, three floors, values that fit the schema's constraints, amenities, seat labels, power outlets and window seats, eleven accounts at reserved `.test` addresses, and no password anywhere |
+| `DemoDataSeederGateTest` | Spring's own condition evaluation: the seeder exists only with the `dev` profile and `app.demo.seed-enabled=true` together, never with either alone or in another profile. A missing or rule-breaking demo password stops the startup without being quoted. |
+| `DemoDataSeederIT` | Seeding real PostgreSQL: exact counts, types, floors, seats and amenities read back through the JPA mappings; distinct BCrypt hashes; every demo account logs in, and only the administrator gets admin access. Seeding again changes nothing, not even ids or timestamps; later changes and unrelated accounts survive; partial data is completed; a taken room code or demo email is left alone and reported, never promoted; three seeders at once create every record exactly once; no password or hash in the log. |
+
+The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
+conversion shows up on every machine, including UTC build servers.
+
+## Continuous integration
+
+[`.github/workflows/backend-ci.yml`](.github/workflows/backend-ci.yml) builds and tests the backend
+on GitHub Actions.
+
+| | |
+|---|---|
+| Runs on | Every push to `main`, every pull request targeting `main`, and on demand ("Run workflow" on the repository's Actions tab) |
+| Runner | GitHub-hosted `ubuntu-24.04`, which has Docker running |
+| JDK | Eclipse Temurin 21, installed by `actions/setup-java` |
+| Command | `./mvnw -B -ntp clean verify` in `backend/`: unit tests, integration tests, packaging. Nothing is skipped. |
+| Database | None to provide: Testcontainers starts disposable PostgreSQL 18.6 containers on the runner's Docker engine, as it does locally |
+| Cache | The Maven repository and the wrapper's Maven distribution, keyed on `pom.xml` and the wrapper properties |
+| Time limits | 25 minutes for the build step, 30 for the job |
+| On failure | The Surefire and Failsafe reports are uploaded as the `test-reports` artifact, kept for 7 days |
+
+- **No secrets, and nothing from a developer's machine.** The build needs no repository secrets: the
+  databases are throwaway containers with Testcontainers' own credentials, and tokens are signed with
+  the public test-only key. It doesn't read `.env`, and it can't reach any development database.
+- **Least privilege.** The workflow's token can only read the repository (`contents: read`), and the
+  checkout doesn't keep it in `.git/config`, because the job never pushes.
+- **Pinned actions.** Each action is pinned to a full commit SHA, with the release in a comment. A
+  SHA can't be moved to other code the way a tag can. Update the SHA and the comment together.
+- **One run per change.** A newer push to a pull request cancels the run it supersedes. Runs on
+  `main` always finish, so every commit there gets a result.
+- **The same build as yours.** The workflow adds no flags or profiles of its own, so a green local
+  `.\mvnw.cmd clean verify` and a green CI run test the same thing. The Maven Wrapper verifies the
+  Maven download's SHA-256, and the Enforcer stops the build on a JDK older than 21.
+
+## API documentation (Swagger UI)
+
+With the `dev` profile, the backend serves interactive API documentation, generated from the
+controllers by springdoc-openapi:
+
+| URL | What it serves |
+|---|---|
+| <http://localhost:8080/swagger-ui.html> | Swagger UI: every operation, grouped by tag (Account, Authentication, Room administration, Rooms), with "Try it out" |
+| <http://localhost:8080/v3/api-docs> | The OpenAPI 3.1 document (JSON), for client generators and other tools |
+
+**Calling protected endpoints from Swagger UI:**
+
+1. Open **Authentication → `POST /api/v1/auth/login`**, choose **Try it out**, enter an email and
+   password (a [demo account](#demo-data-development-only), for example), then **Execute**.
+2. Copy the `accessToken` from the response body, without the quotes.
+3. Choose **Authorize** at the top of the page, paste the token into **bearerAuth**, then choose
+   **Authorize** and **Close**. Paste the token alone: Swagger UI adds the word `Bearer` itself.
+4. Every request Swagger UI sends now carries `Authorization: Bearer <token>`; the closed lock
+   icons show it. Try **Account → `GET /api/v1/users/me`**.
+
+Tokens last 60 minutes, and Swagger UI forgets yours when the page reloads; log in again then.
+Students get 403 from the **Room administration** operations, which need an `ADMIN`.
+
+**What the document describes:**
+
+- **Every operation**, with a summary, its parameters (paging and sorting with their defaults and
+  limits) and its request and response schemas. The schemas are the API's request and response
+  types; no JPA entity or security type appears. The caller isn't a parameter of any operation: it
+  comes from the token.
+- **The errors each operation can answer:** 400, 401, 403, 404 and 409 where they apply, each as
+  `application/problem+json` with the `Problem` schema (RFC 9457), including the `code` to switch on.
+- **Bearer JWT authentication**, required by every operation except registration and login, which
+  declare that they're public.
+
+`ApplicationSmokeIT` checks the document against the controllers on every build: every operation
+with exactly its parameters, the error responses each kind of operation must document, real problem
+documents against the documented schema, and the list of schemas itself.
+
+The docs are off by default, and then their paths don't exist: anonymous requests get 401, signed-in
+ones 404. A demo deployment can turn them on with `SPRINGDOC_API_DOCS_ENABLED=true` and
+`SPRINGDOC_SWAGGER_UI_ENABLED=true`; while they're on, they're public.
+
+## Demo data (development only)
+
+The backend can fill the local database with a demo dataset: ten study rooms with 120 seats on
+three floors, one administrator and ten students. It never runs by default, and never outside the
+`dev` profile.
+
+**Seeding it** (Windows PowerShell, from the repository root):
+
+```powershell
+# Once: a password for every demo account, written into .env (8 to 72 bytes; this one is random)
+$d = New-Object byte[] 12; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($d)
+(Get-Content .env) -replace '^STUDYROOM_DEMO_PASSWORD=.*', "STUDYROOM_DEMO_PASSWORD=Demo-$([Convert]::ToBase64String($d))" | Set-Content .env
+
+# Then start the backend with seeding switched on, explicitly
+cd backend
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev" "-Dspring-boot.run.arguments=--app.demo.seed-enabled=true"
+# or, after a build, the packaged jar:
+java -jar target\study-room-reservation-0.1.0-SNAPSHOT.jar --spring.profiles.active=dev --app.demo.seed-enabled=true
+```
+
+The log reports what was created:
+
+```text
+Demo data: 10 of 10 rooms created with 120 seats (0 already present); 11 of 11 accounts created (0 already present)
+```
+
+- **Running it again changes nothing.** The next run reports
+  `0 of 10 rooms created with 0 seats (10 already present); 0 of 11 accounts created (11 already present)`.
+- **An `.env` from before Step 8** has no `STUDYROOM_DEMO_PASSWORD=` line, so the command above
+  finds nothing to replace. Add the line yourself (see `.env.example`).
+- **In bash:** `sed -i "s|^STUDYROOM_DEMO_PASSWORD=.*|STUDYROOM_DEMO_PASSWORD=Demo-$(openssl rand -base64 12)|" .env`.
+
+**When it runs.** Only when both of these hold, so neither a forgotten setting nor another profile
+can seed by accident:
+
+- the `dev` profile is active, and
+- `app.demo.seed-enabled=true`, as a command-line argument like above or as the environment
+  variable `APP_DEMO_SEED_ENABLED=true`. It defaults to `false`.
+
+While seeding is enabled, `STUDYROOM_DEMO_PASSWORD` is required: without it, or if it breaks the
+[registration rules](#security), the backend stops at startup with a message that never quotes it.
+
+**What it never does.** It only adds what's missing; it never updates or deletes anything.
+
+- **Existing accounts** keep their password, role, name and enabled flag. An account that already
+  uses a demo address is **never promoted**: if someone registered `admin@example.test` first, it
+  stays a student, and the log warns about it.
+- **Existing rooms** keep their seats and amenities. A room that already holds a demo code but
+  differs from the demo room is left alone, with a warning.
+- **Unrelated data** isn't touched at all.
+- **Several instances starting at once** still create every record exactly once: PostgreSQL's
+  unique constraints decide (`INSERT ... ON CONFLICT DO NOTHING`).
+
+**The rooms:**
+
+| Code | Name | Floor | Type | Seats | Open | Amenities |
+|---|---|---|---|---|---|---|
+| Q01 | Main Quiet Reading Room | 2 | QUIET | 20 | 08:00–22:00 | None |
+| Q02 | East Quiet Study | 2 | QUIET | 16 | 08:00–22:00 | None |
+| Q03 | Silent Study Room | 3 | QUIET | 16 | 07:30–23:00 | None |
+| Q04 | Postgraduate Reading Room | 3 | QUIET | 12 | 09:00–21:00 | None |
+| G01 | Maple Group Room | 1 | GROUP | 6 | 08:00–22:00 | Whiteboard, display screen |
+| G02 | Cedar Group Room | 1 | GROUP | 6 | 08:00–22:00 | Whiteboard |
+| G03 | Birch Project Room | 2 | GROUP | 8 | 08:00–22:00 | Whiteboard, projector |
+| G04 | Willow Seminar Room | 2 | GROUP | 8 | 09:00–21:00 | Whiteboard, projector, display screen |
+| C01 | Computer Lab 1 | 1 | COMPUTER | 14 | 08:00–21:00 | Monitors, projector |
+| C02 | Digital Media Lab | 1 | COMPUTER | 14 | 09:00–21:00 | Monitors, display screen |
+
+- **Seat labels:** lettered rows of numbered desks (`A1`, `A2`, ..., `B1`) in quiet and group rooms,
+  and workstations `PC01` to `PC14` in the labs.
+- **Power outlets** are at the end of each row in quiet rooms, at every desk in Q04, and at every
+  seat in group rooms and labs: 92 seats in all.
+- **Window seats:** 26.
+
+**The accounts** all share the password from `STUDYROOM_DEMO_PASSWORD`:
+
+| Email | Role | Name |
+|---|---|---|
+| `admin@example.test` | `ADMIN` | Demo Administrator |
+| `student01@example.test` to `student10@example.test` | `STUDENT` | Ava Thompson, Liam Chen, Sofia Garcia, Noah Okafor, Mia Kowalski, Ethan Nguyen, Zara Ahmed, Lucas Rossi, Hana Suzuki, Omar Haddad |
+
+`.test` is a reserved top-level domain (RFC 6761), so no real person can own these addresses.
+
+**Logging in as a demo account** (repository root, backend running):
+
+```powershell
+$demoPassword = (Get-Content .env | Where-Object { $_ -like 'STUDYROOM_DEMO_PASSWORD=*' } | Select-Object -First 1) -replace '^STUDYROOM_DEMO_PASSWORD=', ''
+$credentials = @{ email = "admin@example.test"; password = $demoPassword } | ConvertTo-Json
+$login = Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/login -ContentType "application/json" -Body $credentials
+Invoke-RestMethod http://localhost:8080/api/v1/users/me -Headers @{ Authorization = "Bearer $($login.accessToken)" }
+```
+
+**Checking the database:**
+
+```powershell
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.room_type, count(DISTINCT r.id) AS rooms, count(s.id) AS seats FROM room r JOIN seat s ON s.room_id = r.id GROUP BY r.room_type ORDER BY r.room_type;"
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r.floor, r.name, count(s.id) AS seats FROM room r LEFT JOIN seat s ON s.room_id = r.id GROUP BY r.id ORDER BY r.code;"
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT email, role, enabled FROM app_user WHERE email LIKE '%@example.test' ORDER BY email;"
+```
+
+Expect `COMPUTER` 2 rooms with 28 seats, `GROUP` 4 with 28 and `QUIET` 4 with 64, then the ten rooms
+with their seats, and one `ADMIN` with ten `STUDENT`s.
 
 ## Error responses
 
@@ -570,6 +649,15 @@ and what it must be, never its value: `"Field 'roomType' must be one of QUIET, G
 `"Field 'openingHours.opensAt' must be a time (HH:mm)."`. A decimal sent for an integer, such as a
 `floor` of `1.5`, is refused the same way rather than silently truncated. A body that isn't JSON at
 all gets the generic `"The request body is missing or isn't valid JSON."`.
+
+**A member the request doesn't have**, such as a misspelled `"nam"` for `"name"`, gets 400
+`MALFORMED_REQUEST` that names it with its path: `"Field 'nam' isn't recognized."`,
+`"Field 'seats[1].lable' isn't recognized."`. Every request body is read strictly, so no part of a
+request is dropped while the rest goes through. The name is quoted only if it's an ordinary member
+name (letters, digits and underscores, up to 64 characters); anything else gets
+`"The request body has a field that isn't recognized."`. Optional members may still be left out or
+sent as `null`, which means the same. Query parameters are a different matter: unknown ones are
+ignored.
 
 **Raising errors from new endpoints.** Throw an application exception, and the handler produces the
 response, so never build error responses by hand:
@@ -657,8 +745,9 @@ password.
 | `fullName` | Required. Trimmed; then at most 100 characters, without control characters. Any script. |
 | `role`, `enabled` | Rejected, whatever the value: every registered account is an enabled `STUDENT`. |
 
-Other unknown members are ignored, as everywhere in this API. Nothing but the three fields above
-reaches the new account.
+Any other member, such as `Role` or `isAdmin`, gets 400 `MALFORMED_REQUEST` ("Field 'Role' isn't
+recognized."), as in every request body of this API, and no account is created. Nothing but the three
+fields above ever reaches the new account.
 
 **Duplicate emails** get 409 `DUPLICATE_EMAIL` ("An account with this email address already
 exists."), whatever their capitalization or surrounding whitespace.
@@ -730,6 +819,7 @@ RFC 6750 `WWW-Authenticate` challenge:
 | The token's account can't be read (database unavailable) | 500 `INTERNAL_SERVER_ERROR` | None (the token isn't at fault) |
 | Rejected login | 401 `INVALID_CREDENTIALS` | None (the login doesn't use HTTP authentication) |
 | Invalid registration | 400 `VALIDATION_FAILED`, with `fieldErrors` | None |
+| A login or registration with a member it doesn't have, such as `role` | 400 `MALFORMED_REQUEST`, naming it | None |
 | Registration with an email that's taken | 409 `DUPLICATE_EMAIL` | None |
 
 **Security properties.**
@@ -988,7 +1078,9 @@ value.
 | `active` | Creation only: `false` creates the room hidden from students (the default is `true`). Afterwards the status changes only through `PATCH .../status`, with `{ "active": false, "version": 3 }`; an `active` sent to `PATCH /api/v1/admin/rooms/{id}` is rejected rather than ignored. |
 | `version` | Changes only, required: the version the change is based on |
 
-Surrounding whitespace is removed from text before it's checked. Other members are ignored.
+Surrounding whitespace is removed from text before it's checked. Any other member, such as a
+misspelled `nam` or an `id`, is rejected with 400 `MALFORMED_REQUEST`, which names it, and nothing
+changes.
 
 **A seat's fields.** `label`: 1 to 10 letters and digits, with single hyphens between them, such as
 `A12`; any case, stored upper-case; unique within the room, retired seats included.
@@ -1027,6 +1119,7 @@ depend on your database):
 | No token; a student's token | 401 `AUTHENTICATION_REQUIRED`; 403 `ACCESS_DENIED` |
 | A field breaks a rule | 400 `VALIDATION_FAILED`, every invalid field in `fieldErrors` |
 | A member of the wrong type, such as `"floor": "two"` or `"roomType": "LOUNGE"` | 400 `MALFORMED_REQUEST`, naming the member |
+| A member the request doesn't have, such as `"nam"` or `"capacity"` | 400 `MALFORMED_REQUEST`, naming the member |
 | No room or seat with this id | 404 `RESOURCE_NOT_FOUND` |
 | A code another room has; a label the room already has | 409 `DUPLICATE_ROOM_CODE`; 409 `DUPLICATE_SEAT_LABEL` |
 | A version that isn't the current one | 409 `OPTIMISTIC_LOCK_CONFLICT` |
@@ -1042,10 +1135,77 @@ two; creating a room one `INSERT`, plus one per amenity; a change one read, one 
 `UPDATE` and one read of the seats; adding seats one read of the room, one query for taken labels,
 and one `INSERT` per seat.
 
+## Database migrations (Flyway)
+
+Flyway owns the schema. Hibernate runs with `ddl-auto=validate`: it checks its mappings against
+the schema and refuses to start on a mismatch, but never creates or changes tables.
+
+Migrations live in [`backend/src/main/resources/db/migration`](backend/src/main/resources/db/migration):
+
+| Version | File | Creates |
+|---|---|---|
+| 1 | `V1__create_app_user.sql` | `app_user`: student and administrator accounts |
+| 2 | `V2__create_room_and_seat.sql` | `room`, `seat`, `room_amenity`, and the trigger that keeps seats in their room |
+
+**When they run:**
+
+- **Local database:** at startup with the `dev` profile, as `studyroom_app`. Applied migrations are
+  recorded in `flyway_schema_history`. A later start reports "Schema is up to date".
+- **Tests:** on every throwaway test container. `DatabaseRoleIT` also runs them as the
+  non-superuser application role.
+
+**To add a migration:**
+
+1. Create `V<next number>__<what_it_does>.sql` in that folder, for example
+   `V2__create_room_and_seat.sql`. Note the two underscores.
+2. Write plain PostgreSQL SQL. Give constraints explicit names; error handling and tests refer to
+   them.
+3. Add or update the JPA entities to match. Hibernate validation catches any drift.
+4. Run `.\mvnw.cmd verify`. Every integration test applies all migrations to a fresh PostgreSQL 18
+   database, including once as the non-superuser role.
+5. Start the backend with the `dev` profile to apply the migration to your local database.
+
+**Rules:**
+
+- Never edit, rename or delete a migration once it has been applied anywhere. Flyway checks
+  checksums and refuses to start. Fix mistakes with a new migration.
+- Migrations must work as the non-superuser application role. Superuser-only setup, such as roles,
+  belongs in `infra/postgres/initdb/`.
+- `flyway clean`, which drops everything, is disabled.
+
+## Data model
+
+```text
+app_user                                   (accounts; reservations will refer to them in Phase 2)
+
+room 1 ──< seat            seat.room_id → room.id, ON DELETE RESTRICT; label unique per room
+room 1 ──< room_amenity    PRIMARY KEY (room_id, amenity); room_id → room.id, ON DELETE RESTRICT
+```
+
+- **The database enforces every rule itself, independently of Java:**
+  - unique, normalized room codes (`L2-Q03`) and seat labels (`B12`, unique within a room)
+  - room types `QUIET`/`GROUP`/`COMPUTER`; amenities `WHITEBOARD`/`PROJECTOR`/`DISPLAY_SCREEN`/`MONITOR`
+  - opening hours within one day (`closes_at > opens_at`)
+  - required columns
+  - a seat can never move to another room (enforced by a trigger)
+- **Capacity isn't stored.** It's the number of the room's *active* seats, counted when needed, so
+  it can't drift.
+- **Nothing with history is deleted.** Rooms and seats are deactivated. PostgreSQL refuses to
+  delete a room that still has seats or amenities.
+- **Optimistic locking.** `room` and `seat` have a `version` column. Every update increments it,
+  and an update based on a stale copy fails instead of silently overwriting newer data.
+- **Indexes.** Only one exists beyond those of the primary keys and unique constraints:
+  `seat_active_room_idx` (partial, active seats only), for capacity counts and, later, availability
+  queries. Lookups of a room's seats or amenities use the existing `(room_id, …)` indexes, so no
+  separate foreign-key indexes are needed.
+
+See [docs/architecture.md](docs/architecture.md#6-data-model) for the full design.
+
 ## Project layout
 
 ```text
 .
+├── .github/workflows/           CI: backend-ci.yml (build and every test on GitHub Actions)
 ├── backend/                     Spring Boot application (Maven)
 │   └── src/
 │       ├── main/java/com/studyroom/
@@ -1074,30 +1234,9 @@ and one `INSERT` per seat.
 └── .env.example                 template for the git-ignored .env
 ```
 
-## Architecture
-
-The system is a modular monolith: one deployable Spring Boot application, organized into feature
-modules (`auth`, `user`, `room`, `reservation`, `availability`), each layered as
-controller → service → repository → entity. Key design points:
-
-- **No double bookings, even under concurrency.** PostgreSQL exclusion constraints reject
-  overlapping active reservations for the same seat (and for the same student) atomically, for every
-  writer, at the default isolation level.
-- **Cancellation frees the slot immediately.** A cancelled row stays in the table for history, but
-  it no longer takes part in the overlap constraints.
-- **Redis can't break correctness.** If the cache is stale or down, at worst a taken seat looks free,
-  and the booking attempt then gets a clean HTTP 409.
-- **The database enforces its own rules.** For example, emails are stored lower-case and unique,
-  and roles are limited to `STUDENT` and `ADMIN`, whatever code writes to the table.
-- **Stateless JWT security, consistent RFC 9457 error responses, and injectable time**, so
-  time-based rules are testable.
-
-The full design is in [docs/architecture.md](docs/architecture.md). It covers the schema, the
-concurrency-control strategy, the reservation lifecycle, caching, security and testing.
-
 ## Roadmap
 
-- [ ] **Phase 1, foundation:** database schema, authentication, basic REST APIs
+- [x] **Phase 1, foundation:** database schema, authentication, basic REST APIs
   - [x] Step 1: project skeleton, health endpoint, OpenAPI/Swagger UI, smoke test
   - [x] Step 2: PostgreSQL via Docker Compose
   - [x] Step 3: persistence foundation (JPA, Flyway, Testcontainers) and the users table
@@ -1111,7 +1250,8 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 9: room browsing API (search with filters, pagination and sorting; room details; seats)
   - [x] Step 10: admin room and seat management (optimistic locking, atomic seat batches, nothing
     ever deleted)
-  - [ ] Step 11: API docs polish and GitHub Actions CI
+  - [x] Step 11: GitHub Actions CI, API documentation (Swagger UI with JWT, documented errors),
+    strict request bodies, and the final Phase 1 review
 - [ ] **Phase 2, reservations:** booking workflows, exclusion constraints, concurrency tests
 - [ ] **Phase 3, performance:** Redis caching, scheduled jobs, benchmarks
 - [ ] **Phase 4, product:** React frontend, admin dashboard, Docker, CI/CD, documentation

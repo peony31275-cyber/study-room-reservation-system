@@ -1,0 +1,76 @@
+# Continuous integration for the Spring Boot backend in backend/.
+#
+# Runs the complete Maven verification lifecycle, exactly as a developer runs it locally:
+# ./mvnw -B -ntp clean verify. That's the unit tests (Surefire), the integration tests (Failsafe)
+# against throwaway PostgreSQL 18 containers that Testcontainers starts on the runner's Docker
+# engine, and the packaged jar.
+#
+# It needs no database service and no repository secrets. Every test context gets its own disposable
+# database, and the tests sign tokens with a public, test-only key
+# (backend/src/test/resources/config/application.yml). Nothing here reads a .env file.
+
+name: Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: the job only reads the repository. The dependency cache and the test-report
+# artifact use the runner's own credentials, not this token.
+permissions:
+  contents: read
+
+# One run at a time per pull request or branch. A newer push to a pull request cancels the run it
+# supersedes; runs on main are never cancelled, so every commit there gets a result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Maven verify (JDK 21, PostgreSQL via Testcontainers)
+    # A fixed image rather than ubuntu-latest, so the build environment changes only when this line
+    # does. GitHub's Ubuntu images come with Docker running, which Testcontainers uses.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      # Actions are pinned to full commit SHAs, which can't be moved the way tags can. The comment
+      # names the release; update both together.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the job never pushes, so the token isn't left in .git/config
+
+      - name: Set up Eclipse Temurin JDK 21
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          # Caches the local Maven repository, keyed on pom.xml and the wrapper properties, and the
+          # Maven distribution that the wrapper downloads and verifies.
+          cache: maven
+
+      - name: Show the Docker engine for Testcontainers
+        run: docker version
+
+      - name: Build and test
+        timeout-minutes: 25
+        run: ./mvnw -B -ntp clean verify
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            backend/target/surefire-reports/
+            backend/target/failsafe-reports/
+          if-no-files-found: ignore
+          retention-days: 7

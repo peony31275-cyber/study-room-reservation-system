@@ -296,6 +296,25 @@ class AdminRoomManagementIT {
     }
 
     @Test
+    void aMisspelledMemberIsRefusedAndTheRoomStaysExactlyAsItWas() {
+        long id = ids.get("Q-201");
+        Map<String, Object> before = roomRow(id);
+        List<String> amenitiesBefore = amenities(id);
+
+        // Dropped silently, "nam" would leave the old name while the client believes it changed it.
+        DocumentContext misspelled = api.patch(ADMIN_ROOMS + "/" + id, admin, Map.of("nam", "Quiet Attic", "version", 0))
+                .problem(400, "MALFORMED_REQUEST");
+        DocumentContext nested = api.patch(ADMIN_ROOMS + "/" + id, admin, Map.of(
+                "openingHours", Map.of("opensAt", "07:00", "closesAt", "23:00", "timeZone", "UTC"),
+                "amenities", List.of(), "version", 0)).problem(400, "MALFORMED_REQUEST");
+
+        assertThat(misspelled.read("$.detail", String.class)).isEqualTo("Field 'nam' isn't recognized.");
+        assertThat(nested.read("$.detail", String.class)).isEqualTo("Field 'openingHours.timeZone' isn't recognized.");
+        assertThat(roomRow(id)).as("nothing changed, not even the version").isEqualTo(before);
+        assertThat(amenities(id)).isEqualTo(amenitiesBefore);
+    }
+
+    @Test
     void amenitiesAreReplacedAsAWhole() {
         long id = ids.get("G-101");
 

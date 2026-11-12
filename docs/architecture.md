@@ -1,12 +1,13 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–10 (with
-the Step 6.1 hardening) are implemented: the project skeleton, the local PostgreSQL database, the
-persistence layer, the `app_user`, `room`, `seat` and `room_amenity` tables, RFC 9457 error
-handling, stateless JWT security (login, `/users/me`, role-based access authorized against the
-database on every request), student registration, development demo data, the room browsing API,
-and room and seat management for administrators. Everything else described here is planned.
+design and notes which phase implements each part. **Current status:** Phase 1 is complete:
+Steps 1–11 (with the Step 6.1 hardening) are implemented. That's the project skeleton, the local
+PostgreSQL database, the persistence layer, the `app_user`, `room`, `seat` and `room_amenity`
+tables, RFC 9457 error handling, stateless JWT security (login, `/users/me`, role-based access
+authorized against the database on every request), student registration, development demo data,
+the room browsing API, room and seat management for administrators, the API documentation, strict
+request bodies, and GitHub Actions CI. Everything else described here is planned.
 
 ## Contents
 
@@ -119,14 +120,14 @@ reservations exist (Phase 2).
 | API docs | springdoc-openapi 3.2.0 | OpenAPI 3.1 and Swagger UI. Its swagger-core library still uses Jackson 2 internally, alongside Spring's Jackson 3; the two use separate packages. |
 | Operations | Spring Boot Actuator | Only `health` is exposed, plus liveness and readiness probes |
 | Testing | JUnit Jupiter 6, AssertJ, Mockito 5, Spring Boot Test | JUnit 6 succeeds JUnit 5 and keeps the same Jupiter API |
-| Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). Testcontainers uses the same image tag, and CI will too. |
+| Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). Testcontainers uses the same image tag, locally and in CI. |
 | Persistence | Spring Data JPA 4.1, Hibernate 7.4, Flyway 12.4, HikariCP 7, PostgreSQL JDBC 42.7 | All versions from Spring Boot's dependency management (Step 3) |
 | Security | Spring Security 7.1: OAuth2 resource server with HS256 JWTs (`spring-security-oauth2-jose`, built on Nimbus JOSE+JWT), BCrypt password hashes | No hand-written token filter and no separate JWT library (Step 6) |
 | Integration tests | Testcontainers 2.0.5 | Real PostgreSQL 18.6 (Step 3); Redis joins in Phase 3. No H2. |
 | Cache *(Phase 3)* | Redis 8, Spring Data Redis (Lettuce) | |
 | Load testing *(Phase 3)* | k6 | |
 | Frontend *(Phase 4)* | React, TypeScript, Vite | |
-| CI *(Phase 1, Step 11)* | GitHub Actions | |
+| CI | GitHub Actions | `.github/workflows/backend-ci.yml` (Step 11): the Maven build with every test, Testcontainers on GitHub's `ubuntu-24.04` runner (§13.1) |
 
 **Why not H2 for tests?** H2 doesn't support PostgreSQL exclusion constraints or range types. Tests
 against it would hide exactly the behavior that matters most, so every database test runs against
@@ -771,9 +772,10 @@ the same English text whatever the JVM's locale.
 - **`role` and `enabled` are rejected, not ignored.** A request that tries to choose either gets 400
   `VALIDATION_FAILED`, with that field in `fieldErrors`. Both members are hidden from the OpenAPI
   schema: they exist only to be refused.
-- **Other unknown members are ignored,** as everywhere in this API. `RegistrationIT` sends
-  variations such as `ROLE`, `roles`, `authorities` and `isAdmin`. The account is still a student,
-  its token says `STUDENT`, and admin endpoints answer 403.
+- **Other unknown members are refused** (since Step 11), as in every request body of this API
+  (§11.1): 400 `MALFORMED_REQUEST`, naming the member, and no account is created. `RegistrationIT`
+  sends variations such as `Role`, `ROLE`, `roles`, `authorities` and `isAdmin`, one at a time. Until
+  Step 11 they were ignored, which was safe, since none of them could reach the account.
 
 **Hashing and transactions.**
 - **Same encoder as the login.** `RegistrationService` hashes with the application's
@@ -964,6 +966,27 @@ the database holds during this request (§10.6), never the token's claim.
     (RFC 8705). `SecurityConfig` corrects it.
   - `SecurityRulesIT` pins the exact document, so anything a future version adds gets reviewed.
 
+### 10.11 Phase 1 security review (Step 11)
+
+Before Phase 2, the API was reviewed as a whole against the rules above. Nothing had regressed. Two
+gaps were closed: request bodies are now read strictly (§11.1), and the OpenAPI document no longer
+asks clients for the caller (§11.9). Every point below is covered by tests that run in CI.
+
+| Area | State | Checked by |
+|---|---|---|
+| Public endpoints | `POST` login and registration, `GET` health and its probes, the RFC 9728 metadata, and the API docs only while a profile enables them. Every other path needs a token, unknown paths included. | `SecurityRulesIT` |
+| Roles | Students reach browsing and their own account. `/api/v1/admin/**`, and `RoomAdministrationService` itself, need `ADMIN`. | `AdminAccessIT`, `AdminRoomControllerTest`, `SecurityRulesIT` |
+| Authorization from the database | Every request reads the account's role and enabled flag. A disabled account gets 401 and a demoted administrator 403 at once, with the token already issued. | `DatabaseBackedAuthorizationIT`, `AdminAccessIT`, `BearerTokenAuthenticationTest` |
+| JWT validation | HS256 with the configured key only. `typ`, `exp`, `iat`, `iss`, `sub`, `jti` and `role` are checked, with no leeway. Tokens come from the `Authorization` header only. | `AccessTokenValidationTest`, `SecurityRulesIT` |
+| Secrets | No password, hash, token or key is logged or returned, even with Spring MVC's debug logging on or in a body refused for an unknown member. Request DTOs redact `toString()`. | `AuthControllerTest`, `AuthenticationIT`, `RegistrationIT` |
+| Actuator | Only `health`, without details; any other actuator path needs `ADMIN` and doesn't exist | `ApplicationSmokeIT`, `SecurityRulesIT` |
+| API docs | Off by default (401 anonymous, 404 signed in); public while the `dev` profile enables them | `SecurityRulesIT`, `ApplicationSmokeIT` |
+| Request bodies | An unknown member is refused, so it can neither be dropped silently nor smuggle a privilege (`Role`, `isAdmin`) | `AdminRoomControllerTest`, `AuthControllerTest`, `RegistrationIT` |
+| CI | No secrets, a read-only token, actions pinned to commit SHAs (§13.1) | actionlint, review |
+
+Out of scope until Phase 3: rate limiting of login and registration, and anything else that needs
+Redis.
+
 ## 11. API conventions and errors
 
 - **Paths and formats.** REST over JSON under `/api/v1`. Timestamps are ISO-8601 with an explicit
@@ -992,7 +1015,7 @@ which keep the status Spring MVC chose (413 or 503, for example):
 | Status | Codes | Meaning |
 |---|---|---|
 | 400 | `VALIDATION_FAILED` | Bean Validation failed on a body or parameter; see `fieldErrors` |
-| 400 | `MALFORMED_REQUEST` | Body missing, not JSON, or the wrong structure |
+| 400 | `MALFORMED_REQUEST` | Body missing, not JSON, the wrong structure, or a member the request doesn't have |
 | 400 | `INVALID_PARAMETER` | A query, path or header parameter is missing or has the wrong type |
 | 400 | `BUSINESS_RULE_VIOLATION` | A well-formed request breaks a business rule |
 | 400 | `DATA_INTEGRITY_VIOLATION` | The database rejected the data with an unmapped rule (check, not-null, invalid value) |
@@ -1039,13 +1062,25 @@ errors keep their correct statuses and headers (`Allow` on 405, for example). Th
   - malformed JSON: Spring says only "Failed to read request". When the body is JSON but a member
     has the wrong type, the detail names the member from Jackson's path and says what it must be,
     such as "Field 'openingHours.opensAt' must be a time (HH:mm)." (Step 10). Arrays and objects are
-    described by their JSON shape, never by a Java class, and the value is never echoed.
+    described by their JSON shape, never by a Java class, and the value is never echoed. A member
+    the request doesn't have is named the same way: "Field 'seats[1].lable' isn't recognized."
+    (Step 11).
   - a parameter of the wrong type: Spring echoes the rejected value, and the API names the
     expected type instead
   - an unknown URL: Spring says "No static resource ..."
-- **Refuses decimals for integers.** Jackson would truncate `1.5` sent for an integer to `1` without
-  a word; `spring.jackson.deserialization.accept-float-as-int=false` makes it a 400
-  `MALFORMED_REQUEST` (Step 10).
+- **Reads request bodies strictly** (`spring.jackson.deserialization` in `application.yml`):
+  - **Unknown members are refused** (Step 11, `fail-on-unknown-properties`). Spring Boot ignores
+    them by default, so a misspelled `"nam"` used to be dropped while the rest of the change went
+    through, and the client believed the name had changed. Now it's a 400 `MALFORMED_REQUEST` that
+    names the member with its path. The name comes from the client, so it's quoted only if it's an
+    ordinary member name (letters, digits and underscores, at most 64 characters); otherwise the
+    detail is generic. The value is never echoed.
+  - **Decimals are refused for integers** (Step 10, `accept-float-as-int=false`). Jackson would
+    truncate `1.5` sent for an integer to `1` without a word.
+  - The settings are global, but request bodies are the only JSON the application reads: the
+    tests parse responses with mappers of their own, and swagger-core has its own too. Partial
+    updates work as before: an optional member may be left out or sent as `null`, and both mean
+    "keep the current value".
 - **Adds the API's members** to every response in `handleExceptionInternal`.
 - **Declines fatal errors.** Spring MVC wraps an `Error` thrown by a controller
   (`OutOfMemoryError`, `StackOverflowError` and so on) in a `ServletException`. The `Exception`
@@ -1174,10 +1209,15 @@ Spring Security rejects requests in its filter chain, before any controller runs
 - **Updates are partial (`PATCH`) and name their version** (Step 10). A field left out, or
   `null`, keeps its value; required text is validated with `@Size(min = 1, ...)`, which lets the
   missing field through but not a blank one. Every update carries a required `version` (§11.3).
-- **Reject, don't ignore, a member that a client could expect to work.** Unknown members are ignored
-  everywhere, but one whose silent omission would mislead the client gets a field that exists only to
-  be refused, hidden from the API docs: `role` and `enabled` at registration, `active` on a room
-  update (which has its own endpoint), `roomId` on a seat update (seats never move).
+- **Reject, don't ignore, what a client could expect to work.** Unknown members are refused
+  everywhere (§11.1). A member that the API has, but that this request can't set, gets a field that
+  exists only to be refused, with a message that says why or where to go instead, hidden from the
+  API docs: `role` and `enabled` at registration, `active` on a room update (which has its own
+  endpoint), `roomId` on a seat update (seats never move).
+- **Document the endpoint as it's written** (§11.9): the controller's `@Tag`; an `@Operation` with
+  a summary; an `@ApiResponse` for the success and for each error the operation can answer, with
+  `application/problem+json` and `ProblemSchema.REF`; and an entry in
+  `ApplicationSmokeIT.OPERATIONS`, which fails the build until the new operation is listed.
 - **Flush inside the service** when a write can be refused by the database, so the violation surfaces
   in the transaction it belongs to, and so the response carries the version the flush assigned.
 
@@ -1423,8 +1463,8 @@ transition, such as `Admin 1 updated room 11 (version 1 -> 2)`, or "nothing to c
 the only record of who changed what (§16).
 
 **OpenAPI.** Both controllers declare 401 and 403 for every operation, and each operation its 400,
-404 and 409 as `application/problem+json`. The `CurrentUser` argument is hidden from springdoc
-(`@Parameter(hidden = true)`), and the members that exist only to be rejected (`active`, `roomId`)
+404 and 409 as `application/problem+json`. `CurrentUser` arguments are left out of the document
+for every operation (§11.9), and the members that exist only to be rejected (`active`, `roomId`)
 are `@Schema(hidden = true)`. The request schemas show the validation limits (`minLength`,
 `maxLength`, `pattern`, `minimum`, `maximum`, `minItems`, `maxItems`) from the same annotations
 that enforce them. `ApplicationSmokeIT` checks the generated document.
@@ -1440,6 +1480,48 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 | `AdminOptimisticLockingIT` | Versions, stale and unknown versions, concurrent writers, and the lost update caught by the versioned `UPDATE` |
 | `AdminAccessIT` | Anonymous, student, administrator, disabled and demoted administrator on every endpoint; method security on the service |
 | `AdminQueriesIT` | Recorded SQL of every operation (`SqlStatementRecorder`) |
+
+### 11.9 API documentation (Step 11)
+
+springdoc generates the OpenAPI 3.1 document from the controllers and DTOs. Nothing is written by
+hand but `OpenApiConfig` and the annotations next to the code they describe. The dev profile serves
+it with Swagger UI (README, "API documentation").
+
+- **The caller is never a parameter.** A `CurrentUser` argument comes from the access token
+  (§10.9). springdoc took it for a required query parameter `currentUser` of
+  `GET /api/v1/users/me` (since Step 6), published the internal `CurrentUser` type as a schema, and
+  Swagger UI's "Try it out" demanded a value. `OpenApiConfig` now registers the type with springdoc
+  as one to ignore, like `HttpServletRequest`, so no operation can show it, present or future. The
+  per-parameter `@Parameter(hidden = true)` of Step 10 is gone.
+- **Every operation documents its errors** as `application/problem+json` with the `Problem`
+  schema: 401 unless it's public, 403 for administration, 400 when it takes input, 404 when it
+  addresses an id, and 409 when it writes (the login excepted). Successful responses are documented
+  as `application/json` (`springdoc.default-produces-media-type`) rather than `*/*`.
+- **Authentication and the account,** undocumented before, now have summaries and their responses:
+  the login's 200 (with `Cache-Control: no-store`), 400 and 401 `INVALID_CREDENTIALS`; the
+  registration's 201, 400 and 409 `DUPLICATE_EMAIL`; `/users/me`'s 200 and 401. Their DTOs carry
+  descriptions and examples, and passwords are `format: password`.
+- **Tags group the operations:** Authentication, Account, Rooms, Room administration.
+- **`@NotBlank` text is documented as never empty.** swagger-core turns `@NotBlank` into
+  `minLength: 1`, but a `@Size(max = ...)` on the same property then overwrites the minimum with
+  `0`, which told clients an empty email was fine. A `ModelConverter` in `OpenApiConfig` restores
+  the `1` once swagger-core has resolved a record and applied its Bean Validation annotations. A
+  springdoc `PropertyCustomizer` runs too early for that.
+- **The `Problem` schema** marks the members every problem has as required (`type`, `title`,
+  `status`, `detail`, `code`, `timestamp`), with `type` and `instance` as URI references.
+- **Bearer JWT.** One `bearerAuth` scheme (HTTP, `bearer`, `JWT`) is required by the whole document.
+  Registration and login override it with an empty requirement. Swagger UI's "Authorize" button
+  takes the token and sends it with every request.
+
+**The document is tested as a contract** (`ApplicationSmokeIT`):
+
+- every operation, and exactly its parameters, with where each is sent. A new endpoint fails the
+  test until it's listed.
+- the error responses each kind of operation must document, and their media types.
+- the complete list of schemas: request and response records only, no entity, no `CurrentUser`.
+- a real 400, 401 and 404 against the documented `Problem` schema: every required member present,
+  nothing undocumented.
+- tags, summaries, request limits (`minLength`, `maxLength`, `format`) and the security scheme.
 
 ## 12. Time handling
 
@@ -1464,7 +1546,8 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 | Room browsing | Unit tests; a `@WebMvcTest` slice with the real security configuration; `@SpringBootTest(RANDOM_PORT)` + Testcontainers with a fixture of rooms (`TestRooms`) and a SQL recorder (`SqlStatementRecorder`, a Hibernate `StatementInspector`) | Surefire (`*Test`), Failsafe (`*IT`) | `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest`. `RoomControllerTest`: parameters, rejections, JSON. `RoomBrowsingIT`: filters, pages, sorts, details, seats and access over HTTP. `RoomQueriesIT`: the SQL, statement counts, no N+1 (§11.7) **(implemented)** |
 | Room administration | Unit tests with a plain Bean Validation `Validator`; a `@WebMvcTest` slice with the real security configuration; the room tests' context (`TestRooms`, `SqlStatementRecorder`) with real HTTP (`ApiClient`), committed transactions, and plain JDBC for competing transactions and row locks | Surefire (`*Test`), Failsafe (`*IT`) | `RoomAdministrationRequestsTest`: every rule. `AdminRoomControllerTest`: access, binding, rejections, JSON. `AdminRoomManagementIT`, `AdminSeatManagementIT`: every operation in the database and through the student API, rollback. `AdminOptimisticLockingIT`: versions, stale updates, concurrent writers, the lost update. `AdminAccessIT`: roles, disabled and demoted administrators, method security. `AdminQueriesIT`: the SQL (§11.8) **(implemented)** |
 | Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Already applied to registration (12 at once), demo seeding (3 seeders at once), room updates (8 at once) and seat batches (6 at once) **(implemented)**; bookings in Phase 2. |
-| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, OpenAPI document with its Bearer scheme, the public registration, the room browsing and administration operations, Swagger UI, protected actuator paths **(implemented)** |
+| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, Swagger UI, protected actuator paths, and the OpenAPI document as a contract (§11.9): operations and their parameters, documented errors, schemas, the `Problem` schema against real problems, Bearer authentication **(implemented)** |
+| Strict request bodies | Web slices; real HTTP and PostgreSQL | Surefire (`*Test`), Failsafe (`*IT`) | `GlobalExceptionHandlerTest`, `AuthControllerTest`, `AdminRoomControllerTest`: unknown members named with their path, unusual names not quoted, values never echoed, explicit nulls still "keep". `AdminRoomManagementIT`, `AdminSeatManagementIT`, `RegistrationIT`, `AuthenticationIT`: a refused request changes nothing in the database **(implemented)** |
 
 - **`./mvnw test`** runs only the fast unit and slice tests, with no Docker needed.
 - **`./mvnw verify`** runs everything.
@@ -1509,6 +1592,34 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 - **Query counts are measured, not assumed.** `SqlStatementRecorder` records, per thread, the SQL
   Hibernate sends. Tests that call a service on the test thread see exactly its statements, so a
   lazy-loading regression (N+1) or a filter moved into Java fails the build.
+- **The suite is self-contained.** It reads no `.env`, needs no running database and no IDE, and
+  embeds no machine-specific path; Docker is the only prerequisite. CI runs it on Linux unchanged
+  (§13.1).
+
+### 13.1 Continuous integration (Step 11)
+
+`.github/workflows/backend-ci.yml` runs the build a developer runs, on a GitHub-hosted Linux runner.
+
+| Aspect | Choice | Why |
+|---|---|---|
+| Triggers | Pushes to `main`, pull requests targeting `main`, manual dispatch | Every change to `main` is verified before and after it lands |
+| Runner | `ubuntu-24.04`, not `ubuntu-latest` | The image, and with it Docker, `unzip` and the preinstalled JDKs, changes only when the workflow does. `ubuntu-latest` moves to Ubuntu 26.04 in November 2026. |
+| JDK | Temurin 21 through `actions/setup-java` with `cache: maven` | The project's JDK. The cache holds `~/.m2/repository` and the wrapper's Maven distribution, keyed on `pom.xml` and `maven-wrapper.properties`. |
+| Command | `./mvnw -B -ntp clean verify` in `backend/` | The local build exactly: no CI-only profile, flag or skipped test. `-B` keeps the log plain, `-ntp` leaves out download progress. |
+| Databases | Testcontainers on the runner's Docker | Every test context gets a disposable PostgreSQL 18.6, as on a laptop. No service container, no shared database, no H2. |
+| Secrets | None | Testcontainers makes throwaway credentials, tokens are signed with the public test-only key, and `.env` is never read |
+| Token | `permissions: contents: read`; checkout with `persist-credentials: false` | Least privilege: the job only reads the repository and leaves no credential in `.git/config` |
+| Supply chain | Actions pinned to full commit SHAs, with the release in a comment; Maven's download checked against its SHA-256 by the wrapper | A tag can be moved to other code; a SHA can't. Releases younger than about two weeks weren't picked. |
+| Time limits | 25 minutes for the build step, 30 for the job | A hung test or container can't hold a runner for GitHub's default six hours |
+| Concurrency | A pull request's superseded runs are cancelled; runs on `main` always finish | Saves runner time without losing the result of any commit on `main` |
+| Diagnostics | `docker version` before the build; Surefire and Failsafe reports uploaded on failure, for 7 days | A failed run can be examined without running it again |
+
+**Checked before the first push.** actionlint 1.7.12 finds no problems in the workflow. The build
+command also ran on a Linux export of the commit (`git archive`, so LF line endings and file modes as
+a checkout gets them) in an Ubuntu 24.04 container with Temurin 21 and the host's Docker. That run
+showed that the wrapper needs `unzip` on Linux: without it, it downloads Maven's `.tar.gz`, whose
+SHA-256 isn't the configured one, and stops. GitHub's runner image has `unzip`; the README's
+troubleshooting table covers other machines.
 
 ## 14. Repository layout
 
@@ -1517,7 +1628,7 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 ├── README.md
 ├── docker-compose.yml                  local PostgreSQL 18 (Step 2); Redis joins in Phase 3
 ├── .env.example                        template for the git-ignored .env
-├── .github/workflows/                  (Phase 1, Step 11) CI
+├── .github/workflows/backend-ci.yml    CI: build and every test on GitHub Actions (Step 11)
 ├── docs/
 │   ├── architecture.md                 this document
 │   └── adr/                            architecture decision records
@@ -1570,7 +1681,7 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 | 8 | Demo data for the development profile: an opt-in, idempotent seeder | Done |
 | 9 | Room browsing API: search with filters, pagination and sorting; room details; seats | Done |
 | 10 | Admin room and seat management: rooms of any status, created, changed, activated and deactivated; seats added in atomic batches and changed; optimistic locking on every update; nothing ever deleted | Done |
-| 11 | API docs polish, README, GitHub Actions CI | Planned |
+| 11 | GitHub Actions CI; API documentation (the caller no longer a parameter, every error documented, Swagger UI with JWT); strict request bodies; the Phase 1 security review | Done |
 
 ## 16. Risks and trade-offs
 
@@ -1598,7 +1709,7 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 | A rejected login's 401 carries no `WWW-Authenticate` challenge, which RFC 9110 asks of every 401 | The login doesn't use HTTP authentication, so no challenge applies; clients switch on `INVALID_CREDENTIALS`. Protected endpoints send RFC 6750 challenges. |
 | CORS isn't configured, so browsers refuse cross-origin calls | Deliberate until the frontend (Phase 4) settles its origin; then exactly that origin is allowed |
 | Daylight-saving transitions break slot arithmetic | UTC storage, `ZoneId`-based rules, fixed-`Clock` tests on transition days |
-| Line endings: CRLF breaks shell scripts in Linux containers and CI | `.gitattributes` enforces LF (CRLF only for `*.cmd`) |
+| Line endings: CRLF breaks shell scripts in Linux containers and CI | `.gitattributes` enforces LF (CRLF only for `*.cmd`), and `mvnw` is stored executable. Checked in Step 11 on a Linux export of the commit: `mvnw` has LF endings and mode 755, `mvnw.cmd` CRLF. |
 | Building on the wrong JDK | The Maven Enforcer fails the build with a clear message below JDK 21 |
 | Spring Boot 4 is newer than most published examples (modular starters, Jackson 3, Testcontainers 2, JUnit 6) | Follow Boot 4 conventions from the start; verify APIs against the actual jars |
 | Most tests connect as the container's superuser, so a migration needing superuser rights would pass the tests but fail in development | `DatabaseRoleIT` runs every migration as the non-superuser application role on a fresh database initialized by the real role script |
@@ -1613,11 +1724,15 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 | A page and its total come from separate statements, so under concurrent changes they can disagree for a moment (READ COMMITTED gives each statement its own snapshot) | Harmless for browsing: the next request is consistent again. A `REPEATABLE READ` transaction would make them agree, at a cost not worth paying here. |
 | Room names sort by code point (`C.UTF-8` collation), not by language rules: upper-case letters before lower-case, accented letters after `z` | Deterministic on every machine, which tests rely on. Language-aware ordering would need an ICU collation for the column, which a migration can add if names in other languages need it. |
 | Hibernate pages a collection fetch join in memory when it can't do it in SQL, warning only | `hibernate.query.fail_on_pagination_over_collection_fetch=true` makes it an error, and `RoomQueriesIT` checks the setting with a query Hibernate can't page in SQL. The browsing queries never fetch a collection in a paginated query. |
-| The OpenAPI document shows a `currentUser` query parameter for `GET /api/v1/users/me`, which springdoc mistakes the `CurrentUser` argument for (since Step 6) | Doesn't affect the API itself. Planned for the API docs polish (Step 11): hide that parameter type from springdoc. |
+| The OpenAPI document showed a `currentUser` query parameter for `GET /api/v1/users/me`, which springdoc mistook the `CurrentUser` argument for (since Step 6) | Resolved in Step 11: springdoc ignores the type everywhere, and `ApplicationSmokeIT` pins every operation's parameters (§11.9) |
 | Deactivating a room or retiring a seat doesn't yet affect reservations, because there are none (Phase 2) | Phase 2 decides what happens to upcoming bookings of a room or seat taken out of service: refuse the change, or cancel and notify. New bookings will check that their seat and room are active (§7.3). |
 | Who changed a room is recorded only in the application log (`Admin 1 updated room 11 (version 1 -> 2)`), not in the database | Enough while one team runs the system. An audit table, written in the same transaction, would make it queryable and tamper-evident; reservations will need one for cancellations anyway (Phase 2). |
 | New seats are inserted one statement each: identity keys keep Hibernate from batching inserts | Bounded at 200 seats per request, in one transaction. A sequence with a pooled allocation size, or a multi-row `INSERT ... RETURNING`, would batch them if bulk imports ever need it. No figures are claimed until measured. |
 | The labels-already-taken check can't see a seat another transaction is inserting | The unique constraint decides, and the whole batch rolls back (`AdminSeatManagementIT` stages exactly this race). The check only gives the common case a better message. |
 | Versions travel in the JSON body rather than as ETags with `If-Match`, so HTTP caches and conditional requests can't use them | Deliberate (§11.3): a stale update answers 409 like every other conflict. ETags can be added alongside if a client needs conditional `GET`s. |
-| Unknown members of a request body are ignored, so a misspelled optional field is silently dropped | Consistent across the API. Members whose omission would mislead (`active` on a room update, `roomId` on a seat update, `role` and `enabled` at registration) are rejected explicitly. Strict parsing could be switched on per DTO if clients need it. |
+| Unknown members of a request body were ignored, so a misspelled optional field was silently dropped | Resolved in Step 11: every request body is read strictly, and an unknown member gets 400 `MALFORMED_REQUEST` naming it (§11.1) |
+| Strict request bodies refuse a client that sends a member the API doesn't have, such as an older or newer client, instead of serving it | Deliberate: a silently dropped member is worse. The detail names the member. Adding an optional member to a request stays backward compatible; removing one isn't, and needs a deprecation period. |
+| Actions pinned to commit SHAs don't update themselves | Update the SHA and its release comment together. Dependabot's `github-actions` ecosystem can propose updates; it isn't configured yet, so that nothing opens pull requests before the repository is published. |
+| The Maven Wrapper needs `unzip` on Linux and macOS to verify Maven's checksum; without it, it downloads the `.tar.gz` and stops with a checksum error | GitHub's runner image has `unzip`; the README's troubleshooting table names the fix. Removing the checksum would hide the problem instead. |
+| CI has only been verified locally until the repository is pushed | actionlint, and the exact build command in an Ubuntu 24.04 container on a Linux export of the commit (§13.1). The first push runs the real workflow. |
 | The floor range (-10 to 200) and whole-minute opening hours are product assumptions, not database rules | Both are request validation only, in `RoomInputRules`, so they can change without a migration. Slot alignment for bookings (30-minute slots) is decided in Phase 2. |

@@ -238,6 +238,29 @@ class AdminSeatManagementIT {
     }
 
     @Test
+    void aBatchWithAnUnknownMemberInOneSeatCreatesNoSeatAtAll() {
+        long roomId = ids.get("G-101");
+
+        DocumentContext problem = addSeats(roomId, List.of(Map.of("label", "D1"), Map.of("label", "D2", "hasOutlet", true)))
+                .problem(400, "MALFORMED_REQUEST");
+
+        assertThat(problem.read("$.detail", String.class)).isEqualTo("Field 'seats[1].hasOutlet' isn't recognized.");
+        assertThat(seatCount(roomId)).isEqualTo(6);
+    }
+
+    @Test
+    void aSeatChangeWithAMisspelledMemberChangesNothing() {
+        long seatId = seatId("G-101", "A1");
+        Map<String, Object> before = seatRow(seatId);
+
+        DocumentContext problem = api.patch(ADMIN_SEATS + "/" + seatId, admin, Map.of("lable", "A9", "active", false, "version", 0))
+                .problem(400, "MALFORMED_REQUEST");
+
+        assertThat(problem.read("$.detail", String.class)).isEqualTo("Field 'lable' isn't recognized.");
+        assertThat(seatRow(seatId)).as("not even the valid member was applied").isEqualTo(before);
+    }
+
+    @Test
     void aSeatNeverMovesToAnotherRoom() {
         long seatId = seatId("G-101", "A1");
         long otherRoom = ids.get("G-201");

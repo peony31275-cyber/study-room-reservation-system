@@ -21,6 +21,7 @@ import com.studyroom.user.UserService;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.hibernate.exception.ConstraintViolationException;
@@ -155,6 +156,20 @@ class AuthControllerTest {
         assertThat(JsonPath.parse(body(response)).read("$.code", String.class)).isEqualTo("MALFORMED_REQUEST");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"role", "rememberMe", "Email", "username"})
+    void aLoginWithAMemberItDoesntHaveIsRejectedBeforeTheCredentialsAreChecked(String member) throws Exception {
+        MockHttpServletResponse response = login(
+                "{\"email\": \"student@example.com\", \"password\": \"secret-password-1\", \"" + member + "\": \"ADMIN\"}");
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        DocumentContext json = JsonPath.parse(body(response));
+        assertThat(json.read("$.code", String.class)).isEqualTo("MALFORMED_REQUEST");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field '" + member + "' isn't recognized.");
+        assertThat(body(response)).doesNotContain("secret-password-1", "ADMIN");
+        verify(authService, never()).login(anyString(), anyString());
+    }
+
     // ---- Registration ----
 
     @Test
@@ -235,6 +250,22 @@ class AuthControllerTest {
         verifyNoInteractions(registrationService);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"Role", "roles", "isAdmin", "authorities", "emailAddress", "full_name"})
+    void aRegistrationWithAMemberItDoesntHaveIsRejectedBeforeAnyRuleIsChecked(String member) throws Exception {
+        Map<String, Object> request = new LinkedHashMap<>(validRegistration());
+        request.put(member, "ADMIN");
+
+        MockHttpServletResponse response = register(request);
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        DocumentContext json = JsonPath.parse(body(response));
+        assertThat(json.read("$.code", String.class)).isEqualTo("MALFORMED_REQUEST");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field '" + member + "' isn't recognized.");
+        assertThat(body(response)).doesNotContain(SECRET, "ADMIN");
+        verifyNoInteractions(registrationService);
+    }
+
     @Test
     void aDuplicateEmailIs409DuplicateEmailWithoutDatabaseDetails() throws Exception {
         when(registrationService.register(anyString(), anyString(), anyString())).thenThrow(duplicateEmail());
@@ -273,17 +304,19 @@ class AuthControllerTest {
             String loginPassword = "Login-Canary-" + "x".repeat(120);   // longer than the login's 128-character limit
             String shortPassword = "C@nary7";
             String longPassword = "Register-Canary-" + "y".repeat(60);
+            String unreadPassword = "Unread-Canary-Passw0rd";          // in a body refused for an unknown member
 
             login("{\"email\": \"student@example.com\", \"password\": \"" + loginPassword + "\"}");
             register(Map.of("email", "student@example.com", "password", shortPassword, "fullName", "New Student"));
             register(Map.of("email", "student@example.com", "password", longPassword, "fullName", "New Student"));
+            login("{\"email\": \"student@example.com\", \"password\": \"" + unreadPassword + "\", \"rememberMe\": true}");
 
             assertThat(output.getAll())
                     .as("debug logging for Spring MVC is on")
                     .contains("HttpEntityMethodProcessor")
                     // Spring logs each request body it reads with toString(), which the DTOs redact.
                     .contains("RegistrationRequest[email=<redacted>, password=<redacted>, fullName=<redacted>]")
-                    .doesNotContain(loginPassword, shortPassword, longPassword);
+                    .doesNotContain(loginPassword, shortPassword, longPassword, unreadPassword);
         } finally {
             loggingSystem.setLogLevel("org.springframework.web", null);
         }

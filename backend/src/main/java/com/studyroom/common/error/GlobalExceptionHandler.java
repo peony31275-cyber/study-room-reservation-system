@@ -11,8 +11,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +45,7 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.exc.InputCoercionException;
 import tools.jackson.databind.exc.MismatchedInputException;
+import tools.jackson.databind.exc.UnrecognizedPropertyException;
 
 /**
  * Turns every exception raised while handling an API request into an RFC 9457 problem response,
@@ -71,6 +74,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     static final String VALIDATION_FAILED_DETAIL = "Request validation failed.";
     static final String MALFORMED_REQUEST_DETAIL = "The request body is missing or isn't valid JSON.";
+    static final String UNKNOWN_MEMBER_DETAIL = "The request body has a field that isn't recognized.";
     static final String NOT_FOUND_DETAIL = "No resource exists at this path.";
     static final String OPTIMISTIC_LOCK_DETAIL =
             "The resource was changed by someone else in the meantime. Reload it and try again.";
@@ -79,6 +83,12 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
      * when an access token can't be checked.
      */
     public static final String UNEXPECTED_DETAIL = "An unexpected error occurred.";
+
+    /**
+     * A member name that may be quoted back to the client: letters, digits and underscores, at most
+     * 64 characters, as every member of this API is named.
+     */
+    private static final Pattern QUOTABLE_MEMBER_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,63}");
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
@@ -173,9 +183,11 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     /**
      * Spring's own detail, "Failed to read request", doesn't tell the client what's wrong. When the
-     * body is valid JSON but a member has a value of the wrong type, such as text for a number or an
-     * unknown enum constant, the detail names the member and what it must be, never the value
-     * ({@link #invalidMember}). Anything else gets the generic {@link #MALFORMED_REQUEST_DETAIL}.
+     * body is valid JSON but a member doesn't fit the request, the detail names that member, never its
+     * value ({@link #invalidMember}): a member the request doesn't have (request bodies are read
+     * strictly, see {@code application.yml}), or one with a value of the wrong type, such as text for
+     * a number or an unknown enum constant. Anything else gets the generic
+     * {@link #MALFORMED_REQUEST_DETAIL}.
      */
     @Override
     protected ResponseEntity<Object> handleHttpMessageNotReadable(
@@ -270,14 +282,25 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     }
 
     /**
-     * Describes a JSON member of the wrong type, such as {@code Field 'openingHours.opensAt' must be
-     * a time (HH:mm).}, if Jackson's error says which member it was. The member's path is built from
-     * the property names and array indexes Jackson recorded, which are this API's own names: a
-     * member the request DTO doesn't declare is ignored, so it never fails to bind.
+     * Describes a JSON member that doesn't fit the request, if Jackson's error says which member it
+     * was. The member's path is built from the property names and array indexes Jackson recorded.
+     *
+     * <ul>
+     *   <li><strong>A member the request doesn't have:</strong> {@code Field 'nam' isn't
+     *       recognized.} Its name is the client's own, so it's quoted only if it looks like a member
+     *       name ({@link #unknownMember}).</li>
+     *   <li><strong>A value of the wrong type:</strong> {@code Field 'openingHours.opensAt' must be a
+     *       time (HH:mm).} Such a member is one the request declares, so its path consists of this
+     *       API's own names.</li>
+     * </ul>
      */
     private static Optional<String> invalidMember(Throwable exception) {
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Throwable current = exception; current != null && seen.add(current); current = current.getCause()) {
+            // Checked first: an unknown member is a MismatchedInputException too.
+            if (current instanceof UnrecognizedPropertyException unknown) {
+                return Optional.of(unknownMember(unknown));
+            }
             if (current instanceof MismatchedInputException mismatch) {
                 return memberPath(mismatch).map(member ->
                         "Field '" + member + "' must be " + describeMember(mismatch.getTargetType()) + ".");
@@ -287,6 +310,25 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             }
         }
         return Optional.empty();
+    }
+
+    /**
+     * Names a member the request doesn't have, such as {@code seats[1].lable}. The parent members on
+     * its path are the request's own, but the last name is whatever the client sent. A path is
+     * quoted only if every name on it is {@linkplain #QUOTABLE_MEMBER_NAME an ordinary member name},
+     * so an overlong name, or one with control characters or markup, is never repeated. That never
+     * happens by mistake, and the generic {@link #UNKNOWN_MEMBER_DETAIL} serves it well enough.
+     */
+    private static String unknownMember(UnrecognizedPropertyException exception) {
+        boolean quotable = exception.getPropertyName() != null && exception.getPath().stream()
+                .map(JacksonException.Reference::getPropertyName)
+                .filter(Objects::nonNull)
+                .allMatch(name -> QUOTABLE_MEMBER_NAME.matcher(name).matches());
+        if (!quotable || !QUOTABLE_MEMBER_NAME.matcher(exception.getPropertyName()).matches()) {
+            return UNKNOWN_MEMBER_DETAIL;
+        }
+        String member = memberPath(exception).orElse(exception.getPropertyName());
+        return "Field '" + member + "' isn't recognized.";
     }
 
     /** {@code seats[2].label}, from Jackson's path; empty for the body itself. */

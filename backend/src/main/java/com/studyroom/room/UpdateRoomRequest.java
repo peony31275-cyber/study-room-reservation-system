@@ -30,8 +30,9 @@ import java.util.Set;
  *       them all.</li>
  *   <li><strong>{@code active}</strong> exists only to be rejected: a room is activated and
  *       deactivated with {@code PATCH /api/v1/admin/rooms/{id}/status}. Quietly ignoring it would
- *       leave a room visible that the client meant to hide. Other unknown members are ignored, as
- *       everywhere in this API.</li>
+ *       leave a room visible that the client meant to hide, so it's a validation error with a
+ *       message that points there. Any member the request doesn't have at all is rejected as well
+ *       (400 {@code MALFORMED_REQUEST}), as in every request body of this API.</li>
  * </ul>
  */
 record UpdateRoomRequest(

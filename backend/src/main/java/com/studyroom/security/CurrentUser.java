@@ -11,7 +11,9 @@ import org.springframework.security.core.Authentication;
  *
  * <p>A controller gets it by declaring a {@code CurrentUser} parameter (see
  * {@link CurrentUserArgumentResolver}). Services receive it as an argument and don't read the
- * security context themselves, so the identity a service acts for is always explicit.
+ * security context themselves, so the identity a service acts for is always explicit. The parameter
+ * comes from the access token, never from the request, so the API documentation leaves it out
+ * ({@code OpenApiConfig}).
  *
  * @param id   the account id ({@code sub})
  * @param role the account's current role, read from the database for this request. Never the

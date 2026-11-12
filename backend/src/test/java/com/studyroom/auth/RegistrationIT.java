@@ -292,22 +292,30 @@ class RegistrationIT {
         assertThat(accountsWithEmail(email)).isZero();
     }
 
-    @Test
-    void noOtherFieldCanMakeTheAccountAnAdministrator() throws Exception {
-        // Members the API doesn't know are ignored: none of them can reach the new account.
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("membersThatAskForPrivileges")
+    void noOtherMemberCanMakeTheAccountAnAdministrator(String member, Object value) throws Exception {
+        // A member the request doesn't have is refused outright: it can neither reach the new account
+        // nor be dropped without the client noticing. Names are matched exactly, so "Role" isn't "role".
         String email = uniqueEmail();
         Map<String, Object> body = new LinkedHashMap<>(body(email, PASSWORD, "Mallory"));
-        body.putAll(Map.of("Role", "ADMIN", "ROLE", "ADMIN", "roles", List.of("ADMIN"),
-                "authorities", List.of("ROLE_ADMIN"), "admin", true, "isAdmin", true));
+        body.put(member, value);
 
         HttpResponse<String> response = post(REGISTER, body, null);
 
-        assertThat(response.statusCode()).isEqualTo(201);
-        assertThat(json(response)).containsEntry("role", "STUDENT");
-        assertThat(jdbc.queryForObject("SELECT role FROM app_user WHERE email = ?", String.class, email)).isEqualTo("STUDENT");
-        String token = login(email, PASSWORD);
-        assertThat(jwtDecoder.decode(token).getClaimAsString("role")).isEqualTo("STUDENT");
-        assertThat(get(ADMIN_PROBE, token).statusCode()).isEqualTo(403);
+        DocumentContext json = assertProblem(response, 400, "MALFORMED_REQUEST", REGISTER);
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field '" + member + "' isn't recognized.");
+        assertThat(accountsWithEmail(email)).isZero();
+    }
+
+    static Stream<Arguments> membersThatAskForPrivileges() {
+        return Stream.of(
+                arguments("Role", "ADMIN"),
+                arguments("ROLE", "ADMIN"),
+                arguments("roles", List.of("ADMIN")),
+                arguments("authorities", List.of("ROLE_ADMIN")),
+                arguments("admin", true),
+                arguments("isAdmin", true));
     }
 
     // ---- Nothing secret leaks ----

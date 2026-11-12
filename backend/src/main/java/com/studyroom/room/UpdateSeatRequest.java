@@ -20,7 +20,8 @@ import jakarta.validation.constraints.PositiveOrZero;
  *       service. Seats are never deleted.</li>
  *   <li><strong>{@code roomId}</strong> exists only to be rejected: a seat stays in its room for
  *       life, because reservations will refer to it. Retire it and create a new one in the other
- *       room instead. Other unknown members are ignored, as everywhere in this API.</li>
+ *       room instead. Any member the request doesn't have at all is rejected as well (400
+ *       {@code MALFORMED_REQUEST}), as in every request body of this API.</li>
  * </ul>
  */
 record UpdateSeatRequest(

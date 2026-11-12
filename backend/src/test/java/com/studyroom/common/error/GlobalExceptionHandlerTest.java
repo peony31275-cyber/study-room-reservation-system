@@ -19,6 +19,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -135,6 +137,78 @@ class GlobalExceptionHandlerTest {
         // The member is named, with the JSON type it needs; neither its value nor any Java type appears.
         assertThat(json.read("$.detail", String.class)).isEqualTo("Field 'email' must be a string.");
         assertThat(body(response)).doesNotContain("nested", "java.", "ProbeController", "String");
+    }
+
+    // ---- Members the request doesn't have ----
+
+    @Test
+    void anUnknownMemberReturns400NamingItButNotItsValue() throws Exception {
+        MockHttpServletResponse response = postJson("/test/errors/registrations",
+                "{\"email\": \"student@example.com\", \"password\": \"long-enough\", \"fullName\": \"Name\", "
+                        + "\"nickname\": \"Canary-Value\"}");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
+                "/test/errors/registrations");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field 'nickname' isn't recognized.");
+        // Neither its value, nor the members the request does have, nor any Java name.
+        assertThat(body(response)).doesNotContain("Canary-Value", "known properties", "Registration", "java.", "ignorable");
+    }
+
+    @Test
+    void anUnknownMemberOfANestedObjectIsNamedWithItsPath() throws Exception {
+        MockHttpServletResponse response = postJson("/test/errors/bookings",
+                "{\"slot\": {\"start\": \"08:00\", \"end\": \"09:00\", \"room\": 7}}");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
+                "/test/errors/bookings");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field 'slot.room' isn't recognized.");
+    }
+
+    @Test
+    void anUnknownMemberInAnArrayIsNamedWithItsIndex() throws Exception {
+        MockHttpServletResponse response = postJson("/test/errors/bookings",
+                "{\"slot\": {\"start\": \"08:00\", \"end\": \"09:00\"}, \"guests\": [{\"name\": \"Ann\"}, {\"name\": \"Bo\", \"age\": 30}]}");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
+                "/test/errors/bookings");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field 'guests[1].age' isn't recognized.");
+    }
+
+    /**
+     * The member's name is the client's own. Only ordinary member names are quoted back: never an
+     * overlong one, or one with spaces, markup, control characters, quotes, dots or letters outside
+     * ASCII.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"<script>alert(1)</script>", "two words", "line\\nbreak", "tab\\there", "quote\\\"d", "a.b",
+            "$where", "über", "0starts-with-a-digit", ""})
+    void anUnknownMemberWithAnUnusualNameIsReportedWithoutQuotingIt(String name) throws Exception {
+        MockHttpServletResponse response = postJson("/test/errors/registrations",
+                "{\"email\": \"student@example.com\", \"password\": \"long-enough\", \"fullName\": \"Name\", \""
+                        + name + "\": 1}");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
+                "/test/errors/registrations");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("The request body has a field that isn't recognized.");
+    }
+
+    @Test
+    void anOverlongMemberNameIsNotQuotedEither() throws Exception {
+        String name = "a".repeat(65);
+        MockHttpServletResponse response = postJson("/test/errors/registrations",
+                "{\"email\": \"student@example.com\", \"password\": \"long-enough\", \"fullName\": \"Name\", \""
+                        + name + "\": 1}");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
+                "/test/errors/registrations");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("The request body has a field that isn't recognized.");
+        assertThat(body(response)).doesNotContain(name);
+        // The longest name that's still quoted: 64 characters.
+        MockHttpServletResponse quoted = postJson("/test/errors/registrations",
+                "{\"email\": \"student@example.com\", \"password\": \"long-enough\", \"fullName\": \"Name\", \""
+                        + name.substring(1) + "\": 1}");
+        assertThat(JsonPath.parse(body(quoted)).read("$.detail", String.class))
+                .isEqualTo("Field '" + name.substring(1) + "' isn't recognized.");
     }
 
     @Test
@@ -355,6 +429,20 @@ class GlobalExceptionHandlerTest {
 
         @PostMapping("/registrations")
         ResponseEntity<Void> register(@Valid @RequestBody Registration registration) {
+            return ResponseEntity.noContent().build();
+        }
+
+        record Booking(Slot slot, List<Guest> guests) {
+        }
+
+        record Slot(String start, String end) {
+        }
+
+        record Guest(String name) {
+        }
+
+        @PostMapping("/bookings")
+        ResponseEntity<Void> book(@RequestBody Booking booking) {
             return ResponseEntity.noContent().build();
         }
 

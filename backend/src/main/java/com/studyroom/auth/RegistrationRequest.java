@@ -26,7 +26,8 @@ import jakarta.validation.constraints.Size;
  * <p>{@code role} and {@code enabled} exist only to be rejected, whatever their value: the server
  * decides both, and every registered account is an enabled student. A request that tries to set
  * either fails validation instead of being quietly accepted. Any other member a client sends is
- * ignored, as everywhere in this API. Only the three fields above ever reach the new account.
+ * rejected with 400 {@code MALFORMED_REQUEST}, as in every request body of this API. Only the three
+ * fields above ever reach the new account.
  *
  * @param email    the login email
  * @param password the plain-text password. {@link #toString()} leaves it out.
@@ -35,13 +36,20 @@ import jakarta.validation.constraints.Size;
  * @param enabled  never accepted
  */
 record RegistrationRequest(
+        @Schema(description = "The login email. Trimmed and lower-cased before it's checked and stored; then at most "
+                + "254 characters, ASCII, with a dot in the domain.", example = "student@example.com")
         @NotBlank(message = RegistrationRequest.REQUIRED)
         @Size(max = 254, message = "must be at most 254 characters")
         @Email(regexp = RegistrationRequest.EMAIL_SHAPE, message = "must be a well-formed email address")
         String email,
 
+        @Schema(description = "8 to 72 bytes in UTF-8 (BCrypt's limit), exactly as typed: never trimmed. Well-formed "
+                + "Unicode without control characters.", format = "password", maxLength = PasswordPolicy.MAX_BYTES,
+                example = "ExamplePassword123")
         @NotBlank(message = RegistrationRequest.REQUIRED) @ValidPassword String password,
 
+        @Schema(description = "The display name: trimmed, then at most 100 characters on one line, in any script",
+                example = "Test Student")
         @NotBlank(message = RegistrationRequest.REQUIRED)
         @Size(max = 100, message = "must be at most 100 characters")
         @Pattern(regexp = RegistrationRequest.NO_CONTROL_CHARACTERS,

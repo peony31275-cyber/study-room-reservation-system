@@ -205,14 +205,34 @@ class AdminRoomControllerTest {
                 Set.of(Amenity.WHITEBOARD, Amenity.PROJECTOR), null), ADMIN);
     }
 
-    @Test
-    void unknownMembersAreIgnored() throws Exception {
-        when(rooms.createRoom(any(), any())).thenReturn(details(5, List.of()));
-        String body = VALID_ROOM.replace("\"floor\": 2,", "\"floor\": 2, \"id\": 99, \"version\": 4, \"capacity\": 30,");
+    /**
+     * Request bodies are read strictly. A member the request doesn't have, misspelled or simply not
+     * part of it (an id, a version on creation, a computed count), is refused and named, never
+     * dropped while the rest of the request goes through. Its value isn't echoed.
+     */
+    @ParameterizedTest(name = "{0} {1}: {3}")
+    @CsvSource(delimiter = '|', value = {
+            "POST |/api/v1/admin/rooms|{\"code\": \"G9\", \"nam\": \"Typo Room\", \"floor\": 1, \"roomType\": \"GROUP\"}|nam|Typo Room",
+            "POST |/api/v1/admin/rooms|{\"code\": \"G9\", \"name\": \"Room\", \"floor\": 1, \"id\": 98765}|id|98765",
+            "POST |/api/v1/admin/rooms|{\"code\": \"G9\", \"name\": \"Room\", \"version\": 86420}|version|86420",
+            "POST |/api/v1/admin/rooms|{\"code\": \"G9\", \"name\": \"Room\", \"capacity\": 31337}|capacity|31337",
+            "POST |/api/v1/admin/rooms|{\"openingHours\": {\"opensAt\": \"08:00\", \"closesAt\": \"22:00\", \"closes\": \"23:45\"}}|openingHours.closes|23:45",
+            "PATCH|/api/v1/admin/rooms/5|{\"nam\": \"Renamed Room\", \"version\": 3}|nam|Renamed Room",
+            "PATCH|/api/v1/admin/rooms/5|{\"name\": \"Renamed\", \"version\": 3, \"updatedAt\": \"2031-01-01T00:00:00Z\"}|updatedAt|2031-01-01",
+            "PATCH|/api/v1/admin/rooms/5/status|{\"active\": false, \"version\": 3, \"reason\": \"Burst pipe\"}|reason|Burst pipe",
+            "POST |/api/v1/admin/rooms/5/seats|{\"seats\": [{\"label\": \"A1\"}, {\"label\": \"A2\", \"hasPowerOutlets\": true}]}|seats[1].hasPowerOutlets|true",
+            "POST |/api/v1/admin/rooms/5/seats|{\"seats\": [{\"label\": \"A1\"}], \"roomId\": 6543}|roomId|6543",
+            "PATCH|/api/v1/admin/seats/31|{\"lable\": \"C3\", \"version\": 1}|lable|C3",
+            "PATCH|/api/v1/admin/seats/31|{\"label\": \"C3\", \"version\": 1, \"room\": 6543}|room|6543"})
+    void aMemberTheRequestDoesntHaveIsRejectedAndNamedBeforeTheServiceIsCalled(String method, String path, String body,
+            String member, String value) throws Exception {
+        MockHttpServletResponse response = perform(admin(method.strip(), path).contentType(MediaType.APPLICATION_JSON)
+                .content(body));
 
-        MockHttpServletResponse response = perform(admin("POST", ROOMS).contentType(MediaType.APPLICATION_JSON).content(body));
-
-        assertThat(response.getStatus()).isEqualTo(201);
+        DocumentContext json = assertProblem(response, 400, "MALFORMED_REQUEST");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field '" + member + "' isn't recognized.");
+        assertThat(body(response)).as("the value isn't echoed").doesNotContain(value);
+        verifyNoInteractions(rooms);
     }
 
     @Test
@@ -284,6 +304,21 @@ class AdminRoomControllerTest {
 
         assertThat(response.getStatus()).isEqualTo(200);
         verify(rooms).updateRoom(5, new UpdateRoomRequest(null, "Renamed", null, null, "", null, Set.of(), 3L, null), ADMIN);
+    }
+
+    @Test
+    void explicitNullsInARoomChangeStillKeepTheCurrentValues() throws Exception {
+        // Strict reading changes nothing about partial updates: a member sent as null means the same as
+        // one left out, and only an empty description removes it (see above).
+        when(rooms.updateRoom(anyLong(), any(), any())).thenReturn(details(5, List.of()));
+
+        MockHttpServletResponse response = perform(admin("PATCH", ROOMS + "/5").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"code": null, "name": null, "floor": null, "roomType": null, "description": null,
+                         "openingHours": null, "amenities": null, "active": null, "version": 3}"""));
+
+        assertThat(response.getStatus()).isEqualTo(200);
+        verify(rooms).updateRoom(5, new UpdateRoomRequest(null, null, null, null, null, null, null, 3L, null), ADMIN);
     }
 
     @Test
@@ -410,6 +445,18 @@ class AdminRoomControllerTest {
         assertThat(object(response)).isEqualTo(Map.of("id", 31, "roomId", 5, "label", "C3",
                 "hasPowerOutlet", false, "nearWindow", false, "active", false, "version", 2));
         verify(rooms).updateSeat(31, new UpdateSeatRequest("C3", null, null, false, 1L, null), ADMIN);
+    }
+
+    @Test
+    void explicitNullsInASeatChangeStillKeepTheCurrentValues() throws Exception {
+        when(rooms.updateSeat(anyLong(), any(), any())).thenReturn(new AdminSeatResponse(31, 5, "C3", false, false, true, 1));
+
+        MockHttpServletResponse response = perform(admin("PATCH", "/api/v1/admin/seats/31").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"label\": null, \"hasPowerOutlet\": null, \"nearWindow\": null, \"active\": null, "
+                        + "\"roomId\": null, \"version\": 1}"));
+
+        assertThat(response.getStatus()).isEqualTo(200);
+        verify(rooms).updateSeat(31, new UpdateSeatRequest(null, null, null, null, 1L, null), ADMIN);
     }
 
     @Test

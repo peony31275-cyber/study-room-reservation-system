@@ -9,6 +9,7 @@ import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -24,6 +25,7 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 @RequestMapping("/api/v1/admin/seats")
+@Tag(name = AdminRoomController.TAG)
 @ApiResponse(responseCode = "401", description = "No access token, or an invalid one, or its account is disabled or deleted",
         content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
 @ApiResponse(responseCode = "403", description = "ACCESS_DENIED: the account isn't an administrator",
@@ -43,7 +45,8 @@ class AdminSeatController {
             there. A change increments the version; a request that changes nothing keeps it.""")
     @ApiResponse(responseCode = "200", description = "The seat as changed, with its new version", useReturnTypeSchema = true)
     @ApiResponse(responseCode = "400", description = "VALIDATION_FAILED, with fieldErrors (also for a roomId, which "
-            + "can't change); MALFORMED_REQUEST for a body that isn't valid JSON or has a value of the wrong type",
+            + "can't change); MALFORMED_REQUEST for a body that isn't valid JSON, has a value of the wrong type or an "
+            + "unknown field",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @ApiResponse(responseCode = "404", description = "RESOURCE_NOT_FOUND: no seat has this id",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
@@ -52,7 +55,7 @@ class AdminSeatController {
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @PatchMapping("/{id}")
     AdminSeatResponse updateSeat(@Parameter(description = "The seat's id") @PathVariable long id,
-            @Valid @RequestBody UpdateSeatRequest request, @Parameter(hidden = true) CurrentUser admin) {
+            @Valid @RequestBody UpdateSeatRequest request, CurrentUser admin) {
         return rooms.updateSeat(id, request, admin);
     }
 }
