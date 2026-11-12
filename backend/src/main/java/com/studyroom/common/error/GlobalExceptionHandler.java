@@ -8,8 +8,10 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -38,6 +40,9 @@ import org.springframework.web.method.annotation.HandlerMethodValidationExceptio
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.exc.InputCoercionException;
+import tools.jackson.databind.exc.MismatchedInputException;
 
 /**
  * Turns every exception raised while handling an API request into an RFC 9457 problem response,
@@ -166,11 +171,17 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return handleExceptionInternal(exception, problem, headers, status, request);
     }
 
-    /** Spring's own detail, "Failed to read request", doesn't tell the client what's wrong. */
+    /**
+     * Spring's own detail, "Failed to read request", doesn't tell the client what's wrong. When the
+     * body is valid JSON but a member has a value of the wrong type, such as text for a number or an
+     * unknown enum constant, the detail names the member and what it must be, never the value
+     * ({@link #invalidMember}). Anything else gets the generic {@link #MALFORMED_REQUEST_DETAIL}.
+     */
     @Override
     protected ResponseEntity<Object> handleHttpMessageNotReadable(
             HttpMessageNotReadableException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-        ProblemDetail problem = problems.create(ErrorCode.MALFORMED_REQUEST, status, MALFORMED_REQUEST_DETAIL, path(request));
+        String detail = invalidMember(exception).orElse(MALFORMED_REQUEST_DETAIL);
+        ProblemDetail problem = problems.create(ErrorCode.MALFORMED_REQUEST, status, detail, path(request));
         return handleExceptionInternal(exception, problem, headers, status, request);
     }
 
@@ -258,10 +269,64 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return exception.getRequiredType();
     }
 
+    /**
+     * Describes a JSON member of the wrong type, such as {@code Field 'openingHours.opensAt' must be
+     * a time (HH:mm).}, if Jackson's error says which member it was. The member's path is built from
+     * the property names and array indexes Jackson recorded, which are this API's own names: a
+     * member the request DTO doesn't declare is ignored, so it never fails to bind.
+     */
+    private static Optional<String> invalidMember(Throwable exception) {
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable current = exception; current != null && seen.add(current); current = current.getCause()) {
+            if (current instanceof MismatchedInputException mismatch) {
+                return memberPath(mismatch).map(member ->
+                        "Field '" + member + "' must be " + describeMember(mismatch.getTargetType()) + ".");
+            }
+            if (current instanceof InputCoercionException coercion) {
+                return memberPath(coercion).map(member -> "Field '" + member + "' is out of range.");
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** {@code seats[2].label}, from Jackson's path; empty for the body itself. */
+    private static Optional<String> memberPath(JacksonException exception) {
+        StringBuilder path = new StringBuilder();
+        for (JacksonException.Reference reference : exception.getPath()) {
+            if (reference.getPropertyName() != null) {
+                if (!path.isEmpty()) {
+                    path.append('.');
+                }
+                path.append(reference.getPropertyName());
+            } else if (reference.getIndex() >= 0) {
+                path.append('[').append(reference.getIndex()).append(']');
+            }
+        }
+        return path.isEmpty() ? Optional.empty() : Optional.of(path.toString());
+    }
+
+    /** What a JSON member must be: arrays and objects by their JSON shape, never their Java class. */
+    private static String describeMember(Class<?> requiredType) {
+        if (requiredType == null) {
+            return "a valid value";
+        }
+        if (requiredType.isArray() || Collection.class.isAssignableFrom(requiredType)) {
+            return "an array";
+        }
+        Class<?> type = ClassUtils.resolvePrimitiveIfNecessary(requiredType);
+        boolean scalar = requiredType.isEnum() || type == String.class || type == Boolean.class
+                || Number.class.isAssignableFrom(type) || type == LocalDate.class || type == LocalTime.class
+                || type == Instant.class || type == OffsetDateTime.class;
+        return scalar ? describe(requiredType) : "an object";
+    }
+
     /** A client-friendly description of the type a parameter must have. */
     private static String describe(Class<?> requiredType) {
         if (requiredType == null) {
             return "a valid value";
+        }
+        if (requiredType == String.class) {
+            return "a string";
         }
         if (requiredType.isEnum()) {
             return "one of " + Arrays.stream(requiredType.getEnumConstants())

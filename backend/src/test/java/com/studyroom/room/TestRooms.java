@@ -22,11 +22,13 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * A fixed set of rooms and seats for the room browsing tests. {@link #reset()} replaces every room
- * in the database with exactly this set, committed, so each test starts from the same data.
+ * A fixed set of rooms and seats for the room browsing and room management tests. {@link #reset()}
+ * replaces every room in the database with exactly this set, committed, so each test starts from the
+ * same data, whatever the previous test changed.
  *
  * <p><strong>It deletes every room, seat and amenity first.</strong> Use it only in a context whose
- * database no other kind of test shares: the room browsing tests import it, and nothing else does.
+ * database no other kind of test shares: the room module's integration tests import it, and nothing
+ * else does.
  *
  * <p>Rooms are created in the order below, which isn't code order: ids increase in this order, and
  * they break ties when sorting. So every sort order of the fixture is different, and ties show.

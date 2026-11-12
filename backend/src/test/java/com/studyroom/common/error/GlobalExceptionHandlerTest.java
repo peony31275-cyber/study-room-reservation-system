@@ -130,7 +130,11 @@ class GlobalExceptionHandlerTest {
         MockHttpServletResponse response = postJson("/test/errors/registrations",
                 "{\"email\": {\"nested\": true}, \"password\": \"long-enough\", \"fullName\": \"Name\"}");
 
-        assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST, "/test/errors/registrations");
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.MALFORMED_REQUEST,
+                "/test/errors/registrations");
+        // The member is named, with the JSON type it needs; neither its value nor any Java type appears.
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Field 'email' must be a string.");
+        assertThat(body(response)).doesNotContain("nested", "java.", "ProbeController", "String");
     }
 
     @Test

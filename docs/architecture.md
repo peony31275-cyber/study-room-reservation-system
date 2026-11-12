@@ -1,12 +1,12 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–9 (with the
-Step 6.1 hardening) are implemented: the project skeleton, the local PostgreSQL database, the
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–10 (with
+the Step 6.1 hardening) are implemented: the project skeleton, the local PostgreSQL database, the
 persistence layer, the `app_user`, `room`, `seat` and `room_amenity` tables, RFC 9457 error
 handling, stateless JWT security (login, `/users/me`, role-based access authorized against the
-database on every request), student registration, development demo data, and the room browsing
-API. Everything else described here is planned.
+database on every request), student registration, development demo data, the room browsing API,
+and room and seat management for administrators. Everything else described here is planned.
 
 ## Contents
 
@@ -83,7 +83,7 @@ reservations exist (Phase 2).
 |---|---|---|
 | `auth` | Login: `AuthController`, `AuthService` (Step 6); student registration: `RegistrationService`, `RegistrationRequest`, and `PasswordPolicy`, which login and the demo seeder share (Step 7) | 1 |
 | `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6); `AccountStatus`, the per-request authorization lookup (Step 6.1); `registerStudent`, the only method that creates accounts (Step 7; the development-only demo seeder inserts its own with SQL, §6.3) | 1 |
-| `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for every signed-in user: `RoomController`, `RoomBrowsingService`, `RoomSpecifications` (Step 9, §11.7); management for admins later | 1 |
+| `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for every signed-in user: `RoomController`, `RoomBrowsingService`, `RoomSpecifications` (Step 9, §11.7); management for administrators: `AdminRoomController`, `AdminSeatController`, `RoomAdministrationService`, with the request DTOs and their constraints (Step 10, §11.8) | 1 |
 | `reservation` | Booking, cancellation, check-in, no-show detection, completion; admin reservation management | 2–3 |
 | `availability` | Availability queries (Phase 2) and cache-aside caching (Phase 3) | 2–3 |
 | `security` | Spring Security configuration, token issuing (`TokenService`) and validation, access rules, `CurrentUser` (Step 6); each request's account loaded from the database (`AccountPrincipalConverter`, Step 6.1) | 1 |
@@ -362,8 +362,9 @@ Room ── {Amenity}      @ElementCollection Set<Amenity> in room_amenity, load
 
 - **How it works.** `room.version` and `seat.version` are mapped with `@Version`. Hibernate adds
   `WHERE version = ?` to every update and increments the value. An update based on a stale copy
-  matches no row and fails with `ObjectOptimisticLockingFailureException`; the API will map that to
-  HTTP 409. No locks are held between reading and writing.
+  matches no row and fails with `ObjectOptimisticLockingFailureException`, which the API answers
+  with HTTP 409. No locks are held between reading and writing. The admin API (Step 10, §11.8)
+  makes every client name the version it read, and checks it before changing anything.
 - **Amenity changes count as updates.** They increment the room's version and `updated_at`.
 - **Detached copies are covered too.** Merging one with an old version, as a client sending back
   what it read earlier would, is rejected the same way.
@@ -378,13 +379,16 @@ Room ── {Amenity}      @ElementCollection Set<Amenity> in room_amenity, load
 | Seats of a room, room → seat joins, FK check on room delete | `seat_room_label_unique (room_id, label)` | `room_id` leads the unique index, so a separate `seat(room_id)` index would duplicate it |
 | Active seats of a room, capacity count: `activeSeats` and the `minSeats` filter (Step 9) | **`seat_active_room_idx (room_id) WHERE active`** | Partial, so retired seats don't take up space, and the count can be answered from the index. Also serves the candidate seats for Phase 2 availability queries. |
 | Amenities of a room, the `amenity` filter's `EXISTS` (Step 9), FK check on room delete | `room_amenity_pkey (room_id, amenity)` | `room_id` leads the primary key, and the pair answers `room_id = ? AND amenity = ?` exactly |
-| Rooms by floor, type or active flag: the room search's filters and sorts (Step 9) | sequential scan | The table holds one row per physical room (tens or hundreds), which PostgreSQL reads faster than any index. Revisit with `EXPLAIN` if that changes. |
+| Rooms by floor, type or active flag: the room search's filters and sorts (Step 9), the administrators' list (Step 10) | sequential scan | The table holds one row per physical room (tens or hundreds), which PostgreSQL reads faster than any index. Revisit with `EXPLAIN` if that changes. |
+| All seats and active seats of a page of rooms, counted; labels already taken in a room (Step 10) | `seat_room_label_unique (room_id, label)` | `room_id` leads it; `room_id = ? AND label IN (...)` is an exact lookup of the unique key |
 
-Step 9 reviewed these indexes against the browsing queries and added none (§11.7).
+Step 9 reviewed these indexes against the browsing queries and added none (§11.7). Step 10 did
+the same for the administration queries, and added none either (§11.8).
 
 **Repositories** (package-private, in `com.studyroom.room`):
 
-- `RoomRepository`: `findByCode`, `existsByCode`, plus `findById`/`save` inherited.
+- `RoomRepository`: `findByCode`, `existsByCode`, plus `findById`/`save` inherited. Steps 9 and 10
+  added the browsing and administration queries (§11.7, §11.8).
 - `SeatRepository`: `findByRoom_IdOrderByLabel`, `findByRoom_IdAndActiveTrueOrderByLabel`,
   `findByRoom_IdAndLabel`, `countByRoom_IdAndActiveTrue`. The `_` marks an explicit traversal
   (seat → room → id). Without it, Spring Data would resolve `RoomId` to the unmapped
@@ -1032,10 +1036,16 @@ Errors (OutOfMemoryError, ...) ──▶ declined ──▶ servlet container �
 errors keep their correct statuses and headers (`Allow` on 405, for example). The handler then:
 
 - **Rewrites three of Spring's default messages** for API clients:
-  - malformed JSON: Spring says only "Failed to read request"
+  - malformed JSON: Spring says only "Failed to read request". When the body is JSON but a member
+    has the wrong type, the detail names the member from Jackson's path and says what it must be,
+    such as "Field 'openingHours.opensAt' must be a time (HH:mm)." (Step 10). Arrays and objects are
+    described by their JSON shape, never by a Java class, and the value is never echoed.
   - a parameter of the wrong type: Spring echoes the rejected value, and the API names the
     expected type instead
   - an unknown URL: Spring says "No static resource ..."
+- **Refuses decimals for integers.** Jackson would truncate `1.5` sent for an integer to `1` without
+  a word; `spring.jackson.deserialization.accept-float-as-int=false` makes it a 400
+  `MALFORMED_REQUEST` (Step 10).
 - **Adds the API's members** to every response in `handleExceptionInternal`.
 - **Declines fatal errors.** Spring MVC wraps an `Error` thrown by a controller
   (`OutOfMemoryError`, `StackOverflowError` and so on) in a `ServletException`. The `Exception`
@@ -1080,6 +1090,23 @@ both save changes, the second save silently overwrites the first. With `@Version
 `OPTIMISTIC_LOCK_CONFLICT` and reloads. No locks are held while a user edits.
 `RoomOptimisticLockingIT` and `DatabaseErrorHandlingIT` exercise this against real committed
 transactions.
+
+**Over HTTP** (Step 10, §11.8), an update can only be stale if the client says what it's based on.
+So every update request carries a required `version`, the one the client last read, and every
+response that describes a room or seat carries the current one. The service checks it in two layers:
+
+1. **Before changing anything**, the request's `version` must equal the stored one. A mismatch is a
+   `ResourceConflictException` with `OPTIMISTIC_LOCK_CONFLICT`, whose detail names both versions.
+   This catches a stale copy even when the change itself would write nothing.
+2. **In the write itself**, `UPDATE ... WHERE id = ? AND version = ?` catches an update committed
+   between that check and this transaction's flush. That's the generic conflict above.
+
+`AdminOptimisticLockingIT` proves the second layer on its own: a row lock held by the test makes two
+requests pass the first layer together, and the database still lets only one write through.
+
+The version travels in the body, not in an `If-Match` header with an ETag. HTTP's precondition
+mechanism answers 412 and 428, while this API answers a stale update with 409, like every other
+conflict, and clients already read versions from the JSON they edit.
 
 ### 11.4 Security, logging and locale
 
@@ -1144,6 +1171,15 @@ Spring Security rejects requests in its filter chain, before any controller runs
   service.
 - **Put administrative endpoints under `/api/v1/admin/**`,** which requires `ADMIN`. Guard
   administrative services with `@PreAuthorize("hasRole('ADMIN')")` as well.
+- **Updates are partial (`PATCH`) and name their version** (Step 10). A field left out, or
+  `null`, keeps its value; required text is validated with `@Size(min = 1, ...)`, which lets the
+  missing field through but not a blank one. Every update carries a required `version` (§11.3).
+- **Reject, don't ignore, a member that a client could expect to work.** Unknown members are ignored
+  everywhere, but one whose silent omission would mislead the client gets a field that exists only to
+  be refused, hidden from the API docs: `role` and `enabled` at registration, `active` on a room
+  update (which has its own endpoint), `roomId` on a seat update (seats never move).
+- **Flush inside the service** when a write can be refused by the database, so the violation surfaces
+  in the transaction it belongs to, and so the response carries the version the flush assigned.
 
 ### 11.7 Room browsing API (Step 9)
 
@@ -1277,6 +1313,134 @@ timestamps and future internal fields never reach a client.
 | `RoomBrowsingIT` | Real HTTP and PostgreSQL on a fixture built for the edge cases (`TestRooms`): an inactive room that matches many filters, retired seats, an active room without active seats, two rooms with the same name, a room with three amenities, labels up to `A12`. Every filter, page, total and sort; details; seats; access. |
 | `RoomQueriesIT` | The SQL itself, recorded by a test-only Hibernate `StatementInspector` (`SqlStatementRecorder`): statement counts and shapes, the same statements for 1 room or 7, no joins in the page query, and the in-memory pagination guard |
 
+### 11.8 Room administration API (Step 10)
+
+Seven endpoints in the `room` module, the module they administer (§4): `AdminRoomController`
+(`/api/v1/admin/rooms`) and `AdminSeatController` (`/api/v1/admin/seats`), both over
+`RoomAdministrationService`.
+
+| Endpoint | Does | Answers | SQL statements |
+|---|---|---|---|
+| `GET /api/v1/admin/rooms` | Lists rooms of any status: the browsing filters, paging and sorting, plus `active` | 200 `PageResponse<AdminRoomSummaryResponse>` | At most 4 |
+| `GET /api/v1/admin/rooms/{id}` | One room, active or not, with every seat | 200 `AdminRoomDetailsResponse` | 2 |
+| `POST /api/v1/admin/rooms` | Creates a room, active unless `active` is `false` | 201 + `Location` | 1, plus 1 per amenity |
+| `PATCH /api/v1/admin/rooms/{id}` | Changes the fields given | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats; plus 1 per amenity added or removed |
+| `PATCH /api/v1/admin/rooms/{id}/status` | Activates or deactivates | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats |
+| `POST /api/v1/admin/rooms/{id}/seats` | Adds 1 to 200 seats, all or none | 201 `List<AdminSeatResponse>`, in request order | Room, taken labels, 1 `INSERT` per seat |
+| `PATCH /api/v1/admin/seats/{id}` | Relabels, changes features, retires or restores a seat | 200 `AdminSeatResponse` | Read, versioned `UPDATE` |
+
+Every request also reads the caller's account once, for authorization (§10.6). A change that
+changes nothing writes nothing: no `UPDATE`, the same version.
+
+**Access.** The URL rule `/api/v1/admin/**` → `ADMIN` (§10.5) turns away students (403) and
+anonymous callers (401) before any controller runs, so a student learns nothing about validation
+either. `RoomAdministrationService` carries `@PreAuthorize("hasRole('ADMIN')")`, which Spring
+Security checks before the transaction opens: the service is closed to every other caller, whatever
+the URL rules. Since the role comes from the database on every request (§10.6), a disabled
+administrator gets 401 and a demoted one 403 from the very next request, with the token they hold.
+
+**Nothing is deleted.** There's no `DELETE`, and Spring MVC answers 405 for one. Reservations will
+refer to seats, and history must survive, so rooms are deactivated and seats retired:
+
+- **Deactivating a room** hides it from the browsing API completely (§11.7: listed nowhere, 404 by
+  id), seats and all, because those queries check the room's own `active` flag. Its seats keep their
+  own status, so reactivating restores exactly the previous state. Seats can be added to an inactive
+  room, and a room can be created inactive, so a room is set up before students see it.
+- **Retiring a seat** removes it from students' seat lists and `activeSeats`. It keeps its id and its
+  label, which stays taken in the room.
+- **A seat never moves.** The seat update has no room field, and a `roomId` member is rejected (400)
+  rather than ignored. `Seat.room` is `updatable = false`, and the `seat_room_id_immutable`
+  trigger rejects any change of `seat.room_id` from any writer (§6.2).
+
+**Transactions and rollback.** `RoomAdministrationService` is `@Transactional`, read operations
+`readOnly`; each request is one transaction. Every write is flushed inside the service method
+(`saveAndFlush`, `flush`), so a constraint violation or a stale version surfaces inside the
+transaction, which rolls back completely, and the response is built from the flushed state, with the
+new version.
+
+- **A batch of seats is atomic.** Labels already taken in the room are refused up front with 409
+  `DUPLICATE_SEAT_LABEL`, naming them, in one `label IN (...)` query. That check can't see a seat that
+  another transaction is inserting at the same moment, so `seat_room_label_unique` remains the
+  authority (§11.6): when it rejects the n-th insert, the exception rolls back the inserts before it.
+  `AdminSeatManagementIT` forces exactly that. A competing transaction holds an uncommitted insert of
+  one label, the batch passes the check, inserts two seats and waits on the third. When the other
+  transaction commits, the constraint rejects the third, and neither of the first two remains.
+- **A duplicate code** surfaces from the `INSERT` (or the `UPDATE`) as `room_code_unique` → 409
+  `DUPLICATE_ROOM_CODE`. The rest of the request, the room's amenities or its other changes, rolls
+  back with it.
+- **Concurrent requests**: of eight updates from the same version exactly one succeeds, and of six
+  batches with the same labels exactly one creates its seats (`AdminOptimisticLockingIT`).
+
+**Optimistic locking.** Every update names its version and is checked in two layers, before any
+change and in the `UPDATE` itself (§11.3). Room updates, status changes and amenity changes each
+increment the room's version once. Seat changes increment the seat's version, never the room's.
+
+**Validation.** It happens before the service is called (§11.6), on values already normalized the
+way the entities store them (codes and labels trimmed and upper-cased, text trimmed), so the rules
+check exactly what will be stored and an entity never sees input it would reject:
+
+| Field | Rule | Matches |
+|---|---|---|
+| `code` | 1 to 20 letters and digits, single hyphens between them; unique | `room_code_format`, `room_code_unique` |
+| `name` | 1 to 100 characters, no control characters | `room_name_not_blank`, the column length |
+| `floor` | -10 to 200 | Narrower than the `SMALLINT` column on purpose: anything else is far more likely a typing error |
+| `description` | Up to 500 characters; line breaks allowed; blank means none | `room_description_not_blank`, the column length |
+| `openingHours` | Both times; whole minutes; closing after opening | `room_hours_valid`; `LocalTime` can't express `24:00` |
+| `label` | 1 to 10 letters and digits, single hyphens between them; distinct within a batch | `seat_label_format`, `seat_room_label_unique` |
+| `version` | Required on every update, not negative | — |
+
+- Room code, name, description and seat label are composed constraints (`@RoomCode`, `@RoomName`,
+  `@RoomDescription`, `@SeatLabel`), so creating and changing share one definition. A partial
+  update leaves them out by sending nothing; `@Size(min = 1, ...)` still refuses a blank value.
+- Cross-field rules are class-level constraints that report on the field concerned:
+  `@ValidOpeningHours` (`openingHours.closesAt`, `openingHours.opensAt`) and `@DistinctSeatLabels`
+  (`seats[3].label`, naming the earlier entry it repeats, never the label).
+- The identifier pattern is case-insensitive. On the normalized value that makes no difference, but
+  the API documentation shows the same pattern, and clients may send codes in any case.
+
+**Representation.** Records built field by field, like the browsing DTOs, but with what
+administrators need: `active`, both seat counts and `version` on every room;
+`createdAt` and `updatedAt` (`updatedAt` in the list too); every seat, retired ones included, in
+natural label order, each with its own `version` and `roomId`. A summary has no seats. `PATCH`
+answers carry the new version, so a client can chain updates without reloading.
+
+**No N+1.** The list reuses the browsing search's structure (§11.7): one page query with the filters
+as correlated subqueries, its `COUNT` only when needed, then the amenities
+(`RoomRepository.findAmenitiesByRoomId`, shared with browsing) and the seat counts, total and
+active, of exactly that page's rooms in one grouped query each. Details fetch-join the amenities
+(one room, not paginated) and read the seats in one query; the counts are computed from that list.
+Amenity changes are applied as differences (`Room.replaceAmenities`), so Hibernate deletes and
+inserts only the rows that changed, and setting the same set writes nothing. New seats are one
+`INSERT` each: identity keys (`GENERATED BY DEFAULT AS IDENTITY`) keep Hibernate from batching
+inserts, because it must read each generated id back. At most 200 per request, all in one
+transaction. No performance figures are claimed. `AdminQueriesIT` pins every statement count.
+
+**Indexes.** None added (§6.2). The taken-labels check and the seat counts use the `room_id`
+leading column of `seat_room_label_unique`, and the list's predicates run on the small `room` table.
+
+**Audit trail.** Every change is logged at INFO with the administrator's account id and the version
+transition, such as `Admin 1 updated room 11 (version 1 -> 2)`, or "nothing to change". The log is
+the only record of who changed what (§16).
+
+**OpenAPI.** Both controllers declare 401 and 403 for every operation, and each operation its 400,
+404 and 409 as `application/problem+json`. The `CurrentUser` argument is hidden from springdoc
+(`@Parameter(hidden = true)`), and the members that exist only to be rejected (`active`, `roomId`)
+are `@Schema(hidden = true)`. The request schemas show the validation limits (`minLength`,
+`maxLength`, `pattern`, `minimum`, `maximum`, `minItems`, `maxItems`) from the same annotations
+that enforce them. `ApplicationSmokeIT` checks the generated document.
+
+**Tests.**
+
+| Test | Covers |
+|---|---|
+| `RoomTest` | The new entity methods: code, floor and type changes, amenities replaced by difference |
+| `RoomAdministrationRequestsTest` | Every request rule with its exact message, with a plain Bean Validation `Validator` |
+| `AdminRoomControllerTest` | Web slice with the real security configuration: 401 and 403 first, every rejection before the service is called, wrong JSON types named, 201 and `Location`, 409, 405, JSON |
+| `AdminRoomManagementIT`, `AdminSeatManagementIT` | Real HTTP and PostgreSQL on the `TestRooms` fixture: every operation checked in the database and through the student API, rollback of duplicates and of a batch rejected halfway |
+| `AdminOptimisticLockingIT` | Versions, stale and unknown versions, concurrent writers, and the lost update caught by the versioned `UPDATE` |
+| `AdminAccessIT` | Anonymous, student, administrator, disabled and demoted administrator on every endpoint; method security on the service |
+| `AdminQueriesIT` | Recorded SQL of every operation (`SqlStatementRecorder`) |
+
 ## 12. Time handling
 
 - Instants are stored as `timestamptz` (UTC) and handled as `Instant` in Java.
@@ -1298,8 +1462,9 @@ timestamps and future internal fields never reach a client.
 | Security over real HTTP | `@SpringBootTest(RANDOM_PORT)` + Testcontainers; fixture accounts (`TestUsers`), changed with plain SQL behind their tokens' back; hand-built tokens (`TestJwts`); test-only probes (`SecurityProbes`) | Failsafe (`*IT`) | `AuthenticationIT`: login, token claims, `/users/me`, indistinguishable rejections, nothing secret logged. `SecurityRulesIT`: public and protected paths, invalid tokens, roles, method security, actuator, docs and discovery exposure, no sessions. `DatabaseBackedAuthorizationIT`: disabled, re-enabled, deleted, demoted and promoted accounts with tokens issued before the change. `DatabaseOutageIT`: the database stopped mid-test. `RegistrationIT`: register, then log in, then `/users/me`; duplicates, including 12 concurrent registrations of one email; rejected input and roles; nothing secret leaked. **(implemented)** |
 | Demo data | `ApplicationContextRunner` with stand-in beans; `@SpringBootTest(RANDOM_PORT)` + Testcontainers | Surefire (`*Test`), Failsafe (`*IT`) | `DemoCatalogTest`: the dataset. `DemoDataSeederGateTest`: the profile-and-setting gate and the password checks. `DemoDataSeederIT`: seeding real PostgreSQL, the seeded accounts logging in, repeated and concurrent runs, partial and conflicting data, the administrator address never promoted **(implemented)** |
 | Room browsing | Unit tests; a `@WebMvcTest` slice with the real security configuration; `@SpringBootTest(RANDOM_PORT)` + Testcontainers with a fixture of rooms (`TestRooms`) and a SQL recorder (`SqlStatementRecorder`, a Hibernate `StatementInspector`) | Surefire (`*Test`), Failsafe (`*IT`) | `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest`. `RoomControllerTest`: parameters, rejections, JSON. `RoomBrowsingIT`: filters, pages, sorts, details, seats and access over HTTP. `RoomQueriesIT`: the SQL, statement counts, no N+1 (§11.7) **(implemented)** |
-| Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Already applied to registration (12 at once) and demo seeding (3 seeders at once) **(implemented)**; bookings in Phase 2. |
-| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, OpenAPI document with its Bearer scheme and the public registration, Swagger UI, protected actuator paths **(implemented)** |
+| Room administration | Unit tests with a plain Bean Validation `Validator`; a `@WebMvcTest` slice with the real security configuration; the room tests' context (`TestRooms`, `SqlStatementRecorder`) with real HTTP (`ApiClient`), committed transactions, and plain JDBC for competing transactions and row locks | Surefire (`*Test`), Failsafe (`*IT`) | `RoomAdministrationRequestsTest`: every rule. `AdminRoomControllerTest`: access, binding, rejections, JSON. `AdminRoomManagementIT`, `AdminSeatManagementIT`: every operation in the database and through the student API, rollback. `AdminOptimisticLockingIT`: versions, stale updates, concurrent writers, the lost update. `AdminAccessIT`: roles, disabled and demoted administrators, method security. `AdminQueriesIT`: the SQL (§11.8) **(implemented)** |
+| Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Already applied to registration (12 at once), demo seeding (3 seeders at once), room updates (8 at once) and seat batches (6 at once) **(implemented)**; bookings in Phase 2. |
+| Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, OpenAPI document with its Bearer scheme, the public registration, the room browsing and administration operations, Swagger UI, protected actuator paths **(implemented)** |
 
 - **`./mvnw test`** runs only the fast unit and slice tests, with no Docker needed.
 - **`./mvnw verify`** runs everything.
@@ -1332,9 +1497,15 @@ timestamps and future internal fields never reach a client.
 - **So does the demo-data test.** `DemoDataSeederIT` commits what it seeds. Its unique property
   (`app.demo.seed-enabled=true`) gives it its own context and container, and each test removes the
   demo rows first, so every test starts from the same state.
-- **And the room browsing tests.** `RoomBrowsingIT` and `RoomQueriesIT` import `TestRooms` and the
-  SQL recorder, which no other class does, so they share a context and container of their own.
-  `TestRooms.reset()` replaces every room with the same committed fixture before each test.
+- **And the room tests.** `RoomBrowsingIT`, `RoomQueriesIT` and the `Admin*IT` classes import
+  `TestRooms` and the SQL recorder, which no other class does, so they share a context and container
+  of their own. `TestRooms.reset()` replaces every room with the same committed fixture before each
+  test, whatever the previous test changed.
+- **Races are staged, not hoped for.** Where a test needs two transactions interleaved in one exact
+  order, it holds the database lock itself, over a separate JDBC connection: an uncommitted insert of a
+  seat label, or `SELECT ... FOR UPDATE` on a room. It waits, through `pg_stat_activity`, until the
+  requests under test are blocked on that lock, then commits. The outcome is then the same on every
+  run.
 - **Query counts are measured, not assumed.** `SqlStatementRecorder` records, per thread, the SQL
   Hibernate sends. Tests that call a service on the test thread see exactly its statements, so a
   lazy-loading regression (N+1) or a filter moved into Java fails the build.
@@ -1398,7 +1569,7 @@ timestamps and future internal fields never reach a client.
 | 7 | Student registration | Done |
 | 8 | Demo data for the development profile: an opt-in, idempotent seeder | Done |
 | 9 | Room browsing API: search with filters, pagination and sorting; room details; seats | Done |
-| 10 | Admin room and seat management | Planned |
+| 10 | Admin room and seat management: rooms of any status, created, changed, activated and deactivated; seats added in atomic batches and changed; optimistic locking on every update; nothing ever deleted | Done |
 | 11 | API docs polish, README, GitHub Actions CI | Planned |
 
 ## 16. Risks and trade-offs
@@ -1443,3 +1614,10 @@ timestamps and future internal fields never reach a client.
 | Room names sort by code point (`C.UTF-8` collation), not by language rules: upper-case letters before lower-case, accented letters after `z` | Deterministic on every machine, which tests rely on. Language-aware ordering would need an ICU collation for the column, which a migration can add if names in other languages need it. |
 | Hibernate pages a collection fetch join in memory when it can't do it in SQL, warning only | `hibernate.query.fail_on_pagination_over_collection_fetch=true` makes it an error, and `RoomQueriesIT` checks the setting with a query Hibernate can't page in SQL. The browsing queries never fetch a collection in a paginated query. |
 | The OpenAPI document shows a `currentUser` query parameter for `GET /api/v1/users/me`, which springdoc mistakes the `CurrentUser` argument for (since Step 6) | Doesn't affect the API itself. Planned for the API docs polish (Step 11): hide that parameter type from springdoc. |
+| Deactivating a room or retiring a seat doesn't yet affect reservations, because there are none (Phase 2) | Phase 2 decides what happens to upcoming bookings of a room or seat taken out of service: refuse the change, or cancel and notify. New bookings will check that their seat and room are active (§7.3). |
+| Who changed a room is recorded only in the application log (`Admin 1 updated room 11 (version 1 -> 2)`), not in the database | Enough while one team runs the system. An audit table, written in the same transaction, would make it queryable and tamper-evident; reservations will need one for cancellations anyway (Phase 2). |
+| New seats are inserted one statement each: identity keys keep Hibernate from batching inserts | Bounded at 200 seats per request, in one transaction. A sequence with a pooled allocation size, or a multi-row `INSERT ... RETURNING`, would batch them if bulk imports ever need it. No figures are claimed until measured. |
+| The labels-already-taken check can't see a seat another transaction is inserting | The unique constraint decides, and the whole batch rolls back (`AdminSeatManagementIT` stages exactly this race). The check only gives the common case a better message. |
+| Versions travel in the JSON body rather than as ETags with `If-Match`, so HTTP caches and conditional requests can't use them | Deliberate (§11.3): a stale update answers 409 like every other conflict. ETags can be added alongside if a client needs conditional `GET`s. |
+| Unknown members of a request body are ignored, so a misspelled optional field is silently dropped | Consistent across the API. Members whose omission would mislead (`active` on a room update, `roomId` on a seat update, `role` and `enabled` at registration) are rejected explicitly. Strict parsing could be switched on per DTO if clients need it. |
+| The floor range (-10 to 200) and whole-minute opening hours are product assumptions, not database rules | Both are request validation only, in `RoomInputRules`, so they can change without a migration. Slot alignment for bookings (30-minute slots) is decided in Phase 2. |

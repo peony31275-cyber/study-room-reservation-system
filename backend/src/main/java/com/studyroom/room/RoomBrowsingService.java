@@ -2,7 +2,6 @@ package com.studyroom.room;
 
 import com.studyroom.common.error.ResourceNotFoundException;
 import java.util.Comparator;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,7 +51,7 @@ class RoomBrowsingService {
         Page<Room> found = rooms.findAll(RoomSpecifications.matching(criteria), PageRequest.of(page, size, sort.toSort()));
         List<Long> roomIds = found.getContent().stream().map(Room::getId).toList();
         // An empty page needs no further queries.
-        Map<Long, Set<Amenity>> amenities = roomIds.isEmpty() ? Map.of() : amenitiesOf(roomIds);
+        Map<Long, Set<Amenity>> amenities = roomIds.isEmpty() ? Map.of() : rooms.findAmenitiesByRoomId(roomIds);
         Map<Long, Long> activeSeats = roomIds.isEmpty() ? Map.of() : activeSeatsOf(roomIds);
         return found.map(room -> RoomSummaryResponse.of(room,
                 amenities.getOrDefault(room.getId(), Set.of()), activeSeats.getOrDefault(room.getId(), 0L)));
@@ -83,14 +82,6 @@ class RoomBrowsingService {
                 .sorted(Comparator.comparing(Seat::getLabel, SeatLabels.NATURAL_ORDER))
                 .map(SeatResponse::of)
                 .toList();
-    }
-
-    private Map<Long, Set<Amenity>> amenitiesOf(List<Long> roomIds) {
-        Map<Long, Set<Amenity>> byRoom = new HashMap<>();
-        for (RoomAmenity row : rooms.findAmenitiesOfRooms(roomIds)) {
-            byRoom.computeIfAbsent(row.roomId(), id -> EnumSet.noneOf(Amenity.class)).add(row.amenity());
-        }
-        return byRoom;
     }
 
     private Map<Long, Long> activeSeatsOf(List<Long> roomIds) {

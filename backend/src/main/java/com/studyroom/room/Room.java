@@ -14,6 +14,7 @@ import jakarta.persistence.JoinColumn;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.LocalTime;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -158,8 +159,26 @@ public class Room extends AuditableEntity {
         return version;
     }
 
+    /**
+     * Gives the room a new code. Its id stays the same, so its seats, and later its reservations,
+     * stay attached.
+     *
+     * @param newCode in any capitalization; stored normalized (see {@link #normalizeCode})
+     */
+    public void changeCode(String newCode) {
+        this.code = normalizeCode(newCode);
+    }
+
     public void rename(String newName) {
         this.name = requireText(newName, "name").strip();
+    }
+
+    public void moveToFloor(int newFloor) {
+        this.floor = toFloor(newFloor);
+    }
+
+    public void changeType(RoomType newType) {
+        this.type = Objects.requireNonNull(newType, "type must not be null");
     }
 
     /** Sets or clears the description; blank text clears it. */
@@ -179,6 +198,23 @@ public class Room extends AuditableEntity {
     /** Removes the amenity; returns {@code false} if the room didn't have it. */
     public boolean removeAmenity(Amenity amenity) {
         return amenities.remove(amenity);
+    }
+
+    /**
+     * Makes the room's amenities exactly {@code newAmenities}. Only the differences are applied, so
+     * setting the amenities the room already has changes nothing and doesn't count as an update.
+     *
+     * @return whether the amenities changed
+     */
+    public boolean replaceAmenities(Collection<Amenity> newAmenities) {
+        Objects.requireNonNull(newAmenities, "newAmenities must not be null");
+        EnumSet<Amenity> wanted = EnumSet.noneOf(Amenity.class);
+        for (Amenity amenity : newAmenities) {
+            wanted.add(Objects.requireNonNull(amenity, "amenity must not be null"));
+        }
+        boolean removed = amenities.retainAll(wanted);
+        boolean added = amenities.addAll(wanted);
+        return removed || added;
     }
 
     public void activate() {

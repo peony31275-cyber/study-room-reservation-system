@@ -20,10 +20,31 @@ final class RoomSpecifications {
     private RoomSpecifications() {
     }
 
-    /** Active rooms matching every given filter. */
+    /** Active rooms matching every given filter: what students and the browsing API see. */
     static Specification<Room> matching(RoomSearchCriteria criteria) {
         List<Specification<Room>> filters = new ArrayList<>();
         filters.add(isActive());
+        filters.addAll(filtersOf(criteria));
+        return Specification.allOf(filters);
+    }
+
+    /**
+     * Rooms of any status matching every given filter: what administrators see.
+     *
+     * @param active only active rooms if {@code true}, only inactive ones if {@code false}, both if
+     *               {@code null}
+     */
+    static Specification<Room> matchingAnyStatus(RoomSearchCriteria criteria, Boolean active) {
+        List<Specification<Room>> filters = new ArrayList<>();
+        if (active != null) {
+            filters.add(active ? isActive() : isInactive());
+        }
+        filters.addAll(filtersOf(criteria));
+        return Specification.allOf(filters);
+    }
+
+    private static List<Specification<Room>> filtersOf(RoomSearchCriteria criteria) {
+        List<Specification<Room>> filters = new ArrayList<>();
         if (criteria.floor() != null) {
             filters.add(onFloor(criteria.floor()));
         }
@@ -36,11 +57,15 @@ final class RoomSpecifications {
         if (criteria.minSeats() != null && criteria.minSeats() > 0) {
             filters.add(hasAtLeastActiveSeats(criteria.minSeats()));
         }
-        return Specification.allOf(filters);
+        return filters;
     }
 
     static Specification<Room> isActive() {
         return (room, query, cb) -> cb.isTrue(room.get("active"));
+    }
+
+    static Specification<Room> isInactive() {
+        return (room, query, cb) -> cb.isFalse(room.get("active"));
     }
 
     static Specification<Room> onFloor(int floor) {

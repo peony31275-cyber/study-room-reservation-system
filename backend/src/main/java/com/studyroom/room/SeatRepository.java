@@ -54,6 +54,27 @@ interface SeatRepository extends JpaRepository<Seat, Long> {
             """)
     List<RoomSeatCount> countActiveSeatsOfRooms(Collection<Long> roomIds);
 
+    /**
+     * All seats and active seats of each of these rooms, in a single query however many rooms there
+     * are. A room without seats has no row. The administrators' room list counts its seats this way.
+     */
+    @Query("""
+            select new com.studyroom.room.RoomSeatCounts(s.room.id, count(*), count(case when s.active = true then 1 end))
+            from Seat s
+            where s.room.id in :roomIds
+            group by s.room.id
+            """)
+    List<RoomSeatCounts> countSeatsOfRooms(Collection<Long> roomIds);
+
+    /**
+     * Which of these labels the room's seats already have, retired seats included: they keep their
+     * labels, and {@code seat_room_label_unique} covers them too.
+     *
+     * @param normalizedLabels labels in the form produced by {@link Seat#normalizeLabel(String)}
+     */
+    @Query("select s.label from Seat s where s.room.id = :roomId and s.label in :normalizedLabels")
+    List<String> findLabelsInRoom(long roomId, Collection<String> normalizedLabels);
+
     /** All seats of a room and its active ones, counted in a single query. */
     @Query("""
             select new com.studyroom.room.SeatCounts(count(*), count(case when s.active = true then 1 end))

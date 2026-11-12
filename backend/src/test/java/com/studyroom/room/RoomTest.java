@@ -6,6 +6,9 @@ import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.LocalTime;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
@@ -114,6 +117,56 @@ class RoomTest {
 
         room.activate();
         assertThat(room.isActive()).isTrue();
+    }
+
+    @Test
+    void codeFloorAndTypeCanChange() {
+        Room room = new Room("G1", "Name", 1, RoomType.GROUP, EIGHT, TWENTY_TWO);
+
+        room.changeCode("  l3-q01 ");
+        room.moveToFloor(3);
+        room.changeType(RoomType.QUIET);
+
+        assertThat(room.getCode()).as("normalized like a new room's code").isEqualTo("L3-Q01");
+        assertThat(room.getFloor()).isEqualTo(3);
+        assertThat(room.getType()).isEqualTo(RoomType.QUIET);
+    }
+
+    @Test
+    void changesAreCheckedLikeTheConstructorsArguments() {
+        Room room = new Room("G1", "Name", 1, RoomType.GROUP, EIGHT, TWENTY_TWO);
+
+        assertThatIllegalArgumentException().isThrownBy(() -> room.changeCode(" ")).withMessageContaining("code");
+        assertThatIllegalArgumentException().isThrownBy(() -> room.moveToFloor(Short.MAX_VALUE + 1));
+        assertThatNullPointerException().isThrownBy(() -> room.changeType(null));
+        assertThat(room.getCode()).isEqualTo("G1");
+        assertThat(room.getFloor()).isEqualTo(1);
+        assertThat(room.getType()).isEqualTo(RoomType.GROUP);
+    }
+
+    @Test
+    void replacingTheAmenitiesAppliesOnlyTheDifferences() {
+        Room room = new Room("G1", "Name", 1, RoomType.GROUP, EIGHT, TWENTY_TWO);
+        room.addAmenity(Amenity.WHITEBOARD);
+        room.addAmenity(Amenity.PROJECTOR);
+
+        assertThat(room.replaceAmenities(Set.of(Amenity.PROJECTOR, Amenity.WHITEBOARD)))
+                .as("the same set, in another order, is no change").isFalse();
+        assertThat(room.replaceAmenities(List.of(Amenity.MONITOR, Amenity.PROJECTOR, Amenity.MONITOR))).isTrue();
+        assertThat(room.getAmenities()).containsExactly(Amenity.PROJECTOR, Amenity.MONITOR);
+        assertThat(room.replaceAmenities(Set.of())).isTrue();
+        assertThat(room.getAmenities()).isEmpty();
+        assertThat(room.replaceAmenities(Set.of())).isFalse();
+    }
+
+    @Test
+    void replacingTheAmenitiesRejectsNullsAndKeepsTheOldSet() {
+        Room room = new Room("G1", "Name", 1, RoomType.GROUP, EIGHT, TWENTY_TWO);
+        room.addAmenity(Amenity.WHITEBOARD);
+
+        assertThatNullPointerException().isThrownBy(() -> room.replaceAmenities(null));
+        assertThatNullPointerException().isThrownBy(() -> room.replaceAmenities(Arrays.asList(Amenity.MONITOR, null)));
+        assertThat(room.getAmenities()).containsExactly(Amenity.WHITEBOARD);
     }
 
     @Test

@@ -34,6 +34,13 @@ spring:
     locations: classpath:db/migration
     clean-disabled: true         # never allow 'flyway clean', which drops every database object
 
+  # Jackson would otherwise truncate a decimal sent for an integer member without a word: a floor
+  # of 1.5 would become 1, a version of 2.9 would become 2. Refused instead, as 400
+  # MALFORMED_REQUEST. AdminRoomControllerTest checks it.
+  jackson:
+    deserialization:
+      accept-float-as-int: false
+
   # The API speaks English: validation messages don't change with the client's Accept-Language
   # (or the server's default locale).
   web:

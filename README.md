@@ -9,12 +9,13 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–9 (with the Step 6.1 security
+> **Status: early development (Phase 1, foundation).** Steps 1–10 (with the Step 6.1 security
 > hardening) are complete: the project skeleton, the local PostgreSQL database, the persistence
 > layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling,
 > stateless JWT security (login, `/users/me`, role-based access checked against the database on
-> every request), student registration, development demo data, and the room browsing API. Items
-> marked *planned* below don't exist yet. See the [roadmap](#roadmap).
+> every request), student registration, development demo data, the room browsing API, and room and
+> seat management for administrators. Items marked *planned* below don't exist yet. See the
+> [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -128,6 +129,7 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 | `GET /api/v1/rooms` | Searches the active rooms: filters, pages, sorting (see [Browsing rooms](#browsing-rooms)). Needs a token. |
 | `GET /api/v1/rooms/{id}` | One active room, with its seat counts. Needs a token. |
 | `GET /api/v1/rooms/{id}/seats` | The active seats of an active room. Needs a token. |
+| `/api/v1/admin/rooms`, `/api/v1/admin/seats/{id}` | Room and seat management (see [Managing rooms](#managing-rooms-administrators)). `ADMIN` only. |
 | `GET /.well-known/oauth-protected-resource` | OAuth 2.0 protected-resource metadata (RFC 9728), served by Spring Security. Public by design. |
 
 The API docs are off by default, and in that case their paths don't exist. A demo deployment can
@@ -255,7 +257,7 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 
 | Test class | Verifies |
 |---|---|
-| `UserTest`, `RoomTest`, `SeatTest` | The entities' own rules: normalization, required fields, opening hours, amenities |
+| `UserTest`, `RoomTest`, `SeatTest` | The entities' own rules: normalization, required fields, opening hours, amenities (replaced only where they differ), changes checked like new values |
 | `UserRepositoryIT` | Saving and finding users, duplicate and case-variant emails, audit timestamps, the status projection that authorization reads |
 | `RoomRepositoryIT` | Saving and finding rooms, unique codes, amenities, timestamps, version increments, wall-clock opening hours |
 | `SeatRepositoryIT` | Seats per room, unique labels, active-seat counts (capacity), lazy room loading, delete restrictions |
@@ -265,7 +267,7 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `DatabaseRoleIT` | The application-role script, and every migration run as that non-superuser role |
 | `ErrorCodeTest`, `ApplicationExceptionsTest` | Error codes and their statuses stay stable; exceptions only accept matching codes |
 | `DatabaseErrorTranslatorTest` | Translation of PostgreSQL errors by SQLSTATE and constraint name, through JPA, JDBC and batch wrappers |
-| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, no leaks |
+| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, a JSON member of the wrong type named, no leaks |
 | `DatabaseErrorHandlingIT` | Real PostgreSQL errors (duplicates, stale updates, unmapped violations, an overlong value, bad SQL) translated over real HTTP |
 | `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
 | `JwtPropertiesTest` | The JWT settings are checked at startup: a missing, malformed or short key stops the application, and the error never quotes it |
@@ -281,11 +283,18 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `BearerTokenAuthenticationTest` | The real filter chain with a mocked account lookup: one lookup per request and none for anonymous or invalid tokens; disabled and deleted accounts get identical 401s; a failed lookup is a 500 problem |
 | `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
 | `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
-| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, the public registration (201, three fields) and the room endpoints (parameters with their limits, responses, problem schema), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, the public registration (201, three fields), the room endpoints (parameters with their limits, responses, problem schema) and the admin endpoints (401, 403 and 409 responses, request schemas with their limits, hidden rejected-only fields, no caller parameter), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
 | `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest` | The sort allow-list (pattern and parser agree; id breaks ties), natural label order (a total order, no overflow), search criteria, the page DTO |
 | `RoomControllerTest` | The room endpoints' HTTP contract with the real security configuration: defaults, every parameter bound, every rejection (range, type, sort, injection attempts) before the service is called, the JSON of each response, 404 and 405 |
 | `RoomBrowsingIT` | Room browsing over real HTTP and PostgreSQL: every filter alone and combined, inactive rooms and retired seats left out, pages and totals, all eight sort orders with ties, details and seat counts, seats that never leak across rooms, 404 for inactive rooms, 401 for anonymous and disabled accounts, students and administrators alike |
 | `RoomQueriesIT` | The SQL Hibernate sends, recorded: filters, sort and paging in the database, a fixed number of statements whatever the page size (no N+1), no joins that could duplicate rooms, and in-memory pagination switched off |
+| `RoomAdministrationRequestsTest` | Every rule of the administrators' request bodies, with the exact messages: normalization, codes and labels, names, floors, descriptions, opening hours (whole minutes, closing after opening), versions, distinct labels in a batch, `active` and `roomId` rejected |
+| `AdminRoomControllerTest` | The admin endpoints' HTTP contract with the real security configuration: 401 and 403 before anything else, binding, every rejection before the service is called, wrong JSON types named without their values, decimals refused for integers, 201 with `Location`, 409s, 405 for every way of deleting, the JSON of each response |
+| `AdminRoomManagementIT` | Room management over real HTTP and PostgreSQL: the list and details with inactive rooms, paging and sorting, creating (also inactive), changing every field or a few, removing a description, replacing amenities, duplicate codes rolled back completely, deactivating and reactivating with every seat kept, nothing deletable, and the student API following every change |
+| `AdminSeatManagementIT` | Seat management: batches created in service and in order, labels taken in the room (retired seats included) refusing the whole batch, a batch the database rejects halfway through (a concurrent insert of the same label) leaving no seat behind, relabeling, features, retiring and restoring, no moving to another room |
+| `AdminOptimisticLockingIT` | Versions over real HTTP and committed transactions: every write increments the version and answers with it, stale and unknown versions refused without effect, eight concurrent updates with one winner, six concurrent batches creating the seats once, and a lost update that passes the version check caught by the versioned `UPDATE` |
+| `AdminAccessIT` | Every admin endpoint: anonymous 401 and student 403 without any effect, administrators allowed, a disabled administrator turned away at once, a demoted one too with the same token (and back after promotion), and `@PreAuthorize` on the service itself |
+| `AdminQueriesIT` | The SQL of every admin operation: four statements for a list page whatever its size, two for details, one `INSERT` per new row and nothing per seat otherwise, amenity rows written only where they differ, nothing at all for a change that changes nothing, and `WHERE id=? AND version=?` in every update |
 | `DemoCatalogTest` | The demo dataset itself: 10 rooms and 120 seats in the specified distribution, three floors, values that fit the schema's constraints, amenities, seat labels, power outlets and window seats, eleven accounts at reserved `.test` addresses, and no password anywhere |
 | `DemoDataSeederGateTest` | Spring's own condition evaluation: the seeder exists only with the `dev` profile and `app.demo.seed-enabled=true` together, never with either alone or in another profile. A missing or rule-breaking demo password stops the startup without being quoted. |
 | `DemoDataSeederIT` | Seeding real PostgreSQL: exact counts, types, floors, seats and amenities read back through the JPA mappings; distinct BCrypt hashes; every demo account logs in, and only the administrator gets admin access. Seeding again changes nothing, not even ids or timestamps; later changes and unrelated accounts survive; partial data is completed; a taken room code or demo email is left alone and reported, never promoted; three seeders at once create every record exactly once; no password or hash in the log. |
@@ -556,6 +565,12 @@ updates*: without it, when two people edit the same room at once, the second sav
 overwrites the first. With it, the second save is rejected, and that client reloads and reapplies
 its change.
 
+**A JSON member of the wrong type** gets 400 `MALFORMED_REQUEST` with a detail that names the member
+and what it must be, never its value: `"Field 'roomType' must be one of QUIET, GROUP, COMPUTER."`,
+`"Field 'openingHours.opensAt' must be a time (HH:mm)."`. A decimal sent for an integer, such as a
+`floor` of `1.5`, is refused the same way rather than silently truncated. A body that isn't JSON at
+all gets the generic `"The request body is missing or isn't valid JSON."`.
+
 **Raising errors from new endpoints.** Throw an application exception, and the handler produces the
 response, so never build error responses by hand:
 
@@ -696,11 +711,13 @@ access.
 | `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `GET /actuator/health` (and its probes) | Public (only `POST` on the two `auth` paths) |
 | Swagger UI and `/v3/api-docs` | Public in the `dev` profile only. Off, and absent, elsewhere. |
 | `GET /.well-known/oauth-protected-resource` | Public: RFC 9728 metadata (base URL, token in the header only), served by Spring Security |
-| `/api/v1/admin/**`, and every actuator endpoint besides health | `ADMIN` only |
+| `/api/v1/admin/**` (room and seat management), and every actuator endpoint besides health | `ADMIN` only |
 | Everything else, including `GET /api/v1/users/me`, the room browsing endpoints `GET /api/v1/rooms/**` and unknown paths | Any valid token |
 
-The account's current role maps to Spring Security authority `ROLE_STUDENT` or `ROLE_ADMIN`, and
-`@PreAuthorize` method security is enabled for administrative services.
+The account's current role maps to Spring Security authority `ROLE_STUDENT` or `ROLE_ADMIN`.
+`@PreAuthorize` method security guards the administrative service as well
+(`@PreAuthorize("hasRole('ADMIN')")` on `RoomAdministrationService`), so no caller other than an
+administrator reaches it, whatever the URL rules say.
 
 **Errors** are problem documents like any other (see [Error responses](#error-responses)), with the
 RFC 6750 `WWW-Authenticate` challenge:
@@ -795,8 +812,8 @@ Invoke-RestMethod "$api/$($g04.id)/seats" -Headers $auth | Format-Table
 | `sort` | `name`, `code`, `floor` or `type`, optionally followed by `,asc` (the default) or `,desc` | `code` by default; for example `floor,desc` |
 
 - **Only active rooms, whatever the filters and whoever asks.** Administrators see no more than
-  students here; managing rooms comes with the admin API (Step 10). An active room whose seats are
-  all retired is listed, with `activeSeats: 0`.
+  students here; they see inactive rooms through the [admin API](#managing-rooms-administrators).
+  An active room whose seats are all retired is listed, with `activeSeats: 0`.
 - **`minSeats` counts seats in service, not free seats.** Whether a seat is free at a given time is
   availability, which comes with reservations (Phase 2).
 - **A room appears once** however many amenities it has, and the totals count rooms, never rows.
@@ -873,6 +890,158 @@ always `true` here:
   serve the subqueries. The room table holds one row per physical room, small enough for
   PostgreSQL to scan.
 
+## Managing rooms (administrators)
+
+Administrators create and change rooms and seats, and see every room, active or not. Every endpoint
+needs the token of an account that is an `ADMIN` at the time of the request: the database decides
+on every call, so a disabled administrator gets 401 and a demoted one 403 at once, with the token
+they already hold. Students get 403, anonymous requests 401.
+
+| Endpoint | Does | Answers |
+|---|---|---|
+| `GET /api/v1/admin/rooms` | Lists rooms, inactive ones included | 200, one page |
+| `GET /api/v1/admin/rooms/{id}` | One room, active or not, with every seat, retired ones included | 200 |
+| `POST /api/v1/admin/rooms` | Creates a room | 201, with `Location` |
+| `PATCH /api/v1/admin/rooms/{id}` | Changes some of a room's fields | 200 |
+| `PATCH /api/v1/admin/rooms/{id}/status` | Activates or deactivates a room | 200 |
+| `POST /api/v1/admin/rooms/{id}/seats` | Adds 1 to 200 seats to a room, all of them or none | 201, the new seats |
+| `PATCH /api/v1/admin/seats/{id}` | Changes a seat: label, features, in service or retired | 200 |
+
+**Nothing is ever deleted.** There's no `DELETE` (405), because reservations will refer to rooms and
+seats. A room is deactivated instead: it disappears from the student API, with its seats, as if it
+didn't exist (404), but keeps its id, its seats and its history, and reactivating it brings it back
+exactly as it was, since each seat keeps its own status. A seat is retired (`"active": false`)
+rather than deleted, and it never moves to another room: a `roomId` in a seat update is rejected
+with 400. Retire the seat and create a new one in the other room instead.
+
+**Every update names the version it's based on.** Rooms and seats carry a `version`, which every
+admin response includes. An update sends back the version it last read:
+
+- it matches: the change is applied, the version goes up by one, and the response carries the new
+  one;
+- it doesn't: 409 `OPTIMISTIC_LOCK_CONFLICT` ("Room 12 is at version 4, not 3: it was changed in
+  the meantime. ..."), and nothing changes. Reload the room and apply the change again;
+- two administrators change the same room at once: exactly one succeeds. The other gets 409, even if
+  both passed the version check before either wrote, because the database's
+  `UPDATE ... WHERE version = ?` catches the second;
+- a request that changes nothing, such as the name the room already has, writes nothing and keeps
+  the version.
+
+**Trying it** (Windows PowerShell, backend running, signed in as `admin@example.test` as in
+[Logging in as a demo account](#demo-data-development-only), so `$login` holds the token):
+
+```powershell
+$admin = @{ Authorization = "Bearer $($login.accessToken)" }
+$adminApi = "http://localhost:8080/api/v1/admin"
+
+# Every room, the inactive ones too, with status, seat counts and version
+(Invoke-RestMethod "$adminApi/rooms?size=50" -Headers $admin).content | Format-Table id, code, active, totalSeats, activeSeats, version
+
+# A new room, created inactive so students don't see it before it has seats
+$room = @{ code = "L2-Q05"; name = "West Reading Room"; floor = 2; roomType = "QUIET"
+           description = "Desks by the west windows."; openingHours = @{ opensAt = "08:00"; closesAt = "21:00" }
+           amenities = @("WHITEBOARD"); active = $false } | ConvertTo-Json
+$created = Invoke-RestMethod -Method Post "$adminApi/rooms" -Headers $admin -ContentType "application/json" -Body $room
+
+# Three seats for it, created together or not at all
+$seats = @{ seats = @(@{ label = "A1"; hasPowerOutlet = $true; nearWindow = $true }, @{ label = "A2"; nearWindow = $true }, @{ label = "A3" }) } | ConvertTo-Json -Depth 3
+Invoke-RestMethod -Method Post "$adminApi/rooms/$($created.id)/seats" -Headers $admin -ContentType "application/json" -Body $seats | Format-Table
+
+# Open it to students, then rename it: each change names the version it's based on
+$opened = Invoke-RestMethod -Method Patch "$adminApi/rooms/$($created.id)/status" -Headers $admin -ContentType "application/json" -Body (@{ active = $true; version = $created.version } | ConvertTo-Json)
+$renamed = Invoke-RestMethod -Method Patch "$adminApi/rooms/$($created.id)" -Headers $admin -ContentType "application/json" -Body (@{ name = "West Quiet Room"; version = $opened.version } | ConvertTo-Json)
+$renamed | Format-List code, name, active, activeSeats, version
+
+# The same version again is stale now: 409 OPTIMISTIC_LOCK_CONFLICT, and nothing changes
+try { Invoke-RestMethod -Method Patch "$adminApi/rooms/$($created.id)" -Headers $admin -ContentType "application/json" -Body (@{ name = "Lost Update"; version = $opened.version } | ConvertTo-Json) } catch { (New-Object IO.StreamReader $_.Exception.Response.GetResponseStream()).ReadToEnd() }
+```
+
+Windows PowerShell 5.1 doesn't put the body of these error responses in `$_.ErrorDetails` (it does so
+only for responses with a `Content-Length`, and these are chunked), hence the stream in the last
+line. In PowerShell 7, use `$_.ErrorDetails.Message` instead.
+
+The API never deletes, so the example room stays in your development database. To remove it again
+(development only; deactivating it hides it just as well):
+
+```powershell
+docker compose exec postgres psql -U studyroom -d studyroom -c "DELETE FROM seat WHERE room_id IN (SELECT id FROM room WHERE code = 'L2-Q05'); DELETE FROM room_amenity WHERE room_id IN (SELECT id FROM room WHERE code = 'L2-Q05'); DELETE FROM room WHERE code = 'L2-Q05';"
+```
+
+**Listing rooms.** `GET /api/v1/admin/rooms` takes every [search parameter](#browsing-rooms) of the
+student search (filters, `page`, `size`, `sort`, with the same limits), plus `active`: `true` for
+active rooms only, `false` for inactive ones only, and both when left out. Each room comes with
+`active`, `totalSeats`, `activeSeats`, `version` and `updatedAt`.
+
+**A room's fields.** When creating a room, everything is required except `description`, `amenities`
+and `active`. When changing one, everything is optional except `version`; a field left out keeps its
+value.
+
+| Field | Rules |
+|---|---|
+| `code` | 1 to 20 letters and digits, with single hyphens between them, such as `L2-Q05`. Any case; stored upper-case. Unique: another room's code gets 409 `DUPLICATE_ROOM_CODE`, in any capitalization. |
+| `name` | 1 to 100 characters, one line |
+| `floor` | -10 to 200 |
+| `roomType` | `QUIET`, `GROUP` or `COMPUTER` |
+| `description` | Up to 500 characters; line breaks are allowed. In a change, an empty text removes it. |
+| `openingHours` | `{ "opensAt": "08:00", "closesAt": "21:00" }`: whole minutes, closing after opening on the same day. In a change, always both times. |
+| `amenities` | Any of `WHITEBOARD`, `PROJECTOR`, `DISPLAY_SCREEN`, `MONITOR`. In a change, the complete new set; `[]` removes them all. |
+| `active` | Creation only: `false` creates the room hidden from students (the default is `true`). Afterwards the status changes only through `PATCH .../status`, with `{ "active": false, "version": 3 }`; an `active` sent to `PATCH /api/v1/admin/rooms/{id}` is rejected rather than ignored. |
+| `version` | Changes only, required: the version the change is based on |
+
+Surrounding whitespace is removed from text before it's checked. Other members are ignored.
+
+**A seat's fields.** `label`: 1 to 10 letters and digits, with single hyphens between them, such as
+`A12`; any case, stored upper-case; unique within the room, retired seats included.
+`hasPowerOutlet` and `nearWindow`: `false` unless given. A new seat is in service; a change can set
+`active` to retire it or bring it back, and needs `version`. The labels of a batch must be distinct
+(`a1` and `A1` are the same label); a repeated one gets 400, naming both entries.
+
+**All or nothing.** Every request runs in one database transaction, and a rejected write rolls all
+of it back. If any label of a batch is already taken in the room, retired seats included, the whole
+batch is refused with 409 `DUPLICATE_SEAT_LABEL`, which names the taken labels, and no seat is
+created. That also holds when another request takes a label at the same moment, after the check: the
+database's unique constraint rejects that insert, and the seats inserted before it are rolled back
+with it. A change that would give a room another room's code, or a seat another seat's label, leaves
+everything as it was.
+
+**A room, as administrators see it** (the example room above, after opening and renaming it; ids
+depend on your database):
+
+```json
+{ "id": 35, "code": "L2-Q05", "name": "West Quiet Room", "floor": 2, "roomType": "QUIET",
+  "description": "Desks by the west windows.",
+  "openingHours": { "opensAt": "08:00:00", "closesAt": "21:00:00" }, "amenities": ["WHITEBOARD"],
+  "active": true, "totalSeats": 3, "activeSeats": 3,
+  "seats": [
+    { "id": 131, "roomId": 35, "label": "A1", "hasPowerOutlet": true, "nearWindow": true, "active": true, "version": 0 },
+    { "id": 132, "roomId": 35, "label": "A2", "hasPowerOutlet": false, "nearWindow": true, "active": true, "version": 0 },
+    { "id": 133, "roomId": 35, "label": "A3", "hasPowerOutlet": false, "nearWindow": false, "active": true, "version": 0 }
+  ],
+  "version": 2, "createdAt": "2026-11-12T06:40:25.243987Z", "updatedAt": "2026-11-12T06:40:25.503764Z" }
+```
+
+**Errors.**
+
+| Situation | Status, `code` |
+|---|---|
+| No token; a student's token | 401 `AUTHENTICATION_REQUIRED`; 403 `ACCESS_DENIED` |
+| A field breaks a rule | 400 `VALIDATION_FAILED`, every invalid field in `fieldErrors` |
+| A member of the wrong type, such as `"floor": "two"` or `"roomType": "LOUNGE"` | 400 `MALFORMED_REQUEST`, naming the member |
+| No room or seat with this id | 404 `RESOURCE_NOT_FOUND` |
+| A code another room has; a label the room already has | 409 `DUPLICATE_ROOM_CODE`; 409 `DUPLICATE_SEAT_LABEL` |
+| A version that isn't the current one | 409 `OPTIMISTIC_LOCK_CONFLICT` |
+| `DELETE` or `PUT` | 405 `METHOD_NOT_ALLOWED` |
+
+**Audit trail.** Every change is logged at `INFO` with the administrator's account id and the
+version it changed, such as `Admin 1 updated room 11 (version 1 -> 2)`.
+
+**How the database is queried** (details in
+[docs/architecture.md §11.8](docs/architecture.md#118-room-administration-api-step-10)): the list
+costs at most four statements whatever the page size, like the student search; a room's details
+two; creating a room one `INSERT`, plus one per amenity; a change one read, one version-checked
+`UPDATE` and one read of the seats; adding seats one read of the room, one query for taken labels,
+and one `INSERT` per seat.
+
 ## Project layout
 
 ```text
@@ -882,7 +1051,7 @@ always `true` here:
 │       ├── main/java/com/studyroom/
 │       │   ├── auth/            login and student registration, password rules
 │       │   ├── user/            accounts: User entity, Role, UserService, GET /users/me
-│       │   ├── room/            Room, Seat, RoomType, Amenity and their repositories; room browsing API
+│       │   ├── room/            Room, Seat, RoomType, Amenity and their repositories; room browsing API; room and seat administration API
 │       │   ├── reservation/     reservations and their lifecycle (planned)
 │       │   ├── availability/    availability queries and caching (planned)
 │       │   ├── security/        Spring Security: JWT issuing and validation, access rules, CurrentUser
@@ -940,7 +1109,8 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 7: student registration
   - [x] Step 8: development demo data (10 rooms, 120 seats, 1 administrator, 10 students)
   - [x] Step 9: room browsing API (search with filters, pagination and sorting; room details; seats)
-  - [ ] Step 10: admin room and seat management
+  - [x] Step 10: admin room and seat management (optimistic locking, atomic seat batches, nothing
+    ever deleted)
   - [ ] Step 11: API docs polish and GitHub Actions CI
 - [ ] **Phase 2, reservations:** booking workflows, exclusion constraints, concurrency tests
 - [ ] **Phase 3, performance:** Redis caching, scheduled jobs, benchmarks

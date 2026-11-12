@@ -34,8 +34,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * what each filter, page and sort returns, room details and seats, and who may call them. Requests
  * carry real tokens for committed fixture accounts ({@link TestUsers}).
  *
- * <p>This context has a database of its own, which only {@link RoomQueriesIT} shares, and every
- * test starts from the same fixture.
+ * <p>This context has a database of its own, which only the other room tests ({@link RoomQueriesIT}
+ * and the {@code Admin*IT} tests) share, and every test starts from the same fixture.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import({TestcontainersConfiguration.class, TestUsers.class, TestRooms.class, SqlStatementRecorder.Registration.class})

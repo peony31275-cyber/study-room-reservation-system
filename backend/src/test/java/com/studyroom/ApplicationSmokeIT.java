@@ -189,6 +189,86 @@ class ApplicationSmokeIT {
     }
 
     @Test
+    void openApiDocumentDescribesTheAdministrationApi() {
+        String rooms = "$.paths['/api/v1/admin/rooms']";
+        String room = "$.paths['/api/v1/admin/rooms/{id}']";
+        String status = "$.paths['/api/v1/admin/rooms/{id}/status'].patch";
+        String seats = "$.paths['/api/v1/admin/rooms/{id}/seats'].post";
+        String seat = "$.paths['/api/v1/admin/seats/{id}'].patch";
+        String problem = "['application/problem+json'].schema['$ref']";
+        String json = ".requestBody.content['application/json'].schema['$ref']";
+        String schemas = "$.components.schemas.";
+        String problemSchema = "#/components/schemas/Problem";
+        client.get().uri("/v3/api-docs")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                // Every operation needs a token, and documents 401 and 403 as problem documents.
+                .jsonPath(rooms + ".get.security").doesNotExist()
+                .jsonPath(seat + ".security").doesNotExist()
+                .jsonPath(rooms + ".get.responses['401'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(rooms + ".get.responses['403'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(seats + ".responses['403'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(seat + ".responses['401'].content" + problem).isEqualTo(problemSchema)
+                // The caller is never mistaken for a parameter.
+                .jsonPath(rooms + ".post.parameters").doesNotExist()
+                .jsonPath(room + ".patch.parameters[*].name").isEqualTo(List.of("id"))
+                .jsonPath(status + ".parameters[*].name").isEqualTo(List.of("id"))
+                // Operations, bodies and answers.
+                .jsonPath(rooms + ".get.parameters[?(@.name == 'active')].schema.type").isEqualTo(List.of("boolean"))
+                .jsonPath(rooms + ".get.responses['200'].content['*/*'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/PageResponseAdminRoomSummaryResponse")
+                .jsonPath(rooms + ".post" + json).isEqualTo("#/components/schemas/CreateRoomRequest")
+                .jsonPath(rooms + ".post.responses['201'].content['*/*'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/AdminRoomDetailsResponse")
+                .jsonPath(rooms + ".post.responses['409'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(room + ".patch" + json).isEqualTo("#/components/schemas/UpdateRoomRequest")
+                .jsonPath(room + ".patch.responses['409'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(status + json).isEqualTo("#/components/schemas/UpdateRoomStatusRequest")
+                .jsonPath(seats + json).isEqualTo("#/components/schemas/CreateSeatsRequest")
+                .jsonPath(seats + ".responses['201'].content['*/*'].schema.items['$ref']")
+                        .isEqualTo("#/components/schemas/AdminSeatResponse")
+                .jsonPath(seat + json).isEqualTo("#/components/schemas/UpdateSeatRequest")
+                .jsonPath(seat + ".responses['409'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(room + ".delete").doesNotExist()
+                // Request schemas: required fields and limits as clients may send them.
+                .jsonPath(schemas + "CreateRoomRequest.required").isEqualTo(List.of("code", "floor", "name", "openingHours", "roomType"))
+                .jsonPath(schemas + "CreateRoomRequest.properties.code.minLength").isEqualTo(1)
+                .jsonPath(schemas + "CreateRoomRequest.properties.code.maxLength").isEqualTo(20)
+                // Any case: the pattern describes what a client may send, not only the stored form.
+                .jsonPath(schemas + "CreateRoomRequest.properties.code.pattern").isEqualTo("([A-Za-z0-9]+(-[A-Za-z0-9]+)*)?")
+                .jsonPath(schemas + "CreateRoomRequest.properties.name.minLength").isEqualTo(1)
+                .jsonPath(schemas + "CreateRoomRequest.properties.name.maxLength").isEqualTo(100)
+                .jsonPath(schemas + "CreateRoomRequest.properties.description.maxLength").isEqualTo(500)
+                .jsonPath(schemas + "CreateRoomRequest.properties.floor.minimum").isEqualTo(-10)
+                .jsonPath(schemas + "CreateRoomRequest.properties.floor.maximum").isEqualTo(200)
+                .jsonPath(schemas + "CreateRoomRequest.properties.active.default").isEqualTo(true)
+                .jsonPath(schemas + "UpdateRoomRequest.required").isEqualTo(List.of("version"))
+                .jsonPath(schemas + "UpdateRoomRequest.properties.code.minLength").isEqualTo(1)
+                .jsonPath(schemas + "UpdateRoomRequest.properties.version.minimum").isEqualTo(0)
+                .jsonPath(schemas + "UpdateRoomStatusRequest.required").isEqualTo(List.of("active", "version"))
+                .jsonPath(schemas + "CreateSeatsRequest.properties.seats.minItems").isEqualTo(1)
+                .jsonPath(schemas + "CreateSeatsRequest.properties.seats.maxItems").isEqualTo(200)
+                .jsonPath(schemas + "NewSeat.properties.label.minLength").isEqualTo(1)
+                .jsonPath(schemas + "NewSeat.properties.label.maxLength").isEqualTo(10)
+                .jsonPath(schemas + "NewSeat.required").isEqualTo(List.of("label"))
+                .jsonPath(schemas + "UpdateSeatRequest.properties.label.minLength").isEqualTo(1)
+                .jsonPath(schemas + "UpdateSeatRequest.required").isEqualTo(List.of("version"))
+                .jsonPath(schemas + "OpeningHours.required").isEqualTo(List.of("closesAt", "opensAt"))
+                // Members that exist only to be rejected aren't advertised.
+                .jsonPath(schemas + "UpdateRoomRequest.properties.active").doesNotExist()
+                .jsonPath(schemas + "UpdateSeatRequest.properties.roomId").doesNotExist()
+                // Responses carry the status, the versions and the seats.
+                .jsonPath(schemas + "AdminRoomSummaryResponse.properties.active").exists()
+                .jsonPath(schemas + "AdminRoomSummaryResponse.properties.version").exists()
+                .jsonPath(schemas + "AdminRoomDetailsResponse.properties.seats.items['$ref']")
+                        .isEqualTo("#/components/schemas/AdminSeatResponse")
+                .jsonPath(schemas + "AdminRoomDetailsResponse.properties.createdAt.format").isEqualTo("date-time")
+                .jsonPath(schemas + "AdminSeatResponse.properties.version").exists()
+                .jsonPath(schemas + "AdminSeatResponse.properties.roomId").exists();
+    }
+
+    @Test
     void swaggerUiShortcutRedirectsToTheUiPage() {
         client.get().uri("/swagger-ui.html")
                 .exchange()
