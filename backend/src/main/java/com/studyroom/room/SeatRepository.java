@@ -1,8 +1,10 @@
 package com.studyroom.room;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
 
 /**
  * Spring Data JPA repository for {@link Seat}. Lookup by id, saving and updating come from
@@ -31,4 +33,32 @@ interface SeatRepository extends JpaRepository<Seat, Long> {
 
     /** The room's capacity: the number of its active seats. */
     long countByRoom_IdAndActiveTrue(Long roomId);
+
+    /**
+     * The active seats of a room, if that room is active itself; empty for a missing or inactive room,
+     * and for an active room without active seats. Room and seats are checked in the same statement.
+     */
+    @Query("select s from Seat s where s.room.id = :roomId and s.active = true and s.room.active = true")
+    List<Seat> findActiveSeatsOfActiveRoom(long roomId);
+
+    /**
+     * The number of active seats of each of these rooms, in a single query however many rooms there
+     * are. A room without active seats has no row. A page of search results counts its seats this
+     * way instead of once per room.
+     */
+    @Query("""
+            select new com.studyroom.room.RoomSeatCount(s.room.id, count(*))
+            from Seat s
+            where s.room.id in :roomIds and s.active = true
+            group by s.room.id
+            """)
+    List<RoomSeatCount> countActiveSeatsOfRooms(Collection<Long> roomIds);
+
+    /** All seats of a room and its active ones, counted in a single query. */
+    @Query("""
+            select new com.studyroom.room.SeatCounts(count(*), count(case when s.active = true then 1 end))
+            from Seat s
+            where s.room.id = :roomId
+            """)
+    SeatCounts countSeatsOfRoom(long roomId);
 }

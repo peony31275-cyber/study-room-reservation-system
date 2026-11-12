@@ -1,12 +1,12 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–8 (with the
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–9 (with the
 Step 6.1 hardening) are implemented: the project skeleton, the local PostgreSQL database, the
 persistence layer, the `app_user`, `room`, `seat` and `room_amenity` tables, RFC 9457 error
 handling, stateless JWT security (login, `/users/me`, role-based access authorized against the
-database on every request), student registration, and development demo data. Everything else
-described here is planned.
+database on every request), student registration, development demo data, and the room browsing
+API. Everything else described here is planned.
 
 ## Contents
 
@@ -83,11 +83,11 @@ reservations exist (Phase 2).
 |---|---|---|
 | `auth` | Login: `AuthController`, `AuthService` (Step 6); student registration: `RegistrationService`, `RegistrationRequest`, and `PasswordPolicy`, which login and the demo seeder share (Step 7) | 1 |
 | `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6); `AccountStatus`, the per-request authorization lookup (Step 6.1); `registerStudent`, the only method that creates accounts (Step 7; the development-only demo seeder inserts its own with SQL, §6.3) | 1 |
-| `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for students and management for admins later | 1 |
+| `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for every signed-in user: `RoomController`, `RoomBrowsingService`, `RoomSpecifications` (Step 9, §11.7); management for admins later | 1 |
 | `reservation` | Booking, cancellation, check-in, no-show detection, completion; admin reservation management | 2–3 |
 | `availability` | Availability queries (Phase 2) and cache-aside caching (Phase 3) | 2–3 |
 | `security` | Spring Security configuration, token issuing (`TokenService`) and validation, access rules, `CurrentUser` (Step 6); each request's account loaded from the database (`AccountPrincipalConverter`, Step 6.1) | 1 |
-| `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types | 1 |
+| `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types: `PageResponse`, the page DTO, and `ProblemSchema`, the OpenAPI reference for error responses (Step 9) | 1 |
 | `config` | Application-wide configuration: `Clock`, JPA auditing, OpenAPI metadata | 1 |
 | `demo` | Development demo data: `DemoCatalog`, the dataset, and `DemoDataSeeder`, which writes whatever part of it is missing when the `dev` profile and `app.demo.seed-enabled=true` are both active (Step 8, §6.3) | 1 |
 
@@ -376,9 +376,11 @@ Room ── {Amenity}      @ElementCollection Set<Amenity> in room_amenity, load
 |---|---|---|
 | Room by code | `room_code_unique` | — |
 | Seats of a room, room → seat joins, FK check on room delete | `seat_room_label_unique (room_id, label)` | `room_id` leads the unique index, so a separate `seat(room_id)` index would duplicate it |
-| Active seats of a room, capacity count | **`seat_active_room_idx (room_id) WHERE active`** | Partial, so retired seats don't take up space, and the count can be answered from the index. Also serves the candidate seats for Phase 2 availability queries. |
-| Amenities of a room, FK check on room delete | `room_amenity_pkey (room_id, amenity)` | `room_id` leads the primary key |
-| Rooms by floor, type or active flag | sequential scan | The table holds one row per physical room (tens or hundreds), which PostgreSQL reads faster than any index. Revisit with `EXPLAIN` if that changes. |
+| Active seats of a room, capacity count: `activeSeats` and the `minSeats` filter (Step 9) | **`seat_active_room_idx (room_id) WHERE active`** | Partial, so retired seats don't take up space, and the count can be answered from the index. Also serves the candidate seats for Phase 2 availability queries. |
+| Amenities of a room, the `amenity` filter's `EXISTS` (Step 9), FK check on room delete | `room_amenity_pkey (room_id, amenity)` | `room_id` leads the primary key, and the pair answers `room_id = ? AND amenity = ?` exactly |
+| Rooms by floor, type or active flag: the room search's filters and sorts (Step 9) | sequential scan | The table holds one row per physical room (tens or hundreds), which PostgreSQL reads faster than any index. Revisit with `EXPLAIN` if that changes. |
+
+Step 9 reviewed these indexes against the browsing queries and added none (§11.7).
 
 **Repositories** (package-private, in `com.studyroom.room`):
 
@@ -962,7 +964,9 @@ the database holds during this request (§10.6), never the token's claim.
 
 - **Paths and formats.** REST over JSON under `/api/v1`. Timestamps are ISO-8601 with an explicit
   offset.
-- **Pagination** uses a stable page DTO, a maximum page size and an allow-list of sort fields.
+- **Pagination** uses a stable page DTO (`PageResponse`: `content`, `page`, `size`, `totalElements`,
+  `totalPages`), zero-based pages, a maximum page size and an allow-list of sort fields with the id
+  as the final tie-breaker. The database pages, never Java (§11.7).
 
 ### 11.1 Error responses (implemented in Step 5, package `com.studyroom.common.error`)
 
@@ -1141,6 +1145,138 @@ Spring Security rejects requests in its filter chain, before any controller runs
 - **Put administrative endpoints under `/api/v1/admin/**`,** which requires `ADMIN`. Guard
   administrative services with `@PreAuthorize("hasRole('ADMIN')")` as well.
 
+### 11.7 Room browsing API (Step 9)
+
+Three read-only endpoints in the `room` module, for every signed-in user: `RoomController` →
+`RoomBrowsingService` (`@Transactional(readOnly = true)`) → `RoomRepository` and `SeatRepository`.
+
+| Endpoint | Returns | Queries |
+|---|---|---|
+| `GET /api/v1/rooms` | `PageResponse<RoomSummaryResponse>`: one page of active rooms | At most 4 |
+| `GET /api/v1/rooms/{id}` | `RoomDetailsResponse`: an active room with `totalSeats` and `activeSeats` | 2 |
+| `GET /api/v1/rooms/{id}/seats` | `List<SeatResponse>`: the room's active seats | 1, or 2 when there are none |
+
+Every request also reads the caller's account once, for authorization (§10.6).
+
+**Visibility.** Only active rooms exist here, for students and administrators alike. An inactive
+room is never listed, and `/{id}` and `/{id}/seats` answer 404 `RESOURCE_NOT_FOUND` for it, exactly
+as for an unknown id, so the response doesn't reveal that it exists. Retired seats are never listed
+and never counted in `activeSeats`. Administrators will see everything through the admin API
+(Step 10).
+
+**Filters.** All are optional and combined with AND. Each is a JPA Criteria predicate
+(`RoomSpecifications`), so PostgreSQL does the filtering:
+
+| Parameter | Semantics | SQL |
+|---|---|---|
+| (always) | Active rooms only | `r.active` |
+| `floor` | The exact floor; -32768 to 32767, the range of the `SMALLINT` column | `r.floor = ?` |
+| `type` | `QUIET`, `GROUP` or `COMPUTER` | `r.room_type = ?` |
+| `amenity` | The room has the amenity. Repeated, or comma-separated, the room has all of them. | `EXISTS (SELECT ... FROM room_amenity a WHERE a.room_id = r.id AND a.amenity = ?)`, one per amenity |
+| `minSeats` | At least this many active seats. A count of seats in service, not of seats free at some time (availability, Phase 2). 0 means no minimum. | `(SELECT count(...) FROM seat s WHERE s.room_id = r.id AND s.active) >= ?` |
+
+**No duplicates, exact totals.** Amenities and seats are checked in correlated subqueries, never
+joined into the outer query. Each room is therefore one row of the result however many amenities
+or seats it has: no room appears twice on a page, and the `COUNT` behind `totalElements` counts
+rooms. A join would need `DISTINCT`, and would complicate both the count and the ordering.
+
+**Pagination.** `page` (from 0, at most 10,000) and `size` (1 to 50, default 10) become a
+`PageRequest`. Spring Data renders it as `OFFSET ? ROWS FETCH FIRST ? ROWS ONLY`, and runs the
+`COUNT` with the same predicates unless the page itself shows the total: a first page that isn't
+full, or a later page that's only partly filled. A page past the last one is empty but keeps the
+totals. The page cap keeps `OFFSET` small enough, at most 500,000 rows skipped, and well inside
+`int`.
+
+**Sorting.** `sort` is one of `name`, `code`, `floor` or `type`, optionally followed by `,asc` (the
+default) or `,desc`; the default is `code`.
+
+- **Allow-list, twice.** The controller validates the value against a fixed pattern, so anything
+  else is a 400 before any query runs. `RoomSort` then maps it to a `Field` constant naming an
+  entity attribute. Client text never becomes part of a query; Spring Data builds the
+  `ORDER BY` from those attribute names, which it resolves against the entity.
+- **Total order.** Every sort ends with `id` ascending, so pages are stable even on fields with many
+  ties, such as `floor` and `type`.
+- **Text order.** `type` sorts by the type's name, alphabetically. Names sort by code point, as the
+  database's `C.UTF-8` collation compares them, so upper-case letters come before lower-case ones.
+
+**Validation.** It happens before the service is called, and reuses §11.1 unchanged. A value of
+the wrong type is 400 `INVALID_PARAMETER`, naming the expected type or values; for a list parameter
+such as `amenity`, the element's (Step 9 taught the handler that). A value out of range, or an
+unsupported sort, is 400 `VALIDATION_FAILED`, with every invalid parameter in `fieldErrors`. Unknown
+parameters are ignored, and no response echoes a rejected value.
+
+**The queries a page of rooms runs** (as Hibernate 7.4 renders them, column lists shortened):
+
+```sql
+-- 1. The page: filters, sort and paging in one statement
+select r1_0.id, ..., r1_0.version from room r1_0
+where r1_0.active and r1_0.floor=? and r1_0.room_type=?
+  and exists(select a1_0.amenity from room_amenity a1_0 where a1_0.amenity=? and r1_0.id=a1_0.room_id)
+  and (select count(s1_0.id) from seat s1_0 where s1_0.room_id=r1_0.id and s1_0.active)>=?
+order by r1_0.name desc, r1_0.id offset ? rows fetch first ? rows only
+-- 2. The total, only when the page can't show it: the same WHERE, no ORDER BY
+select count(r1_0.id) from room r1_0 where r1_0.active and ...
+-- 3. and 4. The amenities and active-seat counts of exactly this page's rooms
+select r1_0.id, a1_0.amenity from room r1_0 join room_amenity a1_0 on r1_0.id=a1_0.room_id where r1_0.id in (?,?,?)
+select s1_0.room_id, count(*) from seat s1_0 where s1_0.room_id in (?,?,?) and s1_0.active=true group by s1_0.room_id
+```
+
+**No N+1.** The number of statements doesn't depend on the number of rooms, amenities or seats.
+
+- **Amenities are loaded per page, not per room.** `Room.amenities` is a lazy element collection,
+  so touching it room by room would cost one query each. The search never touches it. It loads the
+  amenities of the whole page in one `IN` query, and the active-seat counts in one grouped query.
+  An empty page needs neither.
+- **No collection fetch join with pagination.** Fetching the amenities in the page query would make
+  the rows per room vary, so the database couldn't page rooms correctly.
+  - Hibernate 7.4 pages most such queries in SQL itself: it pages the rooms in a derived table, then
+    joins the collection.
+  - When it can't, for example when the `ORDER BY` uses the fetched collection, it pages in memory
+    after loading every matching row, with only a warning (HHH90003004).
+  - `hibernate.query.fail_on_pagination_over_collection_fetch=true` (`application.yml`) turns that
+    case into an error.
+- **Details** fetch-join the amenities. That's safe there, because the query isn't paginated and
+  returns at most one room. Both seat counts come from one aggregate:
+  `count(*), count(case when s.active then 1 end)`.
+- **Seats** are one query, joined with `room` so that the room's own `active` flag is checked in the
+  same statement. Only an empty result costs a second query, which tells an active room without
+  active seats (`[]`) from a missing or inactive one (404).
+
+**Indexes.** None added; the existing ones serve these queries (§6.2).
+
+- The amenity `EXISTS` is a lookup in `room_amenity_pkey (room_id, amenity)`.
+- The seat-count subquery and the batch count use the `room_id` leading column of
+  `seat_active_room_idx (room_id) WHERE active` or of `seat_room_label_unique`.
+- The room table holds one row per physical room, which PostgreSQL scans faster than it could use
+  an index for `floor`, `room_type` or `active`. Revisit with `EXPLAIN` if that ever changes. No
+  performance figures are claimed; they come with the Phase 3 benchmarks.
+
+**Representation.** Records built field by field from the entities, so `version`, the audit
+timestamps and future internal fields never reach a client.
+
+- `RoomSummaryResponse`: `id`, `code`, `name`, `floor`, `roomType`, `openingHours` (`opensAt`,
+  `closesAt`, as ISO-8601 local times `HH:mm:ss`), `amenities` (always in the enum's order) and
+  `activeSeats`.
+- `RoomDetailsResponse`: the same, plus `description` (`null` when empty) and `totalSeats`.
+- `SeatResponse`: `id`, `label`, `hasPowerOutlet`, `nearWindow`, `active` (always `true` in seat
+  browsing). Seats are listed in natural label order (`SeatLabels`): digit runs compare by value, so
+  `A2` precedes `A10`, which the database's text order would reverse. Sorting a room's seats in Java
+  is fine, because the list isn't paginated.
+
+**OpenAPI.** springdoc documents the parameters from the same annotations that validate them
+(limits, defaults, allowed values, the sort pattern). It also documents the success schemas, and
+400, 401 and 404 responses as `application/problem+json` with a `Problem` schema, defined once in
+`OpenApiConfig`. `ApplicationSmokeIT` checks the generated document.
+
+**Tests.**
+
+| Test | Covers |
+|---|---|
+| `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest` | Units |
+| `RoomControllerTest` | Web slice with the real security configuration: binding, defaults, every rejection before the service is called, JSON, 404 and 405 |
+| `RoomBrowsingIT` | Real HTTP and PostgreSQL on a fixture built for the edge cases (`TestRooms`): an inactive room that matches many filters, retired seats, an active room without active seats, two rooms with the same name, a room with three amenities, labels up to `A12`. Every filter, page, total and sort; details; seats; access. |
+| `RoomQueriesIT` | The SQL itself, recorded by a test-only Hibernate `StatementInspector` (`SqlStatementRecorder`): statement counts and shapes, the same statements for 1 room or 7, no joins in the page query, and the in-memory pagination guard |
+
 ## 12. Time handling
 
 - Instants are stored as `timestamptz` (UTC) and handled as `Instant` in Java.
@@ -1161,6 +1297,7 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | Database role | Testcontainers + Flyway API, no Spring | Failsafe (`*IT`) | `DatabaseRoleIT`: the role script, and all migrations run as the non-superuser role **(implemented)** |
 | Security over real HTTP | `@SpringBootTest(RANDOM_PORT)` + Testcontainers; fixture accounts (`TestUsers`), changed with plain SQL behind their tokens' back; hand-built tokens (`TestJwts`); test-only probes (`SecurityProbes`) | Failsafe (`*IT`) | `AuthenticationIT`: login, token claims, `/users/me`, indistinguishable rejections, nothing secret logged. `SecurityRulesIT`: public and protected paths, invalid tokens, roles, method security, actuator, docs and discovery exposure, no sessions. `DatabaseBackedAuthorizationIT`: disabled, re-enabled, deleted, demoted and promoted accounts with tokens issued before the change. `DatabaseOutageIT`: the database stopped mid-test. `RegistrationIT`: register, then log in, then `/users/me`; duplicates, including 12 concurrent registrations of one email; rejected input and roles; nothing secret leaked. **(implemented)** |
 | Demo data | `ApplicationContextRunner` with stand-in beans; `@SpringBootTest(RANDOM_PORT)` + Testcontainers | Surefire (`*Test`), Failsafe (`*IT`) | `DemoCatalogTest`: the dataset. `DemoDataSeederGateTest`: the profile-and-setting gate and the password checks. `DemoDataSeederIT`: seeding real PostgreSQL, the seeded accounts logging in, repeated and concurrent runs, partial and conflicting data, the administrator address never promoted **(implemented)** |
+| Room browsing | Unit tests; a `@WebMvcTest` slice with the real security configuration; `@SpringBootTest(RANDOM_PORT)` + Testcontainers with a fixture of rooms (`TestRooms`) and a SQL recorder (`SqlStatementRecorder`, a Hibernate `StatementInspector`) | Surefire (`*Test`), Failsafe (`*IT`) | `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest`. `RoomControllerTest`: parameters, rejections, JSON. `RoomBrowsingIT`: filters, pages, sorts, details, seats and access over HTTP. `RoomQueriesIT`: the SQL, statement counts, no N+1 (§11.7) **(implemented)** |
 | Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Already applied to registration (12 at once) and demo seeding (3 seeders at once) **(implemented)**; bookings in Phase 2. |
 | Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, OpenAPI document with its Bearer scheme and the public registration, Swagger UI, protected actuator paths **(implemented)** |
 
@@ -1195,6 +1332,12 @@ Spring Security rejects requests in its filter chain, before any controller runs
 - **So does the demo-data test.** `DemoDataSeederIT` commits what it seeds. Its unique property
   (`app.demo.seed-enabled=true`) gives it its own context and container, and each test removes the
   demo rows first, so every test starts from the same state.
+- **And the room browsing tests.** `RoomBrowsingIT` and `RoomQueriesIT` import `TestRooms` and the
+  SQL recorder, which no other class does, so they share a context and container of their own.
+  `TestRooms.reset()` replaces every room with the same committed fixture before each test.
+- **Query counts are measured, not assumed.** `SqlStatementRecorder` records, per thread, the SQL
+  Hibernate sends. Tests that call a service on the test thread see exactly its statements, so a
+  lazy-loading regression (N+1) or a filter moved into Java fails the build.
 
 ## 14. Repository layout
 
@@ -1254,7 +1397,7 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | 6.1 | Security hardening: authorization from the database on every request; the superuser password kept out of the backend | Done |
 | 7 | Student registration | Done |
 | 8 | Demo data for the development profile: an opt-in, idempotent seeder | Done |
-| 9 | Room browsing API | Planned |
+| 9 | Room browsing API: search with filters, pagination and sorting; room details; seats | Done |
 | 10 | Admin room and seat management | Planned |
 | 11 | API docs polish, README, GitHub Actions CI | Planned |
 
@@ -1294,4 +1437,9 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | Unmapped integrity violations return a generic 400 or 409, which is less helpful to clients | Each one is logged at WARN with its SQLSTATE and constraint, so a specific code or input validation can be added |
 | Time-zone conversions can silently shift local times (`LocalTime` opening hours) | No `hibernate.jdbc.time_zone`; test JVMs run outside UTC; a regression test checks that hours are stored as wall-clock times |
 | Spring Data derives query paths from getters, so a convenience getter such as `Seat.getRoomId()` can hijack a method name | Explicit traversal (`findByRoom_Id…`); the repository tests run every query against PostgreSQL |
-| Seat labels sort as text (`A10` before `A2`) | Fine for the schema. The browsing API (Step 9) decides on display order, for example natural sorting. |
+| Seat labels sort as text (`A10` before `A2`) | Resolved in Step 9: the API lists seats in natural label order (`SeatLabels`), in Java, because a room's seat list isn't paginated. A paginated seat list would need the order in SQL, for example an ICU collation with numeric ordering. |
+| `OFFSET` pagination gets slower the deeper the page, and rows inserted or deleted between two requests shift the pages | Bounded: at most 50 rooms per page and page 10,000, and a library has tens or hundreds of rooms. Keyset (seek) pagination on the sort key and id would be the remedy for large, fast-changing lists. |
+| A page and its total come from separate statements, so under concurrent changes they can disagree for a moment (READ COMMITTED gives each statement its own snapshot) | Harmless for browsing: the next request is consistent again. A `REPEATABLE READ` transaction would make them agree, at a cost not worth paying here. |
+| Room names sort by code point (`C.UTF-8` collation), not by language rules: upper-case letters before lower-case, accented letters after `z` | Deterministic on every machine, which tests rely on. Language-aware ordering would need an ICU collation for the column, which a migration can add if names in other languages need it. |
+| Hibernate pages a collection fetch join in memory when it can't do it in SQL, warning only | `hibernate.query.fail_on_pagination_over_collection_fetch=true` makes it an error, and `RoomQueriesIT` checks the setting with a query Hibernate can't page in SQL. The browsing queries never fetch a collection in a paginated query. |
+| The OpenAPI document shows a `currentUser` query parameter for `GET /api/v1/users/me`, which springdoc mistakes the `CurrentUser` argument for (since Step 6) | Doesn't affect the API itself. Planned for the API docs polish (Step 11): hide that parameter type from springdoc. |

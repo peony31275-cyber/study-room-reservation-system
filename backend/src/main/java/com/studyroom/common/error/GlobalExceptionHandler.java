@@ -16,6 +16,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.TypeMismatchException;
 import org.springframework.context.i18n.LocaleContextHolder;
+import org.springframework.core.ResolvableType;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpHeaders;
@@ -34,6 +35,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
@@ -176,7 +178,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     @Override
     protected ResponseEntity<Object> handleTypeMismatch(
             TypeMismatchException exception, HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-        String detail = "Parameter '" + exception.getPropertyName() + "' must be " + describe(exception.getRequiredType()) + ".";
+        String detail = "Parameter '" + exception.getPropertyName() + "' must be " + describe(valueType(exception)) + ".";
         ProblemDetail problem = problems.create(ErrorCode.INVALID_PARAMETER, status, detail, path(request));
         return handleExceptionInternal(exception, problem, headers, status, request);
     }
@@ -236,6 +238,24 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             }
         }
         return false;
+    }
+
+    /**
+     * The type each value of the parameter must have. For a parameter that takes several values,
+     * such as {@code List<Amenity> amenity}, that's the element type, not the collection's.
+     */
+    private static Class<?> valueType(TypeMismatchException exception) {
+        if (exception instanceof MethodArgumentTypeMismatchException mismatch) {
+            ResolvableType parameterType = ResolvableType.forMethodParameter(mismatch.getParameter());
+            ResolvableType elementType = parameterType.isArray()
+                    ? parameterType.getComponentType()
+                    : parameterType.asCollection().getGeneric(0);
+            Class<?> element = elementType.resolve();
+            if (element != null) {
+                return element;
+            }
+        }
+        return exception.getRequiredType();
     }
 
     /** A client-friendly description of the type a parameter must have. */

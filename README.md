@@ -9,12 +9,12 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–8 (with the Step 6.1 security
+> **Status: early development (Phase 1, foundation).** Steps 1–9 (with the Step 6.1 security
 > hardening) are complete: the project skeleton, the local PostgreSQL database, the persistence
 > layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling,
 > stateless JWT security (login, `/users/me`, role-based access checked against the database on
-> every request), student registration, and development demo data. Items marked *planned* below
-> don't exist yet. See the [roadmap](#roadmap).
+> every request), student registration, development demo data, and the room browsing API. Items
+> marked *planned* below don't exist yet. See the [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -125,6 +125,9 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 | `POST /api/v1/auth/register` | Creates a student account (see [Security](#security)). Public. |
 | `POST /api/v1/auth/login` | Exchanges an email and password for an access token (see [Security](#security)) |
 | `GET /api/v1/users/me` | The caller's own account. Needs a token. |
+| `GET /api/v1/rooms` | Searches the active rooms: filters, pages, sorting (see [Browsing rooms](#browsing-rooms)). Needs a token. |
+| `GET /api/v1/rooms/{id}` | One active room, with its seat counts. Needs a token. |
+| `GET /api/v1/rooms/{id}/seats` | The active seats of an active room. Needs a token. |
 | `GET /.well-known/oauth-protected-resource` | OAuth 2.0 protected-resource metadata (RFC 9728), served by Spring Security. Public by design. |
 
 The API docs are off by default, and in that case their paths don't exist. A demo deployment can
@@ -278,7 +281,11 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `BearerTokenAuthenticationTest` | The real filter chain with a mocked account lookup: one lookup per request and none for anonymous or invalid tokens; disabled and deleted accounts get identical 401s; a failed lookup is a 500 problem |
 | `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
 | `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
-| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme and the public registration (201, three fields), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
+| `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme, the public registration (201, three fields) and the room endpoints (parameters with their limits, responses, problem schema), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
+| `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest` | The sort allow-list (pattern and parser agree; id breaks ties), natural label order (a total order, no overflow), search criteria, the page DTO |
+| `RoomControllerTest` | The room endpoints' HTTP contract with the real security configuration: defaults, every parameter bound, every rejection (range, type, sort, injection attempts) before the service is called, the JSON of each response, 404 and 405 |
+| `RoomBrowsingIT` | Room browsing over real HTTP and PostgreSQL: every filter alone and combined, inactive rooms and retired seats left out, pages and totals, all eight sort orders with ties, details and seat counts, seats that never leak across rooms, 404 for inactive rooms, 401 for anonymous and disabled accounts, students and administrators alike |
+| `RoomQueriesIT` | The SQL Hibernate sends, recorded: filters, sort and paging in the database, a fixed number of statements whatever the page size (no N+1), no joins that could duplicate rooms, and in-memory pagination switched off |
 | `DemoCatalogTest` | The demo dataset itself: 10 rooms and 120 seats in the specified distribution, three floors, values that fit the schema's constraints, amenities, seat labels, power outlets and window seats, eleven accounts at reserved `.test` addresses, and no password anywhere |
 | `DemoDataSeederGateTest` | Spring's own condition evaluation: the seeder exists only with the `dev` profile and `app.demo.seed-enabled=true` together, never with either alone or in another profile. A missing or rule-breaking demo password stops the startup without being quoted. |
 | `DemoDataSeederIT` | Seeding real PostgreSQL: exact counts, types, floors, seats and amenities read back through the JPA mappings; distinct BCrypt hashes; every demo account logs in, and only the administrator gets admin access. Seeding again changes nothing, not even ids or timestamps; later changes and unrelated accounts survive; partial data is completed; a taken room code or demo email is left alone and reported, never promoted; three seeders at once create every record exactly once; no password or hash in the log. |
@@ -690,7 +697,7 @@ access.
 | Swagger UI and `/v3/api-docs` | Public in the `dev` profile only. Off, and absent, elsewhere. |
 | `GET /.well-known/oauth-protected-resource` | Public: RFC 9728 metadata (base URL, token in the header only), served by Spring Security |
 | `/api/v1/admin/**`, and every actuator endpoint besides health | `ADMIN` only |
-| Everything else, including `GET /api/v1/users/me` and unknown paths | Any valid token |
+| Everything else, including `GET /api/v1/users/me`, the room browsing endpoints `GET /api/v1/rooms/**` and unknown paths | Any valid token |
 
 The account's current role maps to Spring Security authority `ROLE_STUDENT` or `ROLE_ADMIN`, and
 `@PreAuthorize` method security is enabled for administrative services.
@@ -744,6 +751,128 @@ RFC 6750 `WWW-Authenticate` challenge:
   - Login and registration have no rate limiting yet; it comes with Redis in Phase 3. Every login,
     and every valid registration, costs one BCrypt computation.
 
+## Browsing rooms
+
+Every signed-in user, student or administrator, can browse the active rooms and their seats. The
+three endpoints are read-only and need an access token; without one they answer 401 like any
+other protected path.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/v1/rooms` | One page of active rooms, filtered and sorted |
+| `GET /api/v1/rooms/{id}` | One active room, with its seat counts |
+| `GET /api/v1/rooms/{id}/seats` | The active seats of an active room |
+
+**Trying it** (Windows PowerShell, backend running, signed in as in
+[Logging in as a demo account](#demo-data-development-only), so `$login` holds the token):
+
+```powershell
+$auth = @{ Authorization = "Bearer $($login.accessToken)" }
+$api = "http://localhost:8080/api/v1/rooms"
+
+# Group rooms on floor 2 with a whiteboard and at least 5 seats
+(Invoke-RestMethod "${api}?floor=2&type=GROUP&amenity=WHITEBOARD&minSeats=5" -Headers $auth).content | Format-Table code, name, floor, activeSeats, amenities
+
+# Every active room, 5 per page, largest floor first
+Invoke-RestMethod "${api}?page=0&size=5&sort=floor,desc" -Headers $auth | ConvertTo-Json -Depth 4
+
+# One room and its seats, found by code
+$g04 = (Invoke-RestMethod "${api}?size=50" -Headers $auth).content | Where-Object code -eq 'G04'
+Invoke-RestMethod "$api/$($g04.id)" -Headers $auth
+Invoke-RestMethod "$api/$($g04.id)/seats" -Headers $auth | Format-Table
+```
+
+**Search parameters.** All are optional, and those given must all hold (logical AND).
+
+| Parameter | Meaning | Accepted values |
+|---|---|---|
+| `floor` | The exact floor | An integer, -32768 to 32767 |
+| `type` | The room type | `QUIET`, `GROUP`, `COMPUTER` (upper case) |
+| `amenity` | An amenity the room must have. Repeat it to require several, all of them: `amenity=WHITEBOARD&amenity=PROJECTOR`. A comma-separated list in one parameter works too. | `WHITEBOARD`, `PROJECTOR`, `DISPLAY_SCREEN`, `MONITOR` |
+| `minSeats` | The minimum number of **active** seats: the room's capacity | 0 or more |
+| `page` | The page number, from 0 | 0 (the default) to 10000 |
+| `size` | Rooms per page | 1 to 50; 10 by default |
+| `sort` | `name`, `code`, `floor` or `type`, optionally followed by `,asc` (the default) or `,desc` | `code` by default; for example `floor,desc` |
+
+- **Only active rooms, whatever the filters and whoever asks.** Administrators see no more than
+  students here; managing rooms comes with the admin API (Step 10). An active room whose seats are
+  all retired is listed, with `activeSeats: 0`.
+- **`minSeats` counts seats in service, not free seats.** Whether a seat is free at a given time is
+  availability, which comes with reservations (Phase 2).
+- **A room appears once** however many amenities it has, and the totals count rooms, never rows.
+- **Ties are broken by id**, ascending, so the order is total: paging through the results never
+  repeats or skips a room. `type` sorts by name (`COMPUTER`, `GROUP`, `QUIET`). Names sort by Unicode
+  code point, as the database's `C.UTF-8` collation does: upper-case letters before lower-case.
+- **A page past the last one** is empty but still carries the totals.
+- **Unknown parameters are ignored.**
+- **Invalid values are rejected before any query runs,** with a 400 problem. A value of the wrong
+  type gets `INVALID_PARAMETER`: `floor=two`, `type=quiet`, `amenity=SAUNA`. A value out of range or
+  an unsupported sort gets `VALIDATION_FAILED`, with every invalid parameter in `fieldErrors`:
+  `size=51`, `page=-1`, `sort=price`. No response echoes the rejected value.
+
+**A page of rooms** (the demo data):
+
+```json
+{
+  "content": [
+    { "id": 7, "code": "G03", "name": "Birch Project Room", "floor": 2, "roomType": "GROUP",
+      "openingHours": { "opensAt": "08:00:00", "closesAt": "22:00:00" },
+      "amenities": ["WHITEBOARD", "PROJECTOR"], "activeSeats": 8 },
+    { "id": 8, "code": "G04", "name": "Willow Seminar Room", "floor": 2, "roomType": "GROUP",
+      "openingHours": { "opensAt": "09:00:00", "closesAt": "21:00:00" },
+      "amenities": ["WHITEBOARD", "PROJECTOR", "DISPLAY_SCREEN"], "activeSeats": 8 }
+  ],
+  "page": 0,
+  "size": 10,
+  "totalElements": 2,
+  "totalPages": 1
+}
+```
+
+**A room** has the same fields plus `description` (`null` when there's none) and two seat counts,
+both counted by the database on every request (no capacity is stored):
+
+```json
+{ "id": 8, "code": "G04", "name": "Willow Seminar Room", "floor": 2, "roomType": "GROUP",
+  "description": "A seminar table for eight with a projector, a wall screen and a whiteboard.",
+  "openingHours": { "opensAt": "09:00:00", "closesAt": "21:00:00" },
+  "amenities": ["WHITEBOARD", "PROJECTOR", "DISPLAY_SCREEN"], "totalSeats": 8, "activeSeats": 8 }
+```
+
+- `totalSeats` counts every seat, retired ones included; `activeSeats` only those in service.
+- Opening hours are local wall-clock times (`HH:mm:ss`) and never cross midnight. Amenities are
+  always listed in the same order.
+- An unknown room and an inactive one get the same 404 `RESOURCE_NOT_FOUND` ("Room 42 was not
+  found."), on both `/{id}` and `/{id}/seats`, so the answer doesn't reveal that an inactive room
+  exists. An id that isn't an integer gets 400 `INVALID_PARAMETER`.
+
+**A room's seats** are its active seats only, ordered by label as people read them (`A2` before
+`A10`, `PC09` before `PC10`). An active room without active seats gets an empty list. `active` is
+always `true` here:
+
+```json
+[
+  { "id": 85, "label": "A1", "hasPowerOutlet": true, "nearWindow": false, "active": true },
+  { "id": 86, "label": "A2", "hasPowerOutlet": true, "nearWindow": false, "active": true }
+]
+```
+
+**How the database is queried** (details in
+[docs/architecture.md §11.7](docs/architecture.md#117-room-browsing-api-step-9)):
+
+- **PostgreSQL filters, sorts, counts and pages.** The filters are JPA Criteria specifications, so a
+  search is one SQL statement with the filters in `WHERE`, `ORDER BY <field>, id`, and
+  `OFFSET ... FETCH FIRST ... ROWS ONLY`. Nothing is filtered or paged in Java.
+- **No duplicates.** The amenity filter is an `EXISTS` subquery and `minSeats` a correlated `count`,
+  never a join, so each room is one row and the `COUNT` behind `totalElements` is exact.
+- **A fixed number of queries, whatever the page size (no N+1).** A page costs at most four: the
+  rooms, the total (skipped when the page itself shows it), then the amenities and the active-seat
+  counts of that page's rooms, one query each. A room's details cost two queries, and its seats
+  one. Every request also reads the caller's account once, for authorization.
+- **No new index.** The existing primary key of `room_amenity` and the partial index of active seats
+  serve the subqueries. The room table holds one row per physical room, small enough for
+  PostgreSQL to scan.
+
 ## Project layout
 
 ```text
@@ -753,11 +882,11 @@ RFC 6750 `WWW-Authenticate` challenge:
 │       ├── main/java/com/studyroom/
 │       │   ├── auth/            login and student registration, password rules
 │       │   ├── user/            accounts: User entity, Role, UserService, GET /users/me
-│       │   ├── room/            Room, Seat, RoomType, Amenity, RoomRepository, SeatRepository
+│       │   ├── room/            Room, Seat, RoomType, Amenity and their repositories; room browsing API
 │       │   ├── reservation/     reservations and their lifecycle (planned)
 │       │   ├── availability/    availability queries and caching (planned)
 │       │   ├── security/        Spring Security: JWT issuing and validation, access rules, CurrentUser
-│       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class)
+│       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class), web/ (page DTO)
 │       │   ├── config/          clock, JPA auditing, OpenAPI
 │       │   └── demo/            development demo data: the dataset and its opt-in seeder (dev profile only)
 │       ├── main/resources/
@@ -810,7 +939,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
     superuser password kept out of the backend)
   - [x] Step 7: student registration
   - [x] Step 8: development demo data (10 rooms, 120 seats, 1 administrator, 10 students)
-  - [ ] Step 9: room browsing API
+  - [x] Step 9: room browsing API (search with filters, pagination and sorting; room details; seats)
   - [ ] Step 10: admin room and seat management
   - [ ] Step 11: API docs polish and GitHub Actions CI
 - [ ] **Phase 2, reservations:** booking workflows, exclusion constraints, concurrency tests

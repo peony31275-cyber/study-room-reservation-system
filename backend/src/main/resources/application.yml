@@ -22,6 +22,12 @@ spring:
     # No hibernate.jdbc.time_zone on purpose either: Instant fields are already stored as UTC
     # instants (timestamptz), and that setting would shift LocalTime values such as room opening
     # hours by the JVM's UTC offset.
+    properties:
+      # A paginated query that fetch-joins a collection: Hibernate 7 pages most of them in SQL, but
+      # where it can't (for example when the ORDER BY uses the fetched collection), it loads every
+      # matching row and pages in memory, with only a warning (HHH90003004). Fail instead, so such
+      # a query can't slip through unnoticed. RoomQueriesIT checks it.
+      hibernate.query.fail_on_pagination_over_collection_fetch: true
 
   flyway:
     enabled: true

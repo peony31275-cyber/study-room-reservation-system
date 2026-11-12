@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
+import com.studyroom.room.Amenity;
 import com.studyroom.room.Room;
 import com.studyroom.support.TestClockConfiguration;
 import jakarta.servlet.ServletException;
@@ -140,6 +141,26 @@ class GlobalExceptionHandlerTest {
                 "/test/errors/pages");
         assertThat(json.read("$.detail", String.class)).isEqualTo("Parameter 'page' must be an integer.");
         assertThat(body(response)).doesNotContain("NumberFormatException", "java.lang", "abc");
+    }
+
+    @Test
+    void aListParameterWithAnInvalidValueNamesTheValuesItAccepts() throws Exception {
+        MockHttpServletResponse response = get("/test/errors/amenities?amenity=WHITEBOARD&amenity=SAUNA");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.INVALID_PARAMETER,
+                "/test/errors/amenities");
+        assertThat(json.read("$.detail", String.class))
+                .isEqualTo("Parameter 'amenity' must be one of WHITEBOARD, PROJECTOR, DISPLAY_SCREEN, MONITOR.");
+        assertThat(body(response)).doesNotContain("SAUNA", "List", "java.");
+    }
+
+    @Test
+    void anArrayParameterWithAnInvalidValueNamesTheElementType() throws Exception {
+        MockHttpServletResponse response = get("/test/errors/ids?id=1&id=x");
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.INVALID_PARAMETER,
+                "/test/errors/ids");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Parameter 'id' must be an integer.");
     }
 
     @Test
@@ -341,6 +362,16 @@ class GlobalExceptionHandlerTest {
         @GetMapping("/sizes")
         String size(@RequestParam @Min(1) @Max(100) int size) {
             return "size " + size;
+        }
+
+        @GetMapping("/amenities")
+        String amenities(@RequestParam List<Amenity> amenity) {
+            return "amenities " + amenity;
+        }
+
+        @GetMapping("/ids")
+        String ids(@RequestParam long[] id) {
+            return "ids " + id.length;
         }
 
         @GetMapping("/rooms/{id}")
