@@ -1,4 +1,4 @@
-package com.studyroom.room;
+package com.studyroom.support;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -18,42 +18,47 @@ import org.springframework.http.MediaType;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Real HTTP calls to the application under test, for the room module's integration tests: a JSON
- * body or none, a Bearer token or none, and the reply with its status, headers and body.
+ * Real HTTP calls to the application under test, for integration tests: a JSON body or none, a
+ * Bearer token or none, and the reply with its status, headers and body. Safe to share between
+ * threads, so concurrency tests send their requests through one client.
  */
-final class ApiClient {
+public final class ApiClient {
 
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private final HttpClient http = HttpClient.newHttpClient();
     private final String baseUrl;
 
-    ApiClient(int port) {
+    public ApiClient(int port) {
         this.baseUrl = "http://localhost:" + port;
     }
 
     /** A real access token for a committed fixture account, as the login would issue it. */
-    static String tokenFor(TokenService tokens, TestUser user) {
+    public static String tokenFor(TokenService tokens, TestUser user) {
         return tokens.issue(user.id(), user.role()).value();
     }
 
-    Reply get(String path, String token) {
+    public Reply get(String path, String token) {
         return send("GET", path, token, null);
     }
 
-    Reply post(String path, String token, Object body) {
+    public Reply post(String path, String token, Object body) {
         return send("POST", path, token, body);
     }
 
-    Reply patch(String path, String token, Object body) {
+    public Reply patch(String path, String token, Object body) {
         return send("PATCH", path, token, body);
+    }
+
+    public Reply delete(String path, String token) {
+        return send("DELETE", path, token, null);
     }
 
     /**
      * @param token {@code null} for an anonymous request
      * @param body  {@code null} for none; a {@code String} is sent as it is, anything else as JSON
      */
-    Reply send(String method, String path, String token, Object body) {
+    public Reply send(String method, String path, String token, Object body) {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl + path));
         if (token != null) {
             request.header("Authorization", "Bearer " + token);
@@ -77,16 +82,16 @@ final class ApiClient {
     }
 
     /** A reply. {@code request} names the request it answers, for assertion messages. */
-    record Reply(String request, int status, String body, HttpHeaders headers) {
+    public record Reply(String request, int status, String body, HttpHeaders headers) {
 
         /** Asserts the status, and returns the JSON body. */
-        DocumentContext expect(int expectedStatus) {
+        public DocumentContext expect(int expectedStatus) {
             assertThat(status).as("%s: %s", request, body).isEqualTo(expectedStatus);
             return JsonPath.parse(body);
         }
 
         /** Asserts the whole JSON body is a problem document with this status and code, and returns it. */
-        DocumentContext problem(int expectedStatus, String code) {
+        public DocumentContext problem(int expectedStatus, String code) {
             DocumentContext json = expect(expectedStatus);
             assertThat(headers.firstValue("Content-Type")).hasValueSatisfying(type ->
                     assertThat(MediaType.parseMediaType(type).equalsTypeAndSubtype(MediaType.APPLICATION_PROBLEM_JSON))
@@ -96,8 +101,17 @@ final class ApiClient {
             return json;
         }
 
+        /** The {@code code} of a problem document, or {@code null} for any other body. */
+        public String code() {
+            try {
+                return JsonPath.parse(body).read("$.code", String.class);
+            } catch (RuntimeException notAProblem) {
+                return null;
+            }
+        }
+
         /** The JSON body as an object. */
-        Map<String, Object> object() {
+        public Map<String, Object> object() {
             return JsonPath.parse(body).read("$");
         }
     }

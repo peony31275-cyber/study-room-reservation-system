@@ -105,6 +105,30 @@ springdoc:
     tags-sorter: alpha
 
 studyroom:
+  # The booking rules (com.studyroom.reservation.BookingPolicy), checked at startup. None of them is
+  # in the database schema, so they change without a migration; whether a seat is free is never a
+  # setting: PostgreSQL's exclusion constraints decide it.
+  booking:
+    # The library's time zone. Opening hours and the slot grid are wall-clock times in it, and the
+    # horizon counts its calendar days, across daylight-saving changes. Instants are stored in UTC.
+    time-zone: America/Los_Angeles
+    # Reservations start and end on this grid of local time: with 30m, at :00 or :30.
+    slot: 30m
+    # The longest reservation, in elapsed time.
+    max-duration: 4h
+    # How far ahead a reservation may start: the same local time, this many calendar days later.
+    horizon: 7d
+    # How many reservations that haven't ended (confirmed or checked in) a user may hold at once.
+    max-active-reservations: 3
+    # How long before its start a user can no longer cancel their reservation themselves.
+    cancellation-cutoff: 15m
+    # A booking that PostgreSQL aborted as a deadlock victim (40P01) or for a serialization failure
+    # (40001) is run again in a new transaction, at most max-attempts times in all, with jittered
+    # exponential backoff. Then the request gets 503, having changed nothing.
+    retry:
+      max-attempts: 3
+      initial-backoff: 50ms
+      max-backoff: 500ms
   security:
     jwt:
       issuer: study-room-reservation

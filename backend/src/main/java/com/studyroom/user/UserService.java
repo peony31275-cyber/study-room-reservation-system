@@ -1,14 +1,21 @@
 package com.studyroom.user;
 
 import com.studyroom.common.error.ResourceNotFoundException;
+import java.util.Collection;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
  * The user module's operations for other modules, which never use {@link UserRepository}
  * directly. Credentials are available only through {@link #findCredentials}, for authentication;
- * {@link #findAccountStatus} serves authorization, and {@link #registerStudent} creates accounts.
+ * {@link #findAccountStatus} serves authorization, {@link #lockAccount} bookings, and
+ * {@link #registerStudent} creates accounts.
  */
 @Service
 public class UserService {
@@ -41,6 +48,42 @@ public class UserService {
     @Transactional(readOnly = true)
     public Optional<AccountStatus> findAccountStatus(long userId) {
         return users.findStatusById(userId);
+    }
+
+    /**
+     * The account's current role and enabled flag, read under a row lock that the caller's
+     * transaction holds until it ends. A booking starts with it: it serializes the bookings of one
+     * account, so each one counts that account's reservations only after the previous one has
+     * committed, and it gives the final word on whether the account may still book, whatever the
+     * per-request lookup read moments earlier.
+     *
+     * <p>The lock is {@code FOR NO KEY UPDATE}. It conflicts with itself and with any update of the
+     * row, such as disabling the account, which therefore waits for the booking, or is waited for. It
+     * doesn't conflict with plain reads, the per-request lookup included, or with the
+     * {@code FOR KEY SHARE} locks that foreign-key checks take, so other accounts' bookings and
+     * reservations that refer to this account never wait for it.
+     *
+     * @return empty if no account has this id
+     * @throws org.springframework.transaction.IllegalTransactionStateException outside a transaction,
+     *         where the lock would be released at once
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<AccountStatus> lockAccount(long userId) {
+        return users.lockStatusById(userId)
+                .map(row -> new AccountStatus(row.getId(), Role.valueOf(row.getRole()), row.getEnabled()));
+    }
+
+    /**
+     * The id, name and email of each of these accounts, by id, in a single query however many
+     * there are; none for an id that has no account. For listings that show who an account is.
+     */
+    @Transactional(readOnly = true)
+    public Map<Long, UserSummary> findSummaries(Collection<Long> userIds) {
+        if (userIds.isEmpty()) {
+            return Map.of();
+        }
+        return users.findSummariesByIdIn(Set.copyOf(userIds)).stream()
+                .collect(Collectors.toMap(UserSummary::id, Function.identity()));
     }
 
     /**

@@ -16,6 +16,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -299,6 +301,30 @@ class GlobalExceptionHandlerTest {
                 .doesNotContain("duplicate key", "app_user_email_unique", "insert into", "alice@example.com");
     }
 
+    @Test
+    void aDeadlockNothingRetriedReturns503AndAsksTheClientToTryAgain() throws Exception {
+        MockHttpServletResponse response = get("/test/errors/lock-victim");
+
+        DocumentContext json = assertProblem(response, HttpStatus.SERVICE_UNAVAILABLE, ErrorCode.TEMPORARILY_UNAVAILABLE,
+                "/test/errors/lock-victim");
+        assertThat(json.read("$.detail", String.class))
+                .isEqualTo("The database was busy with conflicting requests, and nothing was changed. Try again in a moment.");
+        assertThat(response.getHeader(HttpHeaders.RETRY_AFTER)).isEqualTo("1");
+        assertThat(body(response)).doesNotContain("deadlock", "40P01", "insert into", "Process");
+    }
+
+    @Test
+    void exhaustedRetriesReturn503WithTheirRetryAfter() throws Exception {
+        MockHttpServletResponse response = get("/test/errors/retries-exhausted");
+
+        DocumentContext json = assertProblem(response, HttpStatus.SERVICE_UNAVAILABLE, ErrorCode.TEMPORARILY_UNAVAILABLE,
+                "/test/errors/retries-exhausted");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("Nothing was saved. Try again.");
+        // 1.5 seconds, rounded up to whole seconds.
+        assertThat(response.getHeader(HttpHeaders.RETRY_AFTER)).isEqualTo("2");
+        assertThat(body(response)).doesNotContain("40P01", "deadlock");
+    }
+
     // ---- Unexpected errors ----
 
     @Test
@@ -493,6 +519,19 @@ class GlobalExceptionHandlerTest {
                             + "DKey (email)=(alice@example.com) already exists.\0napp_user_email_unique\0"));
             throw new DataIntegrityViolationException(
                     "could not execute statement [insert into app_user (email) values (?)]", driverError);
+        }
+
+        @GetMapping("/lock-victim")
+        void lockVictim() {
+            PSQLException driverError = new PSQLException(new ServerErrorMessage(
+                    "SERROR\0C40P01\0Mdeadlock detected\0DProcess 4242 waits for ShareLock on transaction 777.\0"));
+            throw new CannotAcquireLockException("could not execute statement [insert into reservation (...)]", driverError);
+        }
+
+        @GetMapping("/retries-exhausted")
+        void retriesExhausted() {
+            throw new TemporarilyUnavailableException("Nothing was saved. Try again.", Duration.ofMillis(1500),
+                    new CannotAcquireLockException("deadlock detected (40P01)"));
         }
 
         @GetMapping("/unexpected")

@@ -45,6 +45,37 @@ interface RoomRepository extends JpaRepository<Room, Long>, JpaSpecificationExec
     /** Tells whether an active room has this id. */
     boolean existsByIdAndActiveTrue(long id);
 
+    /** The room with this id if it's active, without its amenities. */
+    Optional<Room> findByIdAndActiveTrue(long id);
+
+    /*
+     * The row locks below are native SQL, so each lock mode is exactly the one written here, whatever
+     * Hibernate's dialect would choose for a JPA lock mode. Each statement reads the row together with
+     * its lock: when another transaction is changing the row, it waits for that transaction, then reads
+     * the row as it was committed (and re-checks the WHERE clause against it).
+     */
+
+    /**
+     * The room of this seat, locked {@code FOR SHARE}, if the room is active; empty if the seat
+     * doesn't exist or its room is inactive. A booking's room lock (see
+     * {@link BookableSeats#lockForBooking}): shared by every booking in the room, and conflicting with
+     * a deactivation's {@link #lockForUpdate}.
+     */
+    @Query(value = """
+            SELECT * FROM room
+            WHERE id = (SELECT room_id FROM seat WHERE id = :seatId) AND active
+            FOR SHARE
+            """, nativeQuery = true)
+    Optional<Room> lockActiveRoomOfSeatForShare(long seatId);
+
+    /**
+     * The room with this id, active or not, locked {@code FOR NO KEY UPDATE}: the lock a
+     * deactivation takes before it looks for reservations. It waits for every booking in the room
+     * that holds its shared lock, and every later booking waits for it.
+     */
+    @Query(value = "SELECT * FROM room WHERE id = :id FOR NO KEY UPDATE", nativeQuery = true)
+    Optional<Room> lockForUpdate(long id);
+
     /**
      * The room with this id, active or not, with its amenities loaded by the same query: for
      * administrators, who see every room. A fetch join is safe for the same reasons as in

@@ -23,6 +23,7 @@ import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.core.ResolvableType;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -56,8 +57,11 @@ import tools.jackson.databind.exc.UnrecognizedPropertyException;
  * errors are logged at debug level only.
  *
  * <ul>
- *   <li>{@link ApplicationException}s become their own code and status.</li>
+ *   <li>{@link ApplicationException}s become their own code and status. A
+ *       {@link TemporarilyUnavailableException} also gets a {@code Retry-After} header.</li>
  *   <li>Optimistic-locking failures become 409 {@code OPTIMISTIC_LOCK_CONFLICT}.</li>
+ *   <li>Transactions PostgreSQL aborted for a transient reason, such as a deadlock, become 503
+ *       {@code TEMPORARILY_UNAVAILABLE}: nothing was changed, and the request may be sent again.</li>
  *   <li>Database integrity errors are classified by {@link DatabaseErrorTranslator}.</li>
  *   <li>Spring MVC's own exceptions (validation, malformed JSON, wrong method, unknown URL and so
  *       on) are handled by the {@link ResponseEntityExceptionHandler} base class. This class
@@ -78,6 +82,10 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     static final String NOT_FOUND_DETAIL = "No resource exists at this path.";
     static final String OPTIMISTIC_LOCK_DETAIL =
             "The resource was changed by someone else in the meantime. Reload it and try again.";
+    static final String TRANSIENT_FAILURE_DETAIL =
+            "The database was busy with conflicting requests, and nothing was changed. Try again in a moment.";
+    /** How long a client is asked to wait after a transient database failure, in seconds. */
+    static final long TRANSIENT_FAILURE_RETRY_AFTER_SECONDS = 1;
     /**
      * The detail of every 500 problem, wherever it's written: here, and in the security filter chain
      * when an access token can't be checked.
@@ -108,7 +116,34 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return respond(problems.create(exception.getErrorCode(), exception.getDetail(), request.getRequestURI()));
     }
 
+    /** Like any application exception, plus the {@code Retry-After} header a 503 should carry. */
+    @ExceptionHandler(TemporarilyUnavailableException.class)
+    public ResponseEntity<ProblemDetail> handleTemporarilyUnavailable(
+            TemporarilyUnavailableException exception, HttpServletRequest request) {
+        // Whatever gave up has logged the failures already, at WARN.
+        log.debug("{} {} answered 503: {}", request.getMethod(), request.getRequestURI(), exception.getErrorCode());
+        return respondLater(problems.create(exception.getErrorCode(), exception.getDetail(), request.getRequestURI()),
+                exception.retryAfterSeconds());
+    }
+
     // ---- Persistence ----
+
+    /**
+     * A transaction PostgreSQL aborted for a transient reason that nothing retried: a deadlock
+     * ({@code 40P01}), a serialization failure ({@code 40001}) or a lock it couldn't get
+     * ({@code 55P03}). Spring raises all three as {@link PessimisticLockingFailureException}. The
+     * transaction was rolled back, so nothing changed, and the request may simply be sent again,
+     * which a 500 wouldn't say. Bookings retry these themselves before giving up with a
+     * {@link TemporarilyUnavailableException}; anything else gets here at the first one.
+     */
+    @ExceptionHandler(PessimisticLockingFailureException.class)
+    public ResponseEntity<ProblemDetail> handlePessimisticLockingFailure(
+            PessimisticLockingFailureException exception, HttpServletRequest request) {
+        log.warn("{} {} was aborted by PostgreSQL for a transient reason: SQLSTATE={}", request.getMethod(),
+                request.getRequestURI(), DatabaseErrorTranslator.sqlStateOf(exception).orElse(null));
+        return respondLater(problems.create(ErrorCode.TEMPORARILY_UNAVAILABLE, TRANSIENT_FAILURE_DETAIL,
+                request.getRequestURI()), TRANSIENT_FAILURE_RETRY_AFTER_SECONDS);
+    }
 
     /** Spring translates Hibernate's stale-version errors; the raw JPA exception is covered just in case. */
     @ExceptionHandler({OptimisticLockingFailureException.class, OptimisticLockException.class})
@@ -244,6 +279,14 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     private static ResponseEntity<ProblemDetail> respond(ProblemDetail problem) {
         return ResponseEntity.status(problem.getStatus())
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /** A problem the client may send again after {@code retryAfterSeconds}. */
+    private static ResponseEntity<ProblemDetail> respondLater(ProblemDetail problem, long retryAfterSeconds) {
+        return ResponseEntity.status(problem.getStatus())
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds))
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
     }

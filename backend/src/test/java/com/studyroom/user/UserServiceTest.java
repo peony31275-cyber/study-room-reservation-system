@@ -10,7 +10,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.studyroom.common.error.ResourceNotFoundException;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -126,6 +129,62 @@ class UserServiceTest {
         assertThat(AccountStatus.class.getRecordComponents())
                 .extracting(component -> component.getName())
                 .containsExactly("userId", "role", "enabled");
+    }
+
+    @Test
+    void aLockedAccountIsReadAsItsCurrentRoleAndStatus() {
+        when(repository.lockStatusById(7L)).thenReturn(Optional.of(lockedRow(7L, "ADMIN", false)));
+
+        assertThat(users.lockAccount(7L)).contains(new AccountStatus(7L, Role.ADMIN, false));
+    }
+
+    @Test
+    void anAccountThatIsGoneLocksNothing() {
+        when(repository.lockStatusById(7L)).thenReturn(Optional.empty());
+
+        assertThat(users.lockAccount(7L)).isEmpty();
+    }
+
+    @Test
+    void summariesComeKeyedByIdFromOneQuery() {
+        when(repository.findSummariesByIdIn(Set.of(7L, 8L))).thenReturn(List.of(
+                new UserSummary(7L, "Sam Student", "sam@example.com"), new UserSummary(8L, "Ada Admin", "ada@example.com")));
+
+        assertThat(users.findSummaries(List.of(7L, 8L, 7L))).isEqualTo(Map.of(
+                7L, new UserSummary(7L, "Sam Student", "sam@example.com"), 8L, new UserSummary(8L, "Ada Admin", "ada@example.com")));
+    }
+
+    @Test
+    void noAccountsNeedNoQuery() {
+        assertThat(users.findSummaries(List.of())).isEmpty();
+
+        verify(repository, never()).findSummariesByIdIn(any());
+    }
+
+    @Test
+    void aSummaryCarriesNoCredentialsOrStatus() {
+        assertThat(UserSummary.class.getRecordComponents())
+                .extracting(component -> component.getName())
+                .containsExactly("id", "fullName", "email");
+    }
+
+    private static UserRepository.LockedAccount lockedRow(long id, String role, boolean enabled) {
+        return new UserRepository.LockedAccount() {
+            @Override
+            public Long getId() {
+                return id;
+            }
+
+            @Override
+            public String getRole() {
+                return role;
+            }
+
+            @Override
+            public Boolean getEnabled() {
+                return enabled;
+            }
+        };
     }
 
     private static User storedUser(long id, String email, Role role) {

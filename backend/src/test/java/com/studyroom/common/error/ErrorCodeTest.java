@@ -30,6 +30,11 @@ class ErrorCodeTest {
                 entry("BUSINESS_RULE_VIOLATION", 400),
                 entry("DATA_INTEGRITY_VIOLATION", 400),
                 entry("INVALID_REQUEST", 400),
+                entry("INVALID_TIME_RANGE", 400),
+                entry("RESERVATION_TOO_LONG", 400),
+                entry("START_TIME_IN_PAST", 400),
+                entry("BEYOND_BOOKING_HORIZON", 400),
+                entry("OUTSIDE_OPENING_HOURS", 400),
                 entry("AUTHENTICATION_REQUIRED", 401),
                 entry("INVALID_ACCESS_TOKEN", 401),
                 entry("INVALID_CREDENTIALS", 401),
@@ -45,7 +50,13 @@ class ErrorCodeTest {
                 entry("OPTIMISTIC_LOCK_CONFLICT", 409),
                 entry("SEAT_ALREADY_RESERVED", 409),
                 entry("OVERLAPPING_RESERVATION", 409),
-                entry("INTERNAL_SERVER_ERROR", 500)));
+                entry("RESERVATION_LIMIT_REACHED", 409),
+                entry("RESERVATION_NOT_CANCELLABLE", 409),
+                entry("CANCELLATION_DEADLINE_PASSED", 409),
+                entry("ROOM_HAS_ACTIVE_RESERVATIONS", 409),
+                entry("SEAT_HAS_ACTIVE_RESERVATIONS", 409),
+                entry("INTERNAL_SERVER_ERROR", 500),
+                entry("TEMPORARILY_UNAVAILABLE", 503)));
     }
 
     @ParameterizedTest

@@ -9,7 +9,8 @@ import org.springframework.http.HttpStatusCode;
  * <p>Clients may switch on these names, so they're part of the API contract: never rename or
  * remove one, only add new ones. Each code belongs to one HTTP status, except the two fallbacks,
  * which keep the status Spring MVC chose: {@link #INVALID_REQUEST} for rarer client errors (such as
- * 413) and {@link #INTERNAL_SERVER_ERROR} for any server error (such as 503).
+ * 413) and {@link #INTERNAL_SERVER_ERROR} for any other server error (such as a 503 the framework
+ * raises itself).
  */
 public enum ErrorCode {
 
@@ -27,6 +28,20 @@ public enum ErrorCode {
     DATA_INTEGRITY_VIOLATION(HttpStatus.BAD_REQUEST),
     /** Any other client error; the HTTP status tells which. */
     INVALID_REQUEST(HttpStatus.BAD_REQUEST),
+    /**
+     * A time interval that can't be booked as given: its end isn't after its start, or one of its
+     * times isn't on the booking slot grid of the library's time zone (such as 10:00 or 10:30).
+     * Also a time filter whose {@code to} isn't after its {@code from}.
+     */
+    INVALID_TIME_RANGE(HttpStatus.BAD_REQUEST),
+    /** The interval is longer than the longest reservation the booking rules allow. */
+    RESERVATION_TOO_LONG(HttpStatus.BAD_REQUEST),
+    /** The interval starts before the current time. */
+    START_TIME_IN_PAST(HttpStatus.BAD_REQUEST),
+    /** The interval starts further ahead than reservations may be made. */
+    BEYOND_BOOKING_HORIZON(HttpStatus.BAD_REQUEST),
+    /** The interval doesn't lie within the room's opening hours of a single day. */
+    OUTSIDE_OPENING_HOURS(HttpStatus.BAD_REQUEST),
 
     // ---- 401 Unauthorized, 403 Forbidden ----
 
@@ -63,11 +78,26 @@ public enum ErrorCode {
     SEAT_ALREADY_RESERVED(HttpStatus.CONFLICT),
     /** The student already holds an active reservation for an overlapping time, on whichever seat. */
     OVERLAPPING_RESERVATION(HttpStatus.CONFLICT),
+    /** The student already holds as many upcoming reservations as the booking rules allow. */
+    RESERVATION_LIMIT_REACHED(HttpStatus.CONFLICT),
+    /** The reservation's status, or its end having passed, doesn't allow it to be cancelled. */
+    RESERVATION_NOT_CANCELLABLE(HttpStatus.CONFLICT),
+    /** Too close to the reservation's start for its owner to cancel it. */
+    CANCELLATION_DEADLINE_PASSED(HttpStatus.CONFLICT),
+    /** The room can't be deactivated while it has confirmed or checked-in reservations that haven't ended. */
+    ROOM_HAS_ACTIVE_RESERVATIONS(HttpStatus.CONFLICT),
+    /** The seat can't be retired while it has confirmed or checked-in reservations that haven't ended. */
+    SEAT_HAS_ACTIVE_RESERVATIONS(HttpStatus.CONFLICT),
 
-    // ---- 500 Internal Server Error ----
+    // ---- 500 Internal Server Error, 503 Service Unavailable ----
 
     /** Something failed on the server. Details are logged, never returned. */
-    INTERNAL_SERVER_ERROR(HttpStatus.INTERNAL_SERVER_ERROR);
+    INTERNAL_SERVER_ERROR(HttpStatus.INTERNAL_SERVER_ERROR),
+    /**
+     * PostgreSQL aborted the request's transaction for a transient reason, such as a deadlock, and
+     * nothing was changed. The request may be sent again; the {@code Retry-After} header says when.
+     */
+    TEMPORARILY_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE);
 
     private final HttpStatus status;
 

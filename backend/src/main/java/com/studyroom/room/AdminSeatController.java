@@ -40,7 +40,8 @@ class AdminSeatController {
 
     @Operation(summary = "Change a seat", description = """
             A partial update: fields left out keep their values, and `version` must be the seat's current \
-            version. `active` false retires the seat, true puts it back in service. The label must stay \
+            version. `active` false retires the seat, true puts it back in service; a seat can't be retired \
+            while it has a confirmed or checked-in reservation that hasn't ended. The label must stay \
             unique within the room. A seat can't move to another room: retire it and create a new one \
             there. A change increments the version; a request that changes nothing keeps it.""")
     @ApiResponse(responseCode = "200", description = "The seat as changed, with its new version", useReturnTypeSchema = true)
@@ -51,7 +52,8 @@ class AdminSeatController {
     @ApiResponse(responseCode = "404", description = "RESOURCE_NOT_FOUND: no seat has this id",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @ApiResponse(responseCode = "409", description = "OPTIMISTIC_LOCK_CONFLICT: the seat changed since `version` was read; "
-            + "DUPLICATE_SEAT_LABEL: another seat of the room has the new label. Nothing was changed.",
+            + "DUPLICATE_SEAT_LABEL: another seat of the room has the new label; SEAT_HAS_ACTIVE_RESERVATIONS: retiring it "
+            + "while a confirmed or checked-in reservation of it hasn't ended. Nothing was changed.",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @PatchMapping("/{id}")
     AdminSeatResponse updateSeat(@Parameter(description = "The seat's id") @PathVariable long id,

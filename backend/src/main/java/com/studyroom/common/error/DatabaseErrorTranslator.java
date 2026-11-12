@@ -45,11 +45,10 @@ public final class DatabaseErrorTranslator {
      *
      * <p>The reservation exclusion constraints (V3) decide every booking conflict. When one
      * reservation breaks both, the same student reserving the same seat twice, PostgreSQL checks the
-     * seat's constraint first, so the answer is {@link ErrorCode#SEAT_ALREADY_RESERVED}. A booking
-     * that loses a race against a simultaneous insert can be aborted by PostgreSQL's deadlock
-     * detector instead (SQLSTATE 40P01). That isn't an integrity error and never reaches this class:
-     * the booking workflow has to prevent it by locking first, or retry it (docs/architecture.md,
-     * section 7.4).
+     * seat's constraint first, so the answer is {@link ErrorCode#SEAT_ALREADY_RESERVED}. A deadlock
+     * (SQLSTATE 40P01) isn't an integrity error and never reaches this class: the booking workflow
+     * locks first so that bookings queue instead of deadlocking, retries a transaction that was
+     * aborted anyway, and answers 503 when the retries run out (docs/architecture.md, section 7.4).
      */
     private static final List<KnownConstraint> KNOWN_CONSTRAINTS = List.of(
             new KnownConstraint("app_user_email_unique", UNIQUE_VIOLATION,
@@ -85,6 +84,14 @@ public final class DatabaseErrorTranslator {
             return new Translation(ErrorCode.RESOURCE_CONFLICT, CONFLICT_DETAIL, sqlState, constraint, false);
         }
         return new Translation(ErrorCode.DATA_INTEGRITY_VIOLATION, INVALID_DATA_DETAIL, sqlState, constraint, false);
+    }
+
+    /**
+     * The SQLSTATE of the PostgreSQL error behind {@code exception}, wherever it sits in the cause
+     * chain; empty if there's none. Read from the driver's structured error, never from a message.
+     */
+    public static Optional<String> sqlStateOf(Throwable exception) {
+        return findPostgresError(exception).map(PSQLException::getSQLState);
     }
 
     /** Finds the PostgreSQL error anywhere in the cause chain, including chained SQL exceptions. */

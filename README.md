@@ -9,16 +9,19 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: Phase 1 (foundation) is complete, and Phase 2 (the reservation engine) has begun.**
+> **Status: Phase 1 (foundation) is complete, and Phase 2 (the reservation engine) is under way.**
 > Steps 1–11 (with the Step 6.1 security hardening) are done: the project skeleton, the local
 > PostgreSQL database, the persistence layer, the schema for user accounts, rooms, seats and
 > amenities, RFC 9457 error handling, stateless JWT security (login, `/users/me`, role-based access
 > checked against the database on every request), student registration, development demo data, the
 > room browsing API, room and seat management for administrators, API documentation, and GitHub
-> Actions CI. Step 12 adds the reservation schema: the `reservation` table, whose PostgreSQL
-> exclusion constraints make double booking impossible, with its entity, lifecycle and repository
-> (see [Reservations](#reservations)). There's no booking API yet. Items marked *planned* below
-> don't exist yet. See the [roadmap](#roadmap).
+> Actions CI. Step 12 added the reservation schema, whose PostgreSQL exclusion constraints make
+> double booking impossible. Step 13 adds the booking API on top of it: booking with configurable
+> rules, cancellation, the student's own reservations, administrators' search and cancellation,
+> seat availability for an interval, and deactivation that respects reservations, all under a
+> documented lock order with bounded retries (see [Reservations](#reservations)). Check-in and the
+> scheduled status changes come next. Items marked *planned* below don't exist yet. See the
+> [roadmap](#roadmap).
 
 **Contents:** [Technology stack](#technology-stack) ·
 [System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
@@ -52,8 +55,7 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 ## System architecture
 
 The system is a **modular monolith**: one deployable Spring Boot application, organized into feature
-modules (`auth`, `user`, `room`, `reservation`, whose persistence exists so far, and later
-`availability`). Each is layered as
+modules (`auth`, `user`, `room`, `reservation` and `availability`). Each is layered as
 controller → service → repository → entity, with shared building blocks in `security`, `common` and
 `config`.
 
@@ -68,7 +70,7 @@ controller → service → repository → entity, with shared building blocks in
   |  Spring Security       validates the JWT, then reads the account's      |
   |  filter chain          current role and status from PostgreSQL          |
   |        |                                                                |
-  |  REST controllers      /api/v1/auth, /users, /rooms, /admin/...         |
+  |  REST controllers      /api/v1/auth, /users, /rooms, /reservations, ... |
   |        |               request DTOs read strictly and validated         |
   |  Services              @Transactional: one transaction per request      |
   |        |                                                                |
@@ -84,11 +86,14 @@ controller → service → repository → entity, with shared building blocks in
            +-----------------------------------+      +------------------------+
 ```
 
-- **No double bookings, even under concurrency** (in the schema since Step 12; the booking API comes
-  next). PostgreSQL exclusion constraints reject overlapping active reservations for the same seat
-  (and for the same student) atomically, for every writer, at the default isolation level.
-- **Cancellation frees the slot immediately** (Step 12). A cancelled row stays in the table for
-  history, but it no longer takes part in the overlap constraints.
+- **No double bookings, even under concurrency.** PostgreSQL exclusion constraints reject
+  overlapping active reservations for the same seat (and for the same student) atomically, for every
+  writer, at the default isolation level. The booking API (Step 13) locks rows in a fixed order
+  first, so competing bookings queue and get a clean 409 instead of deadlocking.
+- **Cancellation frees the slot immediately.** A cancelled row stays in the table for history, but
+  it no longer takes part in the overlap constraints.
+- **A room or seat can't be deactivated under a student's reservation,** and a booking never commits
+  against a room or seat already deactivated: row locks make the two see each other.
 - **Redis can't break correctness** (Phase 3). If the cache is stale or down, at worst a taken seat
   looks free, and the booking attempt then gets a clean HTTP 409.
 - **The database enforces its own rules.** For example, emails are stored lower-case and unique,
@@ -382,16 +387,26 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `ReservationStatusTest`, `ReservationTest` | The reservation lifecycle (exactly four status changes, three final statuses), construction (times in whole microseconds, end after start), what each change records, refused changes changing nothing, no cancellation reason in `toString()` |
 | `ReservationTableIT` | The `reservation` table with plain SQL that bypasses Java: columns, constraints, indexes, triggers; overlapping reservations of one seat, or of one student on two seats, refused in every shape (one shared microsecond is enough), back-to-back ones accepted; only `CONFIRMED` and `CHECKED_IN` blocking; cancellation and no-show freeing the slot; all 20 status changes agreeing with the Java lifecycle; foreign keys, deletions refused, column rules |
 | `ReservationRepositoryIT` | The `Reservation` mapping and every repository query against PostgreSQL: exact instants across a daylight-saving change, lazy user and seat, versions and audit times, newest-first pages, history, overlap queries; valid Java objects that overlap still refused by PostgreSQL and translated |
-| `ReservationQueryPlansIT` | Which index serves each repository query, from `EXPLAIN` on 2,000 rows of history and 3,360 active reservations: the overlap queries use the exclusion constraints' GiST indexes, the lists use the B-tree indexes |
+| `ReservationQueryPlansIT` | Which index serves each repository query, from `EXPLAIN` on 2,000 rows of history and 3,360 active reservations: the overlap queries, the quota count, the deactivation checks and the taken seats use the exclusion constraints' GiST indexes, the lists use the B-tree indexes; an end at "now" counts as ended |
 | `ReservationConcurrencyIT` | Committed, competing transactions: an insert waits for an uncommitted conflicting one and then fails or succeeds; both transactions' pre-checks find the seat free; a booking racing a cancellation; 8 transactions racing for one seat, for one student, and for staggered slots (exactly one winner, no committed overlap, every loser refused by PostgreSQL); the contested row locked first; stale and racing status changes |
+| `BookingPolicyTest` | The booking rules with a fixed "now": every boundary on both sides (grid, duration, past, horizon, opening hours, cutoff), their precedence, both daylight-saving changes, a zone with a 45-minute offset, and the settings binding from properties, defaults included, while nonsense settings stop the startup |
+| `TransientFailureRetryTest` | The retry: only `40P01` and `40001`, never a constraint violation or a business rule; doubling, capped, jittered backoff; a 503 carrying the last failure when the attempts run out; refused inside a transaction; an interrupt kept |
+| `ReservationControllerTest`, `ReservationSortTest`, `ReservationSearchCriteriaTest` | The reservation endpoints' HTTP contract with the real security configuration: 401 and 403 first, the caller always from the token, bodies naming a user or a status refused, timestamps without an offset or as numbers refused, every parameter bound and every bad one refused before a service runs; the sort allow-list; the filters |
+| `BookingRulesIT`, `BookingTimeZoneIT` | Booking over real HTTP and PostgreSQL: a valid booking, every rule with its boundary, any offset for the same instant, inactive and unknown seats, the quota (ended, cancelled and checked-in reservations counted right), seat and student conflicts decided by PostgreSQL, back-to-back slots, a refused booking leaving no trace and no lock; both daylight-saving nights, the horizon in calendar days, and opening hours in the library's zone, found from the clock and the zone's rules rather than fixed dates |
+| `CancellationIT`, `ReservationListsIT` | Cancellation by the owner (recorded, kept, the time freed, the cutoff on both sides, final statuses refused, others' reservations absent) and by administrators (with a reason the owner sees, after the cutoff, not once ended); a student's own list and details only, paging, sorting and filters, and the administrators' search across every user |
+| `AvailabilityIT` | The free seats of a room for an interval: overlap at either end, adjacency, cancelled and checked-in reservations, retired seats, inactive and unknown rooms, the interval's rules, availability being only informational, and three statements however many seats |
+| `ReservationAccessIT` | Who may do what: 401 everywhere without a token, 403 for students on the administration, administrators booking for themselves, disabled accounts and demotions taking effect at once, the service's own role check, and an account disabled while its booking waits for the account's lock |
+| `BookingConcurrencyIT` | Bookings racing over real HTTP: 8 students for one seat, one student for 8 seats, one student past the quota, 8 cancellations of one reservation, a real deadlock and its retry, bookings against room and seat deactivations in both orders, bookings of different seats not waiting for each other, a writer that skips the locks still stopped by the constraint, a booking of a slot being cancelled, and the version catching a concurrent cancellation |
+| `ReservationAwareDeactivationIT` | Deactivating a room or retiring a seat with reservations: refused with 409 while a confirmed or checked-in one hasn't ended (up to the very instant it ends), never cancelling it, history not blocking, other changes still allowed |
+| `ReservationStatementsIT` | The SQL of a booking: the student's row, the room and the seat locked in that order with exactly those lock modes, then the quota count, then the insert; no statement at all for a rule needing no data; the lock methods refusing to run outside a transaction; one query per page with seats and rooms, and the owners in one more |
 | `ErrorCodeTest`, `ApplicationExceptionsTest` | Error codes and their statuses stay stable; exceptions only accept matching codes |
 | `DatabaseErrorTranslatorTest` | Translation of PostgreSQL errors by SQLSTATE and constraint name, through JPA, JDBC and batch wrappers, including the two reservation exclusion constraints, which count only as exclusion violations (`23P01`) |
-| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, a JSON member of the wrong type named, a member the request doesn't have named with its path (but never an unusual name, such as markup or control characters), no leaks |
+| `GlobalExceptionHandlerTest` | Every error category over HTTP (web slice with a test-only controller): problem format, codes, field errors, a JSON member of the wrong type named, a member the request doesn't have named with its path (but never an unusual name, such as markup or control characters), a deadlock or exhausted retries answered 503 with `Retry-After`, no leaks |
 | `DatabaseErrorHandlingIT` | Real PostgreSQL errors (duplicates, overlapping reservations, stale updates, unmapped violations such as a revived cancelled reservation, an overlong value, bad SQL) translated over real HTTP |
 | `FatalErrorHandlingIT` | A fatal JVM error isn't treated as an ordinary exception: it reaches the container, and the client gets a generic 500 that reveals nothing |
 | `JwtPropertiesTest` | The JWT settings are checked at startup: a missing, malformed or short key stops the application, and the error never quotes it |
 | `TokenServiceTest`, `AccessTokenValidationTest` | Issued tokens carry exactly the server's claims. The decoder rejects every kind of bad token: unsigned, other algorithms or keys, tampered, expired, missing or malformed claims. |
-| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, malformed Unicode, normalized emails, credentials never exposed. Registered accounts are enabled students. |
+| `AuthServiceTest`, `UserServiceTest` | Login rules: one answer and the same BCrypt work for every failure, the 72-byte limit, malformed Unicode, normalized emails, credentials never exposed. Registered accounts are enabled students. The locked account read and the account summaries carry no credentials. |
 | `RegistrationRequestTest` | Every registration rule: email normalization (with the root locale) and format, password bytes in UTF-8 (multibyte, too short, too long, malformed, control characters, never trimmed), full names, `role` and `enabled` rejected |
 | `RegistrationServiceTest` | The password is BCrypt-hashed exactly as sent, before the account is created; rule-breaking passwords are never hashed; duplicates are left to the central translation |
 | `AuthControllerTest` | Login and registration with the real security configuration: public, validated, members the requests don't have rejected before anything is checked, stale tokens ignored, `no-store` login, 201 registration with the account only, 409 duplicates, and no password in the logs even with Spring MVC's debug logging on |
@@ -413,7 +428,7 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `AdminSeatManagementIT` | Seat management: batches created in service and in order, labels taken in the room (retired seats included) refusing the whole batch, a batch the database rejects halfway through (a concurrent insert of the same label) leaving no seat behind, relabeling, features, retiring and restoring, no moving to another room, unknown members in a batch or a change refused without effect |
 | `AdminOptimisticLockingIT` | Versions over real HTTP and committed transactions: every write increments the version and answers with it, stale and unknown versions refused without effect, eight concurrent updates with one winner, six concurrent batches creating the seats once, and a lost update that passes the version check caught by the versioned `UPDATE` |
 | `AdminAccessIT` | Every admin endpoint: anonymous 401 and student 403 without any effect, administrators allowed, a disabled administrator turned away at once, a demoted one too with the same token (and back after promotion), and `@PreAuthorize` on the service itself |
-| `AdminQueriesIT` | The SQL of every admin operation: four statements for a list page whatever its size, two for details, one `INSERT` per new row and nothing per seat otherwise, amenity rows written only where they differ, nothing at all for a change that changes nothing, and `WHERE id=? AND version=?` in every update |
+| `AdminQueriesIT` | The SQL of every admin operation: four statements for a list page whatever its size, two for details, one `INSERT` per new row and nothing per seat otherwise, amenity rows written only where they differ, nothing at all for a change that changes nothing, `WHERE id=? AND version=?` in every update, and a deactivation or retirement that locks its row before it looks for reservations |
 | `DemoCatalogTest` | The demo dataset itself: 10 rooms and 120 seats in the specified distribution, three floors, values that fit the schema's constraints, amenities, seat labels, power outlets and window seats, eleven accounts at reserved `.test` addresses, and no password anywhere |
 | `DemoDataSeederGateTest` | Spring's own condition evaluation: the seeder exists only with the `dev` profile and `app.demo.seed-enabled=true` together, never with either alone or in another profile. A missing or rule-breaking demo password stops the startup without being quoted. |
 | `DemoDataSeederIT` | Seeding real PostgreSQL: exact counts, types, floors, seats and amenities read back through the JPA mappings; distinct BCrypt hashes; every demo account logs in, and only the administrator gets admin access. Seeding again changes nothing, not even ids or timestamps; later changes and unrelated accounts survive; partial data is completed; a taken room code or demo email is left alone and reported, never promoted; three seeders at once create every record exactly once; no password or hash in the log. |
@@ -457,7 +472,7 @@ controllers by springdoc-openapi:
 
 | URL | What it serves |
 |---|---|
-| <http://localhost:8080/swagger-ui.html> | Swagger UI: every operation, grouped by tag (Account, Authentication, Room administration, Rooms), with "Try it out" |
+| <http://localhost:8080/swagger-ui.html> | Swagger UI: every operation, grouped by tag (Account, Authentication, Reservation administration, Reservations, Room administration, Rooms), with "Try it out" |
 | <http://localhost:8080/v3/api-docs> | The OpenAPI 3.1 document (JSON), for client generators and other tools |
 
 **Calling protected endpoints from Swagger UI:**
@@ -471,7 +486,8 @@ controllers by springdoc-openapi:
    icons show it. Try **Account → `GET /api/v1/users/me`**.
 
 Tokens last 60 minutes, and Swagger UI forgets yours when the page reloads; log in again then.
-Students get 403 from the **Room administration** operations, which need an `ADMIN`.
+Students get 403 from the **Room administration** and **Reservation administration** operations,
+which need an `ADMIN`.
 
 **What the document describes:**
 
@@ -479,8 +495,9 @@ Students get 403 from the **Room administration** operations, which need an `ADM
   limits) and its request and response schemas. The schemas are the API's request and response
   types; no JPA entity or security type appears. The caller isn't a parameter of any operation: it
   comes from the token.
-- **The errors each operation can answer:** 400, 401, 403, 404 and 409 where they apply, each as
-  `application/problem+json` with the `Problem` schema (RFC 9457), including the `code` to switch on.
+- **The errors each operation can answer:** 400, 401, 403, 404 and 409 where they apply, and 503
+  for a booking the database kept aborting, each as `application/problem+json` with the `Problem`
+  schema (RFC 9457), including the `code` to switch on.
 - **Bearer JWT authentication**, required by every operation except registration and login, which
   declare that they're public.
 
@@ -629,12 +646,15 @@ body fails validation:
 | Status | Codes | When |
 |---|---|---|
 | 400 | `VALIDATION_FAILED`, `MALFORMED_REQUEST`, `INVALID_PARAMETER`, `BUSINESS_RULE_VIOLATION`, `DATA_INTEGRITY_VIOLATION` | Invalid input, malformed JSON, a bad or missing parameter, a broken business rule, data the database rejects |
+| 400 | `INVALID_TIME_RANGE`, `RESERVATION_TOO_LONG`, `START_TIME_IN_PAST`, `BEYOND_BOOKING_HORIZON`, `OUTSIDE_OPENING_HOURS` | A booking's (or availability query's) times break a [booking rule](#reservations) |
 | 401 | `AUTHENTICATION_REQUIRED`, `INVALID_ACCESS_TOKEN`, `INVALID_CREDENTIALS` | No access token; an invalid or expired one; a rejected login |
 | 403 | `ACCESS_DENIED` | The account's role doesn't allow the request |
 | 404 | `RESOURCE_NOT_FOUND` | The resource, or the URL itself, doesn't exist |
 | 405, 406, 415 | `METHOD_NOT_ALLOWED`, `NOT_ACCEPTABLE`, `UNSUPPORTED_MEDIA_TYPE` | Wrong HTTP method, unservable `Accept`, unsupported `Content-Type` |
 | 409 | `RESOURCE_CONFLICT`, `DUPLICATE_EMAIL`, `DUPLICATE_ROOM_CODE`, `DUPLICATE_SEAT_LABEL`, `OPTIMISTIC_LOCK_CONFLICT`, `SEAT_ALREADY_RESERVED`, `OVERLAPPING_RESERVATION` | Conflicts with the current data: duplicates, references, a stale version, a seat already reserved for part of the time, a student's own overlapping reservation |
+| 409 | `RESERVATION_LIMIT_REACHED`, `RESERVATION_NOT_CANCELLABLE`, `CANCELLATION_DEADLINE_PASSED`, `ROOM_HAS_ACTIVE_RESERVATIONS`, `SEAT_HAS_ACTIVE_RESERVATIONS` | The student's quota is full; a reservation that isn't confirmed, or has ended, can't be cancelled; too close to its start for its owner to cancel; a room or seat with reservations that haven't ended can't be taken out of service |
 | 500 | `INTERNAL_SERVER_ERROR` | Anything unexpected. The detail is always generic; the cause is logged on the server. |
+| 503 | `TEMPORARILY_UNAVAILABLE` | PostgreSQL aborted the request's transaction for a transient reason (a deadlock) through every retry. Nothing was changed; send it again after `Retry-After`. |
 | other 4xx | `INVALID_REQUEST` | Rarer client errors the framework rejects |
 
 Codes are part of the API contract: they're only ever added, never renamed or removed.
@@ -648,10 +668,14 @@ reports as structured fields; messages are never parsed.
 - **So do the reservation exclusion constraints** (SQLSTATE `23P01`): `reservation_seat_no_overlap`
   → `SEAT_ALREADY_RESERVED` ("The seat is already reserved for an overlapping time."),
   `reservation_user_no_overlap` → `OVERLAPPING_RESERVATION` ("You already have a reservation for an
-  overlapping time."). No endpoint creates reservations yet; the booking API will answer with them.
+  overlapping time."). The booking API answers every overlap with them.
 - **Other unique, foreign-key, restrict and exclusion violations** become 409 `RESOURCE_CONFLICT`.
 - **Other integrity errors**, such as check and not-null violations or a value too long for its
   column, become 400 `DATA_INTEGRITY_VIOLATION`.
+- **A transaction PostgreSQL aborted for a transient reason** (a deadlock, `40P01`; a serialization
+  failure, `40001`; a lock it couldn't get, `55P03`) becomes 503 `TEMPORARILY_UNAVAILABLE` with
+  `Retry-After: 1`, never a 500: nothing was changed, and the request may be sent again. Bookings
+  retry the first two themselves before answering so.
 - **Any other database failure** becomes a generic 500.
 
 **Stale updates** become 409 `OPTIMISTIC_LOCK_CONFLICT`. Optimistic locking prevents *lost
@@ -920,7 +944,7 @@ Invoke-RestMethod "$api/$($g04.id)/seats" -Headers $auth | Format-Table
   students here; they see inactive rooms through the [admin API](#managing-rooms-administrators).
   An active room whose seats are all retired is listed, with `activeSeats: 0`.
 - **`minSeats` counts seats in service, not free seats.** Whether a seat is free at a given time is
-  availability, which comes with reservations (Phase 2).
+  [availability](#reservations): `GET /api/v1/rooms/{id}/availability`.
 - **A room appears once** however many amenities it has, and the totals count rooms, never rows.
 - **Ties are broken by id**, ascending, so the order is total: paging through the results never
   repeats or skips a room. `type` sorts by name (`COMPUTER`, `GROUP`, `QUIET`). Names sort by Unicode
@@ -1018,6 +1042,14 @@ didn't exist (404), but keeps its id, its seats and its history, and reactivatin
 exactly as it was, since each seat keeps its own status. A seat is retired (`"active": false`)
 rather than deleted, and it never moves to another room: a `roomId` in a seat update is rejected
 with 400. Retire the seat and create a new one in the other room instead.
+
+**Reservations block deactivation** (Step 13). While any seat of a room has a confirmed or
+checked-in reservation that hasn't ended, the room can't be deactivated (409
+`ROOM_HAS_ACTIVE_RESERVATIONS`), and such a seat can't be retired (409
+`SEAT_HAS_ACTIVE_RESERVATIONS`). Nothing changes, and no reservation is ever cancelled
+automatically: cancel them first through the [reservation administration](#reservations), or wait
+until they have ended. History (completed, cancelled, no-show) blocks nothing. Reactivating, and any
+other change of a seat, needs no check.
 
 **Every update names the version it's based on.** Rooms and seats carry a `version`, which every
 admin response includes. An update sends back the version it last read:
@@ -1152,9 +1184,137 @@ and one `INSERT` per seat.
 
 ## Reservations
 
-> **Built so far (Phase 2, Step 12):** the database schema and the persistence layer, with their
-> guarantees proven by tests. There's no booking, cancellation or check-in endpoint yet, so nothing
-> can create a reservation through the API.
+> **Built so far:** the schema and its guarantees (Phase 2, Step 12), and the booking API on top of
+> them (Step 13): booking, cancellation, a student's own reservations, administrators' search and
+> cancellation, seat availability for an interval, and room and seat deactivation that respects
+> reservations. Check-in, no-shows and completion (the scheduled lifecycle job) are Step 15; the
+> booking API's larger concurrency suite is Step 14.
+
+| Endpoint | Who | Does | Success |
+|---|---|---|---|
+| `POST /api/v1/reservations` | Any signed-in user, for themselves | Books a seat for an interval | 201, with `Location` |
+| `GET /api/v1/reservations/my` | The caller | Their own reservations: paged, sorted, filtered by status and time | 200 |
+| `GET /api/v1/reservations/{id}` | The owner | One of their reservations; anyone else's is 404 | 200 |
+| `DELETE /api/v1/reservations/{id}` | The owner | Cancels it; it stays as history | 200, the reservation `CANCELLED` |
+| `GET /api/v1/rooms/{id}/availability` | Any signed-in user | The room's seats free for `startTime` to `endTime` | 200 |
+| `GET /api/v1/admin/reservations` | `ADMIN` | Every user's reservations, filtered by user, room, seat, status and time | 200 |
+| `DELETE /api/v1/admin/reservations/{id}` | `ADMIN` | Cancels anyone's, with an optional `reason` the owner sees | 200 |
+
+**Trying it** (Windows PowerShell, backend running with the [demo data](#demo-data-development-only),
+signed in as a demo student so that `$login` holds the token). Times are ISO-8601 with an explicit
+offset; in a query string, `[uri]::EscapeDataString` encodes a `+` offset as `%2B`:
+
+```powershell
+$student = @{ Authorization = "Bearer $($login.accessToken)" }
+$api = "http://localhost:8080/api/v1"
+# Tomorrow, 10:00 to 12:00 in the library's time zone (America/Los_Angeles by default)
+$tz = [TimeZoneInfo]::FindSystemTimeZoneById("Pacific Standard Time")
+$day = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $tz).Date.AddDays(1)
+$start = (New-Object DateTimeOffset $day.AddHours(10), $tz.GetUtcOffset($day.AddHours(10))).ToString("yyyy-MM-dd'T'HH:mm:sszzz")
+$end = (New-Object DateTimeOffset $day.AddHours(12), $tz.GetUtcOffset($day.AddHours(12))).ToString("yyyy-MM-dd'T'HH:mm:sszzz")
+
+# Which seats of room 1 are free then? Then book the first of them.
+$free = Invoke-RestMethod "$api/rooms/1/availability?startTime=$([uri]::EscapeDataString($start))&endTime=$([uri]::EscapeDataString($end))" -Headers $student
+$booking = @{ seatId = $free.availableSeats[0].id; startTime = $start; endTime = $end } | ConvertTo-Json
+$reservation = Invoke-RestMethod -Method Post "$api/reservations" -Headers $student -ContentType "application/json" -Body $booking
+
+# The caller's reservations still to come, then a cancellation
+Invoke-RestMethod "$api/reservations/my?from=$([uri]::EscapeDataString((Get-Date).ToUniversalTime().ToString('o')))&sort=startTime,asc" -Headers $student
+Invoke-RestMethod -Method Delete "$api/reservations/$($reservation.id)" -Headers $student
+```
+
+A booking sends the seat and the times, and nothing else. The response is the reservation, in UTC:
+
+```json
+{ "seatId": 12, "startTime": "2026-11-20T10:00:00-08:00", "endTime": "2026-11-20T12:00:00-08:00" }
+```
+
+```json
+{
+  "id": 42, "status": "CONFIRMED",
+  "startTime": "2026-11-20T18:00:00Z", "endTime": "2026-11-20T20:00:00Z",
+  "room": { "id": 1, "code": "Q01", "name": "Main Quiet Reading Room", "floor": 2 },
+  "seat": { "id": 12, "label": "A12" },
+  "createdAt": "2026-11-12T22:39:25.123456Z",
+  "checkedInAt": null, "cancelledAt": null, "cancelledBy": null, "cancellationReason": null
+}
+```
+
+**The booking rules.** They're settings (`studyroom.booking.*` in `application.yml`), checked at
+startup, not part of the schema. Where local time matters it's the library's time zone; everything
+else compares instants, so a client may send any offset.
+
+| Rule | Default | Boundary | Refused with |
+|---|---|---|---|
+| The interval is half-open, `[startTime, endTime)` | | `endTime` after `startTime` | 400 `INVALID_TIME_RANGE` |
+| Times on the slot grid of local time | `slot: 30m` | :00 and :30, no seconds | 400 `INVALID_TIME_RANGE` |
+| Longest reservation, in elapsed time | `max-duration: 4h` | exactly 4 hours is allowed | 400 `RESERVATION_TOO_LONG` |
+| Not in the past | | a start at "now" is allowed, a moment before isn't | 400 `START_TIME_IN_PAST` |
+| How far ahead | `horizon: 7d` | the same local time 7 calendar days later, inclusive | 400 `BEYOND_BOOKING_HORIZON` |
+| Within the room's opening hours | | from opening to closing, inclusive, on one local date | 400 `OUTSIDE_OPENING_HOURS` |
+| Reservations that haven't ended, per user | `max-active-reservations: 3` | confirmed or checked in, end after now; the new one included | 409 `RESERVATION_LIMIT_REACHED` |
+| The seat is free | | decided by PostgreSQL: `reservation_seat_no_overlap` | 409 `SEAT_ALREADY_RESERVED` |
+| The student is free | | decided by PostgreSQL: `reservation_user_no_overlap` | 409 `OVERLAPPING_RESERVATION` |
+| An owner's cancellation | `cancellation-cutoff: 15m` | until 15 minutes before the start, exclusive | 409 `CANCELLATION_DEADLINE_PASSED` |
+| The seat and its room are in service | | a retired seat, or one in an inactive room, doesn't exist | 404 `RESOURCE_NOT_FOUND` |
+
+- **Daylight saving.** Elapsed time counts: on the night the clocks go back, local 00:00 to 04:00 is
+  five hours and too long, and the two 01:30s are told apart by their offsets. The horizon counts
+  calendar days, so across a change it's 167 or 169 hours. Opening hours are the library's wall
+  clock on either side of the change. The test JVMs run in another zone (America/New_York), so a rule
+  evaluated in the wrong zone would fail.
+- **A body names the seat and the times only.** A `userId`, `status` or any other member is refused
+  with 400 `MALFORMED_REQUEST`, so the reservation always belongs to the token's account. Timestamps
+  without an offset, or numbers, are refused the same way.
+- **Administrators may book for themselves**, under the same rules and quota. They act on other
+  people's reservations only through `/api/v1/admin/reservations`.
+
+**How a booking runs.** One transaction per attempt, at PostgreSQL's default READ COMMITTED:
+
+1. The rules that need no data (grid, duration, past, horizon), before any lock.
+2. The student's `app_user` row, `FOR NO KEY UPDATE`: bookings by the same student queue here, so
+   the quota is counted after the previous one committed. The account is read again under the lock:
+   one disabled since the request was authenticated gets 401.
+3. The room's row, `FOR SHARE` (bookings of every seat in the room share it; a deactivation's lock
+   conflicts with it), then the seat's, `FOR NO KEY UPDATE` (bookings of the same seat queue here).
+   Each lock reads `active` with it, so a committed deactivation is always seen.
+4. The opening hours and the quota, read under those locks.
+5. The insert, flushed. **PostgreSQL's exclusion constraints decide** whether the seat and the student
+   are free; nothing in Java checks for overlaps first.
+
+Every booking takes the same locks in the same order, so bookings can't deadlock each other over
+them. Should PostgreSQL still abort one (`40P01` as a deadlock victim, `40001`), for example against
+a writer that ignores the order, the booking runs again in a new transaction: at most 3 attempts in
+all, with jittered backoff (50 ms doubling, at most 500 ms). If every attempt fails that way, the
+answer is 503 `TEMPORARILY_UNAVAILABLE` with `Retry-After: 1`, never a 409 that would claim the seat
+was taken. A conflict (`23P01`) or a broken rule is never retried.
+
+**Cancellation.** The owner cancels a `CONFIRMED` reservation until the cutoff; an administrator
+cancels any `CONFIRMED` one that hasn't ended, even after the cutoff or once it has started, with an
+optional reason. Either way it becomes `CANCELLED`, recording when and by whom, and stays as history,
+while its time is free again at once. A checked-in, completed, no-show or already cancelled
+reservation gets 409 `RESERVATION_NOT_CANCELLABLE`. Two changes of one reservation at the same
+moment can't both win: the reservation's version settles it, and the loser gets 409
+`OPTIMISTIC_LOCK_CONFLICT`. The owner sees `"cancelledBy": "ADMINISTRATOR"` and the reason, never
+who.
+
+**Availability** lists the active seats of an active room without a confirmed or checked-in
+reservation that overlaps `[startTime, endTime)`. The interval follows the booking rules, so a seat
+listed is one the caller could book for exactly that interval. It's three queries (the room, its
+active seats, and the ids of the taken seats, from the GiST index), and it's informational: a seat
+can be taken a moment later, and only the booking decides.
+
+**Lists.** A student's list (`/my`) and the administrators' search are paged (`page`, `size` 1 to
+50) and sorted (`startTime` or `createdAt`, `,asc` or `,desc`; newest start first by default; ties by
+id). `status` repeats for several statuses; `from` and `to` keep the reservations that overlap
+`[from, to)`. Each page is one query with its seats and rooms (plus a count unless the page shows
+the total); the administrators' owners come in one more, with their id, name and email only.
+
+**Deactivation** of a room or seat with reservations that haven't ended is refused (see
+[Managing rooms](#managing-rooms-administrators)). A deactivation locks its row first, then looks for
+reservations; a booking locks the same row before it inserts. So whichever comes first, the other
+sees it: a booking never commits on a room or seat already deactivated, and a deactivation never
+commits under a reservation that blocks it.
 
 **The schema.** A reservation is one student's claim on one seat for the half-open interval
 `[start_time, end_time)`. The `reservation` table (migration `V3`) holds `timestamptz` instants, a
@@ -1180,9 +1340,8 @@ CONFIRMED ──check-in──▶ CHECKED_IN ──the reservation ends──▶
 | `NO_SHOW` | Not checked in in time: history, and the rest of the slot is free again at once | No |
 
 Only these four changes are possible, and PostgreSQL enforces them too, with a trigger: a cancelled
-reservation can't be revived, and history can't be rewritten. When each change may happen (the
-check-in window, who may cancel, the no-show job) comes with the booking workflow and the scheduled
-job (Step 15).
+reservation can't be revived, and history can't be rewritten. Cancellation exists since Step 13;
+check-in, no-shows and completion come with Step 15.
 
 **How double booking is prevented: PostgreSQL exclusion constraints**
 
@@ -1208,45 +1367,38 @@ COMMITTED), two transactions that each check that the seat is free and then inse
 free, because neither sees the other's uncommitted row. `@Transactional` makes each transaction
 all-or-nothing; it doesn't stop two of them from interleaving. An exclusion constraint does stop
 them, because it sees uncommitted rows: the second insert waits for the first transaction, and fails
-if that one commits. `ReservationConcurrencyIT` stages exactly this, and races 8 transactions at once
-against real PostgreSQL:
+if that one commits.
 
-| Race | Result |
-|---|---|
-| 8 students, the same seat and slot | 1 committed, 7 refused |
-| 1 student, 8 seats, the same slot | 1 committed, 7 refused |
-| 8 students, staggered overlapping slots on one seat | The committed reservations never overlap |
+**Measured races** (one development laptop; the counts are what the tests assert, the times are
+the range of three or four runs). At the database (Step 12), 8 transactions inserting at once,
+without the booking's locks, are mostly settled by PostgreSQL's deadlock detector, about a second
+apart; with the contested row locked first, every loser gets the constraint's refusal at once.
+Through the API (Step 13), with the booking's locks:
 
-Inserts that collide at the very same moment are refused by PostgreSQL's deadlock detector
-(`40P01`), about a second apart, rather than by the constraint (`23P01`). The data stays correct
-either way. Locking the contested seat (or student) row first, as the booking workflow will, turned
-every such loser into an immediate `23P01` in the same tests. See
-[the design](docs/architecture.md#7-reservation-correctness-and-concurrency-control).
+| 8 requests at once | Result | Time |
+|---|---|---|
+| 8 students, the same seat and slot | 1 × 201, 7 × 409 `SEAT_ALREADY_RESERVED` | 51–79 ms |
+| 1 student, 8 seats, the same slot | 1 × 201, 7 × 409 `OVERLAPPING_RESERVATION` | 185–270 ms |
+| 1 student, 8 slots that don't overlap | 3 × 201, 5 × 409 `RESERVATION_LIMIT_REACHED` | 68–85 ms |
+| 8 cancellations of one reservation | 1 × 200, 7 × 409: `OPTIMISTIC_LOCK_CONFLICT` (all 7, in every run), or `RESERVATION_NOT_CANCELLABLE` for one that reads the row after the winner committed | 17–32 ms |
 
-**Optimistic locking.** As with rooms and seats, every change to a reservation increments its
-`version`. So of a check-in and a no-show (or a cancellation) racing for one reservation, only one
-can win; the other fails instead of overwriting it.
+No race produced a deadlock or a 5xx. `BookingConcurrencyIT` also stages a real deadlock against a
+writer that takes the locks in the opposite order (the booking is retried and gets 201), bookings
+against deactivations in both orders, and a writer that skips the locks, which the constraint still
+stops. See [the design](docs/architecture.md#7-reservation-correctness-and-concurrency-control).
 
-**Planned booking API behavior** (not built yet):
+**Known limitations.**
 
-- **Success.** A student books with `POST /api/v1/reservations` and gets 201 with the reservation.
-- **The seat is taken** for any part of the time: 409 `SEAT_ALREADY_RESERVED`.
-- **The student already has a reservation** then, on any seat: 409 `OVERLAPPING_RESERVATION`.
-- **Times outside the opening hours or the booking rules:** 400.
-
-Both 409 codes already exist, and PostgreSQL's errors are translated into them; `DatabaseErrorHandlingIT`
-checks this over real HTTP.
-
-**Room and seat deactivation.** Today an administrator can deactivate a room or retire a seat
-freely, because no reservation can exist yet. Once bookings exist:
-
-- **Refused with 409** while the room or seat has confirmed or checked-in reservations that haven't
-  ended.
-- **Never cancelled silently.** Students' reservations stay as they are.
-- **No race.** Row locks make a booking and a deactivation that happen at the same time see each
-  other.
-
-Details are in [the design](docs/architecture.md#78-deactivating-a-room-or-seat-policy-decided-in-step-12).
+- **Changing a room's opening hours doesn't look at existing reservations**, which may then lie
+  outside the new hours.
+- **A confirmed reservation whose end has passed stays `CONFIRMED`** until the lifecycle job (Step
+  15) marks it a no-show. It blocks nothing meanwhile.
+- **Check-in doesn't exist yet**, so nothing reaches `CHECKED_IN` or `COMPLETED` through the API.
+- **The administrators' search without a user or seat filter reads the whole table** (there's no
+  index on the start time alone); an index can be added if `EXPLAIN` on real volumes asks for one.
+- **Under a burst larger than the connection pool** (10), requests wait up to 5 seconds for a
+  connection, and one that gets none fails with a 500. The larger concurrency suite (Step 14)
+  measures this.
 
 ## Database migrations (Flyway)
 
@@ -1314,8 +1466,8 @@ room     1 ──< room_amenity   PRIMARY KEY (room_id, amenity); room_id → ro
   increments it, and an update based on a stale copy fails instead of silently overwriting newer
   data.
 - **Indexes.** For rooms and seats, only one exists beyond those of the primary keys and unique
-  constraints: `seat_active_room_idx` (partial, active seats only), for capacity counts and, later,
-  availability queries. Lookups of a room's seats or amenities use the existing `(room_id, …)`
+  constraints: `seat_active_room_idx` (partial, active seats only), meant for capacity counts and
+  the active-seat lookups of availability. Lookups of a room's seats or amenities use the existing `(room_id, …)`
   indexes, so no separate foreign-key indexes are needed. For reservations, the exclusion
   constraints' GiST indexes serve every query about active reservations in a period. Two B-tree
   indexes serve a student's reservations and a seat's, of every status, by start time. A test checks
@@ -1334,8 +1486,9 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 │       │   ├── auth/            login and student registration, password rules
 │       │   ├── user/            accounts: User entity, Role, UserService, GET /users/me
 │       │   ├── room/            Room, Seat, RoomType, Amenity and their repositories; room browsing API; room and seat administration API
-│       │   ├── reservation/     Reservation entity, ReservationStatus (the lifecycle), repository; booking (planned)
-│       │   ├── availability/    availability queries and caching (planned)
+│       │   ├── reservation/     Reservation entity, ReservationStatus (the lifecycle), repository; booking with its rules,
+│       │   │                    locks and retries; cancellation; the owner's and administrators' APIs
+│       │   ├── availability/    free seats of a room for an interval; caching (planned, Phase 3)
 │       │   ├── security/        Spring Security: JWT issuing and validation, access rules, CurrentUser
 │       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class), web/ (page DTO)
 │       │   ├── config/          clock, JPA auditing, OpenAPI
@@ -1379,8 +1532,11 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
   - [x] Step 12: reservation schema and persistence foundation (exclusion constraints over half-open
     ranges, the lifecycle enforced by PostgreSQL, entity, repository, error codes, database-level
     integrity and concurrency tests, the deactivation policy)
-  - [ ] Next: the booking workflow, its API-level concurrency suite (Step 14), and scheduled status
-    changes (Step 15)
+  - [x] Step 13: the booking API (configurable rules in the library's time zone, a fixed lock order,
+    bounded retries with a 503 when they run out), cancellation, the student's and administrators'
+    reservation APIs, seat availability for an interval, and reservation-aware deactivation
+  - [ ] Next: the booking API's larger concurrency suite (Step 14), and check-in with the scheduled
+    status changes (Step 15)
 - [ ] **Phase 3, performance:** Redis caching, benchmarks
 - [ ] **Phase 4, product:** React frontend, admin dashboard, Docker, CI/CD, documentation
 

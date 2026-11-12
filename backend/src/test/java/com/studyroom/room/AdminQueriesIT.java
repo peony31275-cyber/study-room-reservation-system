@@ -9,6 +9,7 @@ import com.studyroom.user.Role;
 import com.studyroom.user.TestUsers;
 import java.time.LocalTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.IntStream;
@@ -174,12 +175,54 @@ class AdminQueriesIT {
     @Test
     void aSeatChangeIsOneReadAndOneVersionCheckedUpdate() {
         long seatId = jdbc.queryForObject("SELECT id FROM seat WHERE room_id = ? AND label = 'A1'", Long.class, ids.get("G-101"));
-        UpdateSeatRequest change = new UpdateSeatRequest("A9", null, null, false, 0L, null);
+        // A relabel and new features, the seat staying in service: no lock, no look at reservations.
+        UpdateSeatRequest change = new UpdateSeatRequest("A9", false, true, null, 0L, null);
 
         List<String> statements = SqlStatementRecorder.record(() -> service.updateSeat(seatId, change, ADMIN));
 
         assertThat(statements).hasSize(2);
-        assertThat(statements.get(0)).contains("from seat ");
+        assertThat(statements.get(0)).contains("from seat ").doesNotContainIgnoringCase("for no key update");
         assertThat(statements.get(1)).startsWith("update seat ").endsWith("where id=? and version=?");
+    }
+
+    @Test
+    void aRetirementLocksTheSeatThenLooksForReservationsThenUpdatesItWithItsVersion() {
+        long seatId = jdbc.queryForObject("SELECT id FROM seat WHERE room_id = ? AND label = 'A1'", Long.class, ids.get("G-101"));
+        UpdateSeatRequest change = new UpdateSeatRequest("A9", null, null, false, 0L, null);
+
+        List<String> statements = SqlStatementRecorder.record(() -> service.updateSeat(seatId, change, ADMIN)).stream()
+                .map(String::strip).toList();
+
+        // Lock first, then look: a booking must lock the same row before it inserts (docs/architecture.md, 7.8).
+        assertThat(statements).hasSize(3);
+        assertThat(statements.get(0)).isEqualTo("SELECT * FROM seat WHERE id = ? FOR NO KEY UPDATE");
+        assertThat(statements.get(1)).startsWith("SELECT EXISTS").contains("FROM reservation", "seat_id = ?");
+        assertThat(statements.get(2)).startsWith("update seat ").endsWith("where id=? and version=?");
+    }
+
+    @Test
+    void aRoomDeactivationLocksTheRoomThenLooksForReservationsThenUpdatesItWithItsVersion() {
+        UpdateRoomStatusRequest deactivation = new UpdateRoomStatusRequest(false, 0L);
+
+        List<String> statements = SqlStatementRecorder.record(() ->
+                service.changeRoomStatus(ids.get("G-101"), deactivation, ADMIN)).stream().map(String::strip).toList();
+
+        assertThat(statements).hasSize(5);
+        assertThat(statements.get(0)).isEqualTo("SELECT * FROM room WHERE id = ? FOR NO KEY UPDATE");
+        assertThat(statements.get(1)).startsWith("SELECT EXISTS").contains("FROM reservation", "room_id = ?");
+        assertThat(statements.get(2)).startsWith("update room ").endsWith("where id=? and version=?");
+        assertThat(statements.subList(3, 5)).as("the response: the room's seats and amenities, one query each")
+                .anySatisfy(sql -> assertThat(sql).contains("from seat "))
+                .anySatisfy(sql -> assertThat(sql).contains("room_amenity"));
+    }
+
+    @Test
+    void activatingARoomTakesNoLockAndLooksAtNoReservation() {
+        UpdateRoomStatusRequest activation = new UpdateRoomStatusRequest(true, 0L);
+
+        List<String> statements = SqlStatementRecorder.record(() -> service.changeRoomStatus(ids.get("X-201"), activation, ADMIN));
+
+        assertThat(statements).noneMatch(sql -> sql.toLowerCase(Locale.ROOT).contains("for no key update"))
+                .noneMatch(sql -> sql.contains("reservation"));
     }
 }

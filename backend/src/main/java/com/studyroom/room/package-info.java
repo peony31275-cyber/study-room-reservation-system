@@ -11,5 +11,11 @@
  * {@link com.studyroom.room.RoomAdministrationService}: rooms of any status, created, changed,
  * activated and deactivated; seats added in atomic batches and changed; every update guarded by
  * optimistic locking. Nothing is ever deleted (see {@code docs/architecture.md}).
+ *
+ * <p>Step 13 made deactivation reservation-aware: a room or seat with a confirmed or checked-in
+ * reservation that hasn't ended can't be taken out of service. The module asks through
+ * {@link com.studyroom.room.ActiveReservations}, an interface it declares and the reservation module
+ * implements, so it never depends on that module. {@link com.studyroom.room.BookableSeats} is its
+ * side of bookings (the room and seat row locks) and of availability.
  */
 package com.studyroom.room;

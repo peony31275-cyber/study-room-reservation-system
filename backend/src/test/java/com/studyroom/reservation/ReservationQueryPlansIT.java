@@ -59,13 +59,14 @@ class ReservationQueryPlansIT {
 
     private long student;
     private long seat;
+    private long room;
 
     @BeforeEach
     void createARealisticAmountOfHistory() {
         jdbc = new JdbcTemplate(dataSource);
         namedJdbc = new NamedParameterJdbcTemplate(dataSource);
         String run = "plan" + SEQUENCE.incrementAndGet();
-        long roomId = jdbc.queryForObject("""
+        room = jdbc.queryForObject("""
                 INSERT INTO room (code, name, floor, room_type, opens_at, closes_at, created_at, updated_at)
                 VALUES (upper(?), 'Plan Room', 1, 'QUIET', TIME '07:00', TIME '23:00', now(), now())
                 RETURNING id
@@ -80,7 +81,7 @@ class ReservationQueryPlansIT {
                 INSERT INTO seat (room_id, label, created_at, updated_at)
                 SELECT ?, 'P' || g, now(), now() FROM generate_series(1, 40) AS g
                 RETURNING id
-                """, Long.class, roomId);
+                """, Long.class, room);
         int history = jdbc.update("""
                 WITH students AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM app_user WHERE email LIKE ? || '-%'),
                      seats AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM seat WHERE room_id = ?)
@@ -89,7 +90,7 @@ class ReservationQueryPlansIT {
                 FROM students JOIN seats USING (n)
                 CROSS JOIN generate_series(TIMESTAMPTZ '2026-09-01 10:00+00', TIMESTAMPTZ '2026-10-20 10:00+00',
                                            INTERVAL '1 day') AS day
-                """, run, roomId);
+                """, run, room);
         // A fully booked horizon: every seat, six one-hour slots a day, for the next 14 days.
         int active = jdbc.update("""
                 WITH students AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM app_user WHERE email LIKE ? || '-%'),
@@ -101,7 +102,7 @@ class ReservationQueryPlansIT {
                                            INTERVAL '1 day') AS day
                 CROSS JOIN generate_series(8, 18, 2) AS hour
                 CROSS JOIN LATERAL (SELECT day + make_interval(hours => hour) AS slot) AS slots
-                """, run, roomId);
+                """, run, room);
         assertThat(history).isEqualTo(2_000);
         assertThat(active).isEqualTo(40 * 14 * 6);
         student = students.get(0);
@@ -135,6 +136,49 @@ class ReservationQueryPlansIT {
         assertThat(reservations.findActiveOnSeatOverlapping(seat, from, to)).singleElement()
                 .satisfies(reservation -> assertThat(reservation.getStatus()).isEqualTo(ReservationStatus.CONFIRMED));
         assertThat(reservations.findActiveOfUserOverlapping(student, from, to)).hasSize(1);
+    }
+
+    @Test
+    void theQuotaCountIsServedByTheStudentsExclusionConstraintIndex() {
+        String plan = explainNative(ReservationRepository.NOT_ENDED_OF_USER, Map.of("userId", student, "now", NOW));
+
+        assertThat(plan).containsPattern("(Index Scan using|Index Only Scan using|Bitmap Index Scan on) reservation_user_no_overlap");
+    }
+
+    @Test
+    void aSeatsBlockingReservationsAreFoundThroughTheSeatsExclusionConstraintIndex() {
+        String plan = explainNative(ReservationRepository.NOT_ENDED_ON_SEAT, Map.of("seatId", seat, "now", NOW));
+
+        assertThat(plan).containsPattern("(Index Scan using|Index Only Scan using|Bitmap Index Scan on) reservation_seat_no_overlap");
+    }
+
+    @Test
+    void aRoomsBlockingReservationsAndItsTakenSeatsComeFromAnExclusionConstraintIndexNeverFromHistory() {
+        String blocking = explainNative(ReservationRepository.NOT_ENDED_IN_ROOM, Map.of("roomId", room, "now", NOW));
+        String occupied = explainNative(ReservationRepository.OCCUPIED_SEATS_OF_ROOM, Map.of("roomId", room,
+                "from", NOW.plusHours(1), "to", NOW.plusHours(2)));
+
+        // Either GiST index holds active rows only, whatever the history; neither B-tree is read.
+        for (String plan : List.of(blocking, occupied)) {
+            assertThat(plan).containsPattern("reservation_(seat|user)_no_overlap")
+                    .doesNotContain("Seq Scan on reservation", "reservation_seat_start_idx", "reservation_user_start_idx");
+        }
+    }
+
+    @Test
+    void theNotEndedQueriesTreatAnEndAtNowAsEndedAndFindTheRightRows() {
+        Instant now = NOW.toInstant();
+
+        // 14 days of six one-hour slots, of which the first, 08:00 to 09:00 on the first day, ends at now.
+        assertThat(reservations.countNotEndedOfUser(student, now)).isEqualTo(14 * 6 - 1);
+        assertThat(reservations.existsNotEndedOnSeat(seat, now)).isTrue();
+        assertThat(reservations.existsNotEndedInRoom(room, now)).isTrue();
+        assertThat(reservations.existsNotEndedInRoom(room, NOW.plusDays(30).toInstant())).isFalse();
+        // Every seat has a 10:00 slot; between 09:00 and 10:00 none is taken, the slots on either side
+        // only touching the interval.
+        assertThat(reservations.findOccupiedSeatIdsOfRoom(room, NOW.plusHours(1).toInstant(), NOW.plusHours(2).toInstant()))
+                .hasSize(40).doesNotHaveDuplicates();
+        assertThat(reservations.findOccupiedSeatIdsOfRoom(room, now, NOW.plusHours(1).toInstant())).isEmpty();
     }
 
     @Test

@@ -67,7 +67,15 @@ class ApplicationSmokeIT {
             entry("PATCH /api/v1/admin/rooms/{id}", List.of("id")),
             entry("PATCH /api/v1/admin/rooms/{id}/status", List.of("id")),
             entry("POST /api/v1/admin/rooms/{id}/seats", List.of("id")),
-            entry("PATCH /api/v1/admin/seats/{id}", List.of("id")));
+            entry("PATCH /api/v1/admin/seats/{id}", List.of("id")),
+            entry("GET /api/v1/rooms/{id}/availability", List.of("id", "startTime", "endTime")),
+            entry("POST /api/v1/reservations", List.of()),
+            entry("GET /api/v1/reservations/my", List.of("status", "from", "to", "page", "size", "sort")),
+            entry("GET /api/v1/reservations/{id}", List.of("id")),
+            entry("DELETE /api/v1/reservations/{id}", List.of("id")),
+            entry("GET /api/v1/admin/reservations",
+                    List.of("userId", "roomId", "seatId", "status", "from", "to", "page", "size", "sort")),
+            entry("DELETE /api/v1/admin/reservations/{id}", List.of("id", "reason")));
 
     /** The request and response documents of the API, and nothing else: no entity, no security type. */
     private static final List<String> SCHEMAS = List.of("Problem",
@@ -75,7 +83,10 @@ class ApplicationSmokeIT {
             "PageResponseRoomSummaryResponse", "RoomSummaryResponse", "RoomDetailsResponse", "SeatResponse", "OpeningHours",
             "PageResponseAdminRoomSummaryResponse", "AdminRoomSummaryResponse", "AdminRoomDetailsResponse", "AdminSeatResponse",
             "CreateRoomRequest", "UpdateRoomRequest", "UpdateRoomStatusRequest", "CreateSeatsRequest", "NewSeat",
-            "UpdateSeatRequest");
+            "UpdateSeatRequest",
+            "RoomAvailabilityResponse", "AvailableSeatResponse",
+            "CreateReservationRequest", "ReservationResponse", "ReservedRoom", "ReservedSeat", "PageResponseReservationResponse",
+            "AdminReservationResponse", "ReservationOwner", "PageResponseAdminReservationResponse");
 
     @LocalServerPort
     private int port;
@@ -233,13 +244,17 @@ class ApplicationSmokeIT {
     @Test
     void operationsAreGroupedUnderDescribedTags() {
         Map<String, Object> docs = apiDocs();
+        // Each path starts with exactly one of these prefixes. Availability extends a room's path,
+        // and is documented with the room browsing operations.
         Map<String, String> tagOfPath = Map.of("/api/v1/auth/", "Authentication", "/api/v1/users/", "Account",
-                "/api/v1/rooms", "Rooms", "/api/v1/admin/", "Room administration");
+                "/api/v1/rooms", "Rooms", "/api/v1/admin/rooms", "Room administration",
+                "/api/v1/admin/seats", "Room administration", "/api/v1/reservations", "Reservations",
+                "/api/v1/admin/reservations", "Reservation administration");
 
         assertThat(listOfMaps(docs.get("tags")))
                 .allSatisfy(tag -> assertThat(tag.get("description")).asString().isNotBlank())
                 .extracting(tag -> tag.get("name"))
-                .containsExactlyInAnyOrderElementsOf(tagOfPath.values());
+                .containsExactlyInAnyOrderElementsOf(new TreeSet<>(tagOfPath.values()));
         operations(docs).forEach(operation -> assertThat(operation.spec().get("tags"))
                 .as("the tags of %s", operation.key())
                 .isEqualTo(tagOfPath.entrySet().stream()
@@ -470,6 +485,74 @@ class ApplicationSmokeIT {
                 .jsonPath(schemas + "AdminRoomDetailsResponse.properties.createdAt.format").isEqualTo("date-time")
                 .jsonPath(schemas + "AdminSeatResponse.properties.version").exists()
                 .jsonPath(schemas + "AdminSeatResponse.properties.roomId").exists();
+    }
+
+    @Test
+    void openApiDocumentDescribesTheReservationApi() {
+        String book = "$.paths['/api/v1/reservations'].post";
+        String mine = "$.paths['/api/v1/reservations/my'].get";
+        String cancel = "$.paths['/api/v1/reservations/{id}'].delete";
+        String adminCancel = "$.paths['/api/v1/admin/reservations/{id}'].delete";
+        String availability = "$.paths['/api/v1/rooms/{id}/availability'].get";
+        String problem = "['application/problem+json'].schema['$ref']";
+        String schemas = "$.components.schemas.";
+        String problemSchema = "#/components/schemas/Problem";
+        client.get().uri("/v3/api-docs")
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                // Booking: the body, the answer, the Location header, and every error, the 503 included.
+                .jsonPath(book + ".security").doesNotExist()
+                .jsonPath(book + ".requestBody.content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/CreateReservationRequest")
+                .jsonPath(book + ".responses['201'].content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/ReservationResponse")
+                .jsonPath(book + ".responses['201'].headers.Location").exists()
+                .jsonPath(book + ".responses['404'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(book + ".responses['409'].description").<String>value(description ->
+                        assertThat(description).contains("SEAT_ALREADY_RESERVED", "OVERLAPPING_RESERVATION",
+                                "RESERVATION_LIMIT_REACHED"))
+                .jsonPath(book + ".responses['503'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(book + ".responses['503'].headers['Retry-After']").exists()
+                // The caller's list and cancellation.
+                .jsonPath(mine + ".parameters[?(@.name == 'status')].schema.items.enum")
+                        .isEqualTo(List.of(List.of("CONFIRMED", "CHECKED_IN", "COMPLETED", "CANCELLED", "NO_SHOW")))
+                .jsonPath(mine + ".parameters[?(@.name == 'sort')].schema.pattern").isEqualTo("(startTime|createdAt)(,(asc|desc))?")
+                .jsonPath(mine + ".parameters[?(@.name == 'sort')].schema.default").isEqualTo("startTime,desc")
+                .jsonPath(mine + ".parameters[?(@.name == 'size')].schema.maximum").isEqualTo(50)
+                .jsonPath(mine + ".parameters[?(@.name == 'from')].schema.format").isEqualTo(List.of("date-time"))
+                .jsonPath(mine + ".responses['200'].content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/PageResponseReservationResponse")
+                .jsonPath(cancel + ".responses['200'].content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/ReservationResponse")
+                .jsonPath(cancel + ".responses['409'].description").<String>value(description ->
+                        assertThat(description).contains("RESERVATION_NOT_CANCELLABLE", "CANCELLATION_DEADLINE_PASSED"))
+                // Administrators.
+                .jsonPath(adminCancel + ".parameters[?(@.name == 'reason')].schema.maxLength").isEqualTo(List.of(255))
+                .jsonPath(adminCancel + ".responses['403'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(adminCancel + ".responses['200'].content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/AdminReservationResponse")
+                // Availability: both times required.
+                .jsonPath(availability + ".parameters[?(@.name == 'startTime')].required").isEqualTo(List.of(true))
+                .jsonPath(availability + ".parameters[?(@.name == 'endTime')].required").isEqualTo(List.of(true))
+                .jsonPath(availability + ".responses['200'].content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/RoomAvailabilityResponse")
+                // Request and response documents: what clients may send, and nothing internal.
+                .jsonPath(schemas + "CreateReservationRequest.required").isEqualTo(List.of("endTime", "seatId", "startTime"))
+                .jsonPath(schemas + "CreateReservationRequest.properties.startTime.format").isEqualTo("date-time")
+                .jsonPath(schemas + "CreateReservationRequest.properties.userId").doesNotExist()
+                .jsonPath(schemas + "ReservationResponse.properties.status.enum")
+                        .isEqualTo(List.of("CONFIRMED", "CHECKED_IN", "COMPLETED", "CANCELLED", "NO_SHOW"))
+                .jsonPath(schemas + "ReservationResponse.properties.cancelledBy.enum").isEqualTo(List.of("OWNER", "ADMINISTRATOR"))
+                .jsonPath(schemas + "ReservationResponse.properties.room['$ref']").isEqualTo("#/components/schemas/ReservedRoom")
+                .jsonPath(schemas + "ReservationResponse.properties.userId").doesNotExist()
+                .jsonPath(schemas + "ReservationResponse.properties.version").doesNotExist()
+                .jsonPath(schemas + "AdminReservationResponse.properties.owner['$ref']")
+                        .isEqualTo("#/components/schemas/ReservationOwner")
+                .jsonPath(schemas + "ReservationOwner.properties.email").exists()
+                .jsonPath(schemas + "ReservationOwner.properties.passwordHash").doesNotExist()
+                .jsonPath(schemas + "RoomAvailabilityResponse.properties.availableSeats.items['$ref']")
+                        .isEqualTo("#/components/schemas/AvailableSeatResponse");
     }
 
     @Test

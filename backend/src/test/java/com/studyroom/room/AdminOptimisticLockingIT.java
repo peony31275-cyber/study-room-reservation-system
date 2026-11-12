@@ -3,8 +3,9 @@ package com.studyroom.room;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.jayway.jsonpath.DocumentContext;
-import com.studyroom.room.ApiClient.Reply;
 import com.studyroom.security.TokenService;
+import com.studyroom.support.ApiClient;
+import com.studyroom.support.ApiClient.Reply;
 import com.studyroom.support.SqlStatementRecorder;
 import com.studyroom.support.TestcontainersConfiguration;
 import com.studyroom.user.TestUsers;

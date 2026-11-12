@@ -143,14 +143,18 @@ class AdminRoomController {
 
     @Operation(summary = "Activate or deactivate a room", description = """
             An inactive room disappears from the student API, with its seats, but nothing is deleted, and \
-            each seat keeps its own status: reactivating the room brings it back as it was.""")
+            each seat keeps its own status: reactivating the room brings it back as it was. A room can't be \
+            deactivated while any of its seats has a confirmed or checked-in reservation that hasn't ended: \
+            reservations are never cancelled automatically. Find them with GET /api/v1/admin/reservations \
+            (roomId, status=CONFIRMED&status=CHECKED_IN, from=now).""")
     @ApiResponse(responseCode = "200", description = "The room with its new status and version", useReturnTypeSchema = true)
     @ApiResponse(responseCode = "400", description = "VALIDATION_FAILED, with fieldErrors; MALFORMED_REQUEST for a body "
             + "that isn't valid JSON, has a value of the wrong type or an unknown field",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @ApiResponse(responseCode = "404", description = "RESOURCE_NOT_FOUND: no room has this id",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
-    @ApiResponse(responseCode = "409", description = "OPTIMISTIC_LOCK_CONFLICT: the room changed since `version` was read. "
+    @ApiResponse(responseCode = "409", description = "OPTIMISTIC_LOCK_CONFLICT: the room changed since `version` was read; "
+            + "ROOM_HAS_ACTIVE_RESERVATIONS: a confirmed or checked-in reservation of one of its seats hasn't ended. "
             + "Nothing was changed.",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @PatchMapping("/{id}/status")

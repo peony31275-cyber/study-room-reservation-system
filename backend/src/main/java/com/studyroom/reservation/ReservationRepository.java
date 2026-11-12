@@ -2,9 +2,11 @@ package com.studyroom.reservation;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Query;
 
 /**
@@ -26,9 +28,19 @@ import org.springframework.data.jpa.repository.Query;
  * equivalent expression, or statuses passed as a parameter, can keep the index from being used.
  * {@code ReservationRepositoryIT} checks the plans.
  *
- * <p>Package-private on purpose. Other modules will go through the reservation module's services.
+ * <p><strong>"Not ended" is an overlap with [now, ∞).</strong> The queries about reservations that
+ * haven't ended compare {@code tstzrange(start_time, end_time, '[)') && tstzrange(:now, NULL, '[)')}
+ * (a {@code NULL} upper bound is unbounded), which is {@code end_time > now} written so that the same
+ * partial GiST indexes serve it: they hold active reservations only, however long the history grows.
+ * A plain {@code end_time > :now} would have to be answered from the B-tree indexes, which hold every
+ * status.
+ *
+ * <p>Filtered, sorted and paged lists come from {@link JpaSpecificationExecutor} with
+ * {@link ReservationSpecifications}.
+ *
+ * <p>Package-private on purpose. Other modules go through the reservation module's services.
  */
-interface ReservationRepository extends JpaRepository<Reservation, Long> {
+interface ReservationRepository extends JpaRepository<Reservation, Long>, JpaSpecificationExecutor<Reservation> {
 
     /** The SQL of {@link #findActiveOnSeatOverlapping}, served by the index of {@code reservation_seat_no_overlap}. */
     String ACTIVE_ON_SEAT_OVERLAPPING = """
@@ -46,6 +58,46 @@ interface ReservationRepository extends JpaRepository<Reservation, Long> {
               AND status IN ('CONFIRMED', 'CHECKED_IN')
               AND tstzrange(start_time, end_time, '[)') && tstzrange(:from, :to, '[)')
             ORDER BY start_time, id
+            """;
+
+    /** The SQL of {@link #countNotEndedOfUser}, served by the index of {@code reservation_user_no_overlap}. */
+    String NOT_ENDED_OF_USER = """
+            SELECT count(*) FROM reservation
+            WHERE user_id = :userId
+              AND status IN ('CONFIRMED', 'CHECKED_IN')
+              AND tstzrange(start_time, end_time, '[)') && tstzrange(:now, NULL, '[)')
+            """;
+
+    /** The SQL of {@link #existsNotEndedOnSeat}, served by the index of {@code reservation_seat_no_overlap}. */
+    String NOT_ENDED_ON_SEAT = """
+            SELECT EXISTS (
+                SELECT 1 FROM reservation
+                WHERE seat_id = :seatId
+                  AND status IN ('CONFIRMED', 'CHECKED_IN')
+                  AND tstzrange(start_time, end_time, '[)') && tstzrange(:now, NULL, '[)'))
+            """;
+
+    /**
+     * The SQL of {@link #existsNotEndedInRoom}: the room's seats, then the seat index of
+     * {@code reservation_seat_no_overlap} for each.
+     */
+    String NOT_ENDED_IN_ROOM = """
+            SELECT EXISTS (
+                SELECT 1 FROM reservation
+                WHERE seat_id IN (SELECT id FROM seat WHERE room_id = :roomId)
+                  AND status IN ('CONFIRMED', 'CHECKED_IN')
+                  AND tstzrange(start_time, end_time, '[)') && tstzrange(:now, NULL, '[)'))
+            """;
+
+    /**
+     * The SQL of {@link #findOccupiedSeatIdsOfRoom}: the room's seats, then the seat index of
+     * {@code reservation_seat_no_overlap} for each.
+     */
+    String OCCUPIED_SEATS_OF_ROOM = """
+            SELECT DISTINCT seat_id FROM reservation
+            WHERE seat_id IN (SELECT id FROM seat WHERE room_id = :roomId)
+              AND status IN ('CONFIRMED', 'CHECKED_IN')
+              AND tstzrange(start_time, end_time, '[)') && tstzrange(:from, :to, '[)')
             """;
 
     /**
@@ -103,4 +155,38 @@ interface ReservationRepository extends JpaRepository<Reservation, Long> {
      */
     @Query(value = ACTIVE_OF_USER_OVERLAPPING, nativeQuery = true)
     List<Reservation> findActiveOfUserOverlapping(long userId, Instant from, Instant to);
+
+    /**
+     * How many of the user's reservations are active and haven't ended (end after {@code now}): the
+     * count the booking quota limits. Ended ones don't count, even before the lifecycle job has
+     * settled them.
+     */
+    @Query(value = NOT_ENDED_OF_USER, nativeQuery = true)
+    long countNotEndedOfUser(long userId, Instant now);
+
+    /** Whether the seat has an active reservation that hasn't ended: one that blocks its retirement. */
+    @Query(value = NOT_ENDED_ON_SEAT, nativeQuery = true)
+    boolean existsNotEndedOnSeat(long seatId, Instant now);
+
+    /** Whether any seat of the room has an active reservation that hasn't ended. */
+    @Query(value = NOT_ENDED_IN_ROOM, nativeQuery = true)
+    boolean existsNotEndedInRoom(long roomId, Instant now);
+
+    /**
+     * The ids of the room's seats that have an active reservation overlapping [{@code from},
+     * {@code to}): only ids, however many reservations there are.
+     */
+    @Query(value = OCCUPIED_SEATS_OF_ROOM, nativeQuery = true)
+    List<Long> findOccupiedSeatIdsOfRoom(long roomId, Instant from, Instant to);
+
+    /**
+     * The reservation with this id if it belongs to the user, with its seat and room: one query. A
+     * reservation of another user is as absent as one that doesn't exist.
+     */
+    @Query("select r from Reservation r join fetch r.seat s join fetch s.room where r.id = :id and r.user.id = :userId")
+    Optional<Reservation> findOwnedById(long id, long userId);
+
+    /** The reservation with this id, with its seat and room: one query. */
+    @Query("select r from Reservation r join fetch r.seat s join fetch s.room where r.id = :id")
+    Optional<Reservation> findWithSeatAndRoomById(long id);
 }

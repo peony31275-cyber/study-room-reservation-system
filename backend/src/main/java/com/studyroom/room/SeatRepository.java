@@ -34,6 +34,27 @@ interface SeatRepository extends JpaRepository<Seat, Long> {
     /** The room's capacity: the number of its active seats. */
     long countByRoom_IdAndActiveTrue(Long roomId);
 
+    /*
+     * Row locks, as native SQL for the same reason as in RoomRepository: the lock mode is exactly the
+     * one written. FOR NO KEY UPDATE conflicts with itself and with updates of the row, not with the
+     * FOR KEY SHARE locks of foreign-key checks, such as a new reservation's.
+     */
+
+    /**
+     * The seat with this id, locked {@code FOR NO KEY UPDATE}, if it's active: a booking's seat
+     * lock (see {@link BookableSeats#lockForBooking}). Bookings of the same seat queue on it.
+     */
+    @Query(value = "SELECT * FROM seat WHERE id = :id AND active FOR NO KEY UPDATE", nativeQuery = true)
+    Optional<Seat> lockActiveForUpdate(long id);
+
+    /**
+     * The seat with this id, active or not, locked {@code FOR NO KEY UPDATE}: the lock a retirement
+     * takes before it looks for reservations. It waits for a booking of the seat under way, and
+     * every later booking of the seat waits for it.
+     */
+    @Query(value = "SELECT * FROM seat WHERE id = :id FOR NO KEY UPDATE", nativeQuery = true)
+    Optional<Seat> lockForUpdate(long id);
+
     /**
      * The active seats of a room, if that room is active itself; empty for a missing or inactive room,
      * and for an active room without active seats. Room and seats are checked in the same statement.

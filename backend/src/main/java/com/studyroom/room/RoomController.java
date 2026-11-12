@@ -23,7 +23,8 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Room browsing for every signed-in user, students and administrators alike: search the active
  * rooms, read one, list its seats. Read-only. Inactive rooms and retired seats never appear, and
- * nothing here says whether a seat is free at a given time (that's availability, Phase 2).
+ * nothing here says whether a seat is free at a given time: that's availability,
+ * {@code GET /api/v1/rooms/{id}/availability}, in the {@code availability} module.
  *
  * <p>Parameters are checked before anything is queried. A value of the wrong type, such as
  * {@code floor=two} or {@code type=quiet}, gets 400 {@code INVALID_PARAMETER}. A value out of range,

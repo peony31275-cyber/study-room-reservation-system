@@ -4,6 +4,7 @@ import com.studyroom.common.error.ErrorCode;
 import com.studyroom.common.error.ResourceConflictException;
 import com.studyroom.common.error.ResourceNotFoundException;
 import com.studyroom.security.CurrentUser;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,13 @@ import org.springframework.transaction.annotation.Transactional;
  * {@code OPTIMISTIC_LOCK_CONFLICT}). A concurrent update committed between that check and this
  * transaction's own write is caught by {@code @Version}: the {@code UPDATE ... WHERE version = ?}
  * matches no row, and the same 409 follows. No update can silently overwrite another.
+ *
+ * <p><strong>Reservations block deactivation.</strong> A room or seat with a confirmed or
+ * checked-in reservation that hasn't ended can't be taken out of service: 409
+ * {@code ROOM_HAS_ACTIVE_RESERVATIONS} or {@code SEAT_HAS_ACTIVE_RESERVATIONS}, and nothing changes.
+ * Reservations are never cancelled to make room for a deactivation. A deactivation locks its row
+ * first and only then asks {@link ActiveReservations}: a booking has to lock the same row before it
+ * inserts, so the two can't both commit (docs/architecture.md, section 7.8).
  */
 @Service
 @Transactional
@@ -51,10 +59,14 @@ class RoomAdministrationService {
 
     private final RoomRepository rooms;
     private final SeatRepository seats;
+    private final ActiveReservations reservations;
+    private final Clock clock;
 
-    RoomAdministrationService(RoomRepository rooms, SeatRepository seats) {
+    RoomAdministrationService(RoomRepository rooms, SeatRepository seats, ActiveReservations reservations, Clock clock) {
         this.rooms = rooms;
         this.seats = seats;
+        this.reservations = reservations;
+        this.clock = clock;
     }
 
     // ---- Reading ----
@@ -157,16 +169,28 @@ class RoomAdministrationService {
      * Activates or deactivates a room. Its seats keep their own status, so a reactivated room comes
      * back exactly as it was. Setting the status it already has changes nothing.
      *
+     * <p>A deactivation locks the room's row ({@code FOR NO KEY UPDATE}) before anything else, then
+     * refuses while any of its seats has a reservation that blocks it ({@link ActiveReservations}).
+     * The lock waits for every booking in the room under way, which holds the row's shared lock, and
+     * makes every later one wait until this transaction ends. Activating needs neither.
+     *
      * @throws ResourceNotFoundException       if no room has this id
-     * @throws ResourceConflictException       if the request's version isn't the room's
+     * @throws ResourceConflictException       if the request's version isn't the room's, or
+     *         ({@code ROOM_HAS_ACTIVE_RESERVATIONS}) if a reservation blocks the deactivation
      * @throws OptimisticLockingFailureException if another update was committed meanwhile
      */
     public AdminRoomDetailsResponse changeRoomStatus(long id, UpdateRoomStatusRequest request, CurrentUser admin) {
-        Room room = findRoom(id);
+        Room room = request.active() ? findRoom(id) : rooms.lockForUpdate(id).orElseThrow(() -> roomNotFound(id));
         requireVersion("Room", id, room.getVersion(), request.version());
         if (request.active()) {
             room.activate();
-        } else {
+        } else if (room.isActive()) {
+            if (reservations.existForRoom(id, clock.instant())) {
+                throw new ResourceConflictException(ErrorCode.ROOM_HAS_ACTIVE_RESERVATIONS, "Room " + id
+                        + " has confirmed or checked-in reservations that haven't ended, so it can't be deactivated. "
+                        + "Nothing was changed. Reservations are never cancelled automatically: cancel them first, "
+                        + "or deactivate the room once they have ended.");
+            }
             room.deactivate();
         }
         rooms.flush();
@@ -209,14 +233,29 @@ class RoomAdministrationService {
     /**
      * Changes the fields the request gives and keeps the others. The seat never changes rooms.
      *
+     * <p>A request that retires the seat ({@code active: false}) locks the seat's row
+     * ({@code FOR NO KEY UPDATE}) before anything else, then refuses while the seat has a
+     * reservation that blocks it ({@link ActiveReservations}). The lock waits for a booking of the
+     * seat under way, and makes every later one wait until this transaction ends. Any other change
+     * needs neither.
+     *
      * @throws ResourceNotFoundException       if no seat has this id
-     * @throws ResourceConflictException       if the request's version isn't the seat's
+     * @throws ResourceConflictException       if the request's version isn't the seat's, or
+     *         ({@code SEAT_HAS_ACTIVE_RESERVATIONS}) if a reservation blocks the retirement
      * @throws OptimisticLockingFailureException if another update was committed meanwhile
      * @throws DataIntegrityViolationException if another seat of the room has the new label
      */
     public AdminSeatResponse updateSeat(long id, UpdateSeatRequest request, CurrentUser admin) {
-        Seat seat = seats.findById(id).orElseThrow(() -> ResourceNotFoundException.of("Seat", id));
+        boolean retiring = Boolean.FALSE.equals(request.active());
+        Seat seat = (retiring ? seats.lockForUpdate(id) : seats.findById(id))
+                .orElseThrow(() -> ResourceNotFoundException.of("Seat", id));
         requireVersion("Seat", id, seat.getVersion(), request.version());
+        if (retiring && seat.isActive() && reservations.existForSeat(id, clock.instant())) {
+            throw new ResourceConflictException(ErrorCode.SEAT_HAS_ACTIVE_RESERVATIONS, "Seat " + id
+                    + " has confirmed or checked-in reservations that haven't ended, so it can't be retired. "
+                    + "Nothing was changed. Reservations are never cancelled automatically: cancel them first, "
+                    + "or retire the seat once they have ended.");
+        }
         if (request.label() != null) {
             seat.relabel(request.label());
         }
