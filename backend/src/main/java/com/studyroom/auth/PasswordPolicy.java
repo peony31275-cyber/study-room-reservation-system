@@ -24,10 +24,11 @@ import java.util.Optional;
  *       that way again.</li>
  * </ul>
  *
- * <p>Registration enforces all of them ({@link ValidPassword}). Login applies only the rules that
- * decide which bytes BCrypt would compare: well-formedness and the upper limit.
+ * <p>Registration enforces all of them ({@link ValidPassword}), and so does the demo-data seeder for
+ * the demo password. Login applies only the rules that decide which bytes BCrypt would compare:
+ * well-formedness and the upper limit.
  */
-final class PasswordPolicy {
+public final class PasswordPolicy {
 
     static final int MIN_BYTES = 8;
     static final int MAX_BYTES = 72;
@@ -44,7 +45,7 @@ final class PasswordPolicy {
      * Why the password breaks the rules, as a message for the client, or empty if it doesn't. The
      * message never quotes the password.
      */
-    static Optional<String> problemWith(String password) {
+    public static Optional<String> problemWith(String password) {
         if (!isWellFormed(password)) {
             return Optional.of(MALFORMED);
         }

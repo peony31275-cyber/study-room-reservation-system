@@ -1,11 +1,12 @@
 # Architecture
 
 This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–7 (with the
+design and notes which phase implements each part. **Current status:** Phase 1, Steps 1–8 (with the
 Step 6.1 hardening) are implemented: the project skeleton, the local PostgreSQL database, the
 persistence layer, the `app_user`, `room`, `seat` and `room_amenity` tables, RFC 9457 error
 handling, stateless JWT security (login, `/users/me`, role-based access authorized against the
-database on every request), and student registration. Everything else described here is planned.
+database on every request), student registration, and development demo data. Everything else
+described here is planned.
 
 ## Contents
 
@@ -41,8 +42,9 @@ database on every request), and student registration. Everything else described 
 **Out of scope for now:** whole-room group bookings, payments, email or push notifications,
 multi-campus tenancy, and WebSocket push updates.
 
-**Demo dataset** (development profile only): 10 study rooms, 120 seats, one administrator, several
-students and realistic sample reservations.
+**Demo dataset** (development profile only, on explicit request): 10 study rooms with 120 seats on
+three floors, one administrator and ten students (Step 8, §6.3). Sample reservations join it once
+reservations exist (Phase 2).
 
 ## 2. Design principles
 
@@ -79,14 +81,15 @@ students and realistic sample reservations.
 
 | Module | Responsibility | Phase |
 |---|---|---|
-| `auth` | Login: `AuthController`, `AuthService` (Step 6); student registration: `RegistrationService`, `RegistrationRequest`, and `PasswordPolicy`, which login shares (Step 7) | 1 |
-| `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6); `AccountStatus`, the per-request authorization lookup (Step 6.1); `registerStudent`, the only way accounts are created (Step 7) | 1 |
+| `auth` | Login: `AuthController`, `AuthService` (Step 6); student registration: `RegistrationService`, `RegistrationRequest`, and `PasswordPolicy`, which login and the demo seeder share (Step 7) | 1 |
+| `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6); `AccountStatus`, the per-request authorization lookup (Step 6.1); `registerStudent`, the only method that creates accounts (Step 7; the development-only demo seeder inserts its own with SQL, §6.3) | 1 |
 | `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for students and management for admins later | 1 |
 | `reservation` | Booking, cancellation, check-in, no-show detection, completion; admin reservation management | 2–3 |
 | `availability` | Availability queries (Phase 2) and cache-aside caching (Phase 3) | 2–3 |
 | `security` | Spring Security configuration, token issuing (`TokenService`) and validation, access rules, `CurrentUser` (Step 6); each request's account loaded from the database (`AccountPrincipalConverter`, Step 6.1) | 1 |
 | `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types | 1 |
 | `config` | Application-wide configuration: `Clock`, JPA auditing, OpenAPI metadata | 1 |
+| `demo` | Development demo data: `DemoCatalog`, the dataset, and `DemoDataSeeder`, which writes whatever part of it is missing when the `dev` profile and `app.demo.seed-enabled=true` are both active (Step 8, §6.3) | 1 |
 
 **Layering rules**
 
@@ -98,6 +101,10 @@ students and realistic sample reservations.
   loading can't leak into the web layer.
 - Modules call each other only through services, never through another module's repositories.
   Repositories are package-private, so the compiler enforces this.
+- **One deliberate exception: `demo`.** Like a migration, it inserts rows into the `user` and `room`
+  modules' tables with SQL instead of calling those modules. `user` deliberately has no public way
+  to create an administrator, and production code shouldn't gain one just for demo data. It runs
+  only in the `dev` profile, on explicit request (§6.3).
 - Admin endpoints live in the module they administer (for example `AdminRoomController` in `room`)
   and are guarded by role.
 - There's no Lombok or MapStruct. Records and explicit mapping keep the code obvious.
@@ -381,6 +388,105 @@ Room ── {Amenity}      @ElementCollection Set<Amenity> in room_amenity, load
   (seat → room → id). Without it, Spring Data would resolve `RoomId` to the unmapped
   `Seat.getRoomId()` getter.
 
+### 6.3 Demo data (implemented in Step 8)
+
+Package `com.studyroom.demo`. `DemoCatalog` defines the dataset as plain records, and
+`DemoDataSeeder`, an `ApplicationRunner`, writes whatever part of it is missing at startup.
+
+**The dataset**
+
+| Type | Rooms (seats) | Floors |
+|---|---|---|
+| `QUIET` | Q01 (20), Q02 (16), Q03 (16), Q04 (12) | 2, 3 |
+| `GROUP` | G01 (6), G02 (6), G03 (8), G04 (8) | 1, 2 |
+| `COMPUTER` | C01 (14), C02 (14) | 1 |
+
+- **Rooms.** 10 rooms with 120 seats: four on floor 1, four on floor 2, two on floor 3. Each has a
+  name, a description and its own opening hours, between 07:30 and 23:00.
+- **Amenities** suit the room type: none in quiet rooms; a whiteboard in every group room, most with
+  a projector or display screen too; monitors in the labs, with a projector or a display screen.
+  12 in all.
+- **Seats.** Lettered rows of numbered desks (`A1`, `A2`, …, `B1`) in quiet and group rooms, and
+  workstations `PC01` to `PC14` in the labs. Power outlets are at the row ends in quiet rooms (at
+  every desk in Q04) and at every seat elsewhere: 92 seats. 26 seats are by a window.
+- **Accounts.** `admin@example.test` (`ADMIN`) and `student01@example.test` to
+  `student10@example.test` (`STUDENT`), all enabled. `.test` is a reserved top-level domain
+  (RFC 6761), so no real mailbox can be behind them.
+
+**When it runs**
+
+- **Only with the `dev` profile and the setting together.** The bean is annotated
+  `@Profile("dev")` and `@ConditionalOnBooleanProperty("app.demo.seed-enabled")`.
+  `application-dev.yml` sets the flag to `false`, and no other configuration defines it. So an
+  ordinary `dev` start doesn't seed, and neither does another environment that sets the flag by
+  mistake: it has no seeder at all.
+- **Once per startup,** as an `ApplicationRunner`, after the application context has started.
+- **The demo password** comes from `STUDYROOM_DEMO_PASSWORD` (the environment or `.env`) through
+  `app.demo.password`, with no default. When seeding is on, the constructor checks it against the
+  registration rules (`PasswordPolicy`, §10.4). A missing or invalid password stops the startup,
+  with a message that never quotes it.
+
+**Idempotent, and it never changes what exists**
+
+- **PostgreSQL decides what's missing.** Every write is an `INSERT ... ON CONFLICT DO NOTHING` on a
+  unique key: the room code or the email. The insert itself decides, so there's no
+  check-then-insert race, and several instances seeding at once still create every record exactly
+  once. (An account is looked up first only to skip the BCrypt work when it exists.)
+- **No UPDATE, no DELETE.** Existing rooms, seats, amenities and accounts are never modified, nor
+  are passwords, roles, names or enabled flags, nor unrelated data.
+- **An existing account is never promoted.** Registration is public, so someone could register
+  `admin@example.test` before the first seeding. That account stays a `STUDENT`, the seeder logs a
+  warning, and the dataset has no administrator until a developer resolves it by hand.
+- **A demo room code that's taken** is skipped together with the room's seats and amenities. If the
+  existing room's type or seat count differs from the demo room's, a warning says so.
+- **Partial data is completed.** Missing rooms and accounts are created; the existing ones keep
+  their ids.
+
+**Transactions**
+
+- **One transaction per room** for the room, its amenities and its seats: a room never exists
+  without its seats. The room's `ON CONFLICT` decides whether its seats are written at all.
+- **One autocommit INSERT per account.** The BCrypt hash is computed before, outside any
+  transaction, and only for an account that's missing, so a repeated run hashes nothing. Every
+  account gets its own salt, so the hashes differ even though the password is shared.
+- **A failed run leaves only complete records,** and the next run adds the rest.
+
+**Why SQL instead of the modules' services**
+
+- **No new production API.** The repositories are package-private (§4), and `user` deliberately
+  offers no public way to create an administrator (§10.4). Room management arrives in Step 10.
+- **The same rules as the application's own writes.** The seeder uses the entities' normalization
+  (`Room.normalizeCode`, `Seat.normalizeLabel`, `User.normalizeEmail`) and the application's
+  `PasswordEncoder` bean. It takes timestamps from the injected `Clock`, truncated to microseconds,
+  as JPA auditing does. The schema's constraints check every row, as they do for any writer.
+- **Proven compatible.** `DemoDataSeederIT` loads the rows through the JPA mappings, and logs in
+  with every account.
+
+**Why not a Flyway migration.** Migrations run in every environment and become permanent history;
+demo data belongs to development only and must stay optional. Flyway keeps owning the schema
+alone: V1 and V2 are unchanged, and no migration contains demo data.
+
+**Logging.** One INFO summary per run, such as `Demo data: 10 of 10 rooms created with 120 seats
+(0 already present); 11 of 11 accounts created (0 already present)`, plus one WARN per conflict.
+Never the password or a hash.
+
+**Tests**
+
+- `DemoCatalogTest` checks the dataset itself, without Spring.
+- `DemoDataSeederGateTest` runs Spring's own condition evaluation (`ApplicationContextRunner`, with
+  stand-in beans). The seeder exists only with both the profile and the setting, and the password
+  checks stop the startup.
+- `DemoDataSeederIT` seeds real PostgreSQL and drives the result over HTTP. Its context enables the
+  setting without the `dev` profile, which proves the setting alone doesn't seed. The tests then
+  construct the seeder themselves. They cover:
+  - counts, types and the JPA mappings;
+  - BCrypt hashes, and login and authorization for every account;
+  - repeated runs, checked against full-table snapshots;
+  - changes made after seeding, partial data and conflicts;
+  - the never-promoted administrator address;
+  - three concurrent seeders;
+  - the log.
+
 ## 7. Reservation correctness and concurrency control
 
 ### 7.1 The race
@@ -654,7 +760,8 @@ the same English text whatever the JVM's locale.
 
 **Role security.**
 - **The server assigns the role.** `UserService.registerStudent` has no role parameter: an account
-  created there can only be a `STUDENT`, enabled.
+  created there can only be a `STUDENT`, enabled. The only other writer of accounts is the
+  development-only demo seeder (§6.3), which never changes the role of an existing account.
 - **`role` and `enabled` are rejected, not ignored.** A request that tries to choose either gets 400
   `VALIDATION_FAILED`, with that field in `fieldErrors`. Both members are hidden from the OpenAPI
   schema: they exist only to be refused.
@@ -1053,7 +1160,8 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | Optimistic locking | `@PostgresJpaTest` with the test transaction switched off; explicit `TransactionTemplate` boundaries | Failsafe (`*IT`) | `RoomOptimisticLockingIT`: interleaved, committed transactions **(implemented)** |
 | Database role | Testcontainers + Flyway API, no Spring | Failsafe (`*IT`) | `DatabaseRoleIT`: the role script, and all migrations run as the non-superuser role **(implemented)** |
 | Security over real HTTP | `@SpringBootTest(RANDOM_PORT)` + Testcontainers; fixture accounts (`TestUsers`), changed with plain SQL behind their tokens' back; hand-built tokens (`TestJwts`); test-only probes (`SecurityProbes`) | Failsafe (`*IT`) | `AuthenticationIT`: login, token claims, `/users/me`, indistinguishable rejections, nothing secret logged. `SecurityRulesIT`: public and protected paths, invalid tokens, roles, method security, actuator, docs and discovery exposure, no sessions. `DatabaseBackedAuthorizationIT`: disabled, re-enabled, deleted, demoted and promoted accounts with tokens issued before the change. `DatabaseOutageIT`: the database stopped mid-test. `RegistrationIT`: register, then log in, then `/users/me`; duplicates, including 12 concurrent registrations of one email; rejected input and roles; nothing secret leaked. **(implemented)** |
-| Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds |
+| Demo data | `ApplicationContextRunner` with stand-in beans; `@SpringBootTest(RANDOM_PORT)` + Testcontainers | Surefire (`*Test`), Failsafe (`*IT`) | `DemoCatalogTest`: the dataset. `DemoDataSeederGateTest`: the profile-and-setting gate and the password checks. `DemoDataSeederIT`: seeding real PostgreSQL, the seeded accounts logging in, repeated and concurrent runs, partial and conflicting data, the administrator address never promoted **(implemented)** |
+| Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Already applied to registration (12 at once) and demo seeding (3 seeders at once) **(implemented)**; bookings in Phase 2. |
 | Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, OpenAPI document with its Bearer scheme and the public registration, Swagger UI, protected actuator paths **(implemented)** |
 
 - **`./mvnw test`** runs only the fast unit and slice tests, with no Docker needed.
@@ -1084,6 +1192,9 @@ Spring Security rejects requests in its filter chain, before any controller runs
 - **The outage test has a database of its own.** `DatabaseOutageIT` stops its PostgreSQL container
   halfway through. A unique property gives it a context, and so a container, no other class shares,
   and `@DirtiesContext` closes that context afterwards.
+- **So does the demo-data test.** `DemoDataSeederIT` commits what it seeds. Its unique property
+  (`app.demo.seed-enabled=true`) gives it its own context and container, and each test removes the
+  demo rows first, so every test starts from the same state.
 
 ## 14. Repository layout
 
@@ -1108,12 +1219,12 @@ Spring Security rejects requests in its filter chain, before any controller runs
 │       │   ├── user/  room/  reservation/  availability/
 │       │   ├── security/                Spring Security, JWT issuing and validation, CurrentUser
 │       │   ├── config/                  Clock, JPA auditing, OpenAPI
-│       │   └── common/                  persistence base class; error handling, shared web types
+│       │   ├── common/                  persistence base class; error handling, shared web types
+│       │   └── demo/                    demo dataset and its opt-in seeder, dev profile only (Step 8)
 │       ├── main/resources/
 │       │   ├── application.yml          shared defaults; no credentials
-│       │   ├── application-dev.yml      local development database
-│       │   ├── db/migration/            Flyway migrations (V1__create_app_user.sql, ...)
-│       │   └── db/seed/                 demo data, development profile only (Phase 1, Step 8)
+│       │   ├── application-dev.yml      local development database; demo-data settings (off)
+│       │   └── db/migration/            Flyway migrations (V1__create_app_user.sql, ...)
 │       ├── test/java/com/studyroom/     *Test = unit/slice, *IT = integration;
 │       │                                support/ = Testcontainers config, test clock, token helpers
 │       └── test/resources/config/       test-only settings, such as the test signing key
@@ -1142,7 +1253,7 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | 6 | JWT security: login and `/users/me` | Done |
 | 6.1 | Security hardening: authorization from the database on every request; the superuser password kept out of the backend | Done |
 | 7 | Student registration | Done |
-| 8 | Demo seed data (development profile) | Planned |
+| 8 | Demo data for the development profile: an opt-in, idempotent seeder | Done |
 | 9 | Room browsing API | Planned |
 | 10 | Admin room and seat management | Planned |
 | 11 | API docs polish, README, GitHub Actions CI | Planned |
@@ -1165,6 +1276,9 @@ Spring Security rejects requests in its filter chain, before any controller runs
 | Public registration costs one BCrypt computation per valid request, and nothing limits the rate yet | Invalid requests are rejected before hashing, and the hash runs outside any transaction, so it holds no database connection. Rate limiting arrives in Phase 3. |
 | Passwords aren't Unicode-normalized, so the same visible text typed with a different composition (`é` precomposed or decomposed) is a different password | Deliberate: a password is never silently changed. Most input methods produce the precomposed form. If it causes trouble, NFC normalization can be applied at both registration and login, for new passwords. |
 | Email addresses are limited to ASCII | Keeps Java's and PostgreSQL's lower-casing, and so uniqueness, exactly in step, and rules out look-alike letters. Internationalized addresses can be added later with an explicit normalization rule. |
+| All demo accounts share one password, and one of them is an administrator | Development only: the seeder exists only with the `dev` profile and an explicit setting. The password is never in the repository: each developer chooses it in the git-ignored `.env`, and it must pass the registration rules. The addresses use the reserved `.test` domain. Never seed a database that other people can reach. |
+| Someone could register a demo address, such as `admin@example.test`, before the first seeding, hoping the seeder promotes it | It never changes an existing account: the account stays a student, and the seeder logs the conflict (`DemoDataSeederIT`) |
+| The seeder runs after the web server has started, so for the second or so that seeding takes on an empty database, requests can see part of the dataset | Development only. Each room appears together with its seats and amenities, in one transaction. |
 | Spring MVC's debug logging would print rejected field values, passwords included | Resolved in Step 7: `ExceptionHandlerExceptionResolver` is pinned to INFO and request DTOs redact `toString()`; `AuthControllerTest` checks this with `org.springframework.web` at DEBUG. The servlet container's own debug logging still prints raw requests. |
 | One shared HS256 secret: whoever holds it can mint tokens for any role | Never in source or logs, at least 256 bits, checked at startup. Rotating it logs everyone out. Switch to an asymmetric key if another service must verify tokens. |
 | A rejected login's 401 carries no `WWW-Authenticate` challenge, which RFC 9110 asks of every 401 | The login doesn't use HTTP authentication, so no challenge applies; clients switch on `INVALID_CREDENTIALS`. Protected endpoints send RFC 6750 challenges. |

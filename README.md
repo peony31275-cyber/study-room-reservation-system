@@ -9,12 +9,12 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: early development (Phase 1, foundation).** Steps 1–7 (with the Step 6.1 security
+> **Status: early development (Phase 1, foundation).** Steps 1–8 (with the Step 6.1 security
 > hardening) are complete: the project skeleton, the local PostgreSQL database, the persistence
 > layer, the schema for user accounts, rooms, seats and amenities, RFC 9457 error handling,
 > stateless JWT security (login, `/users/me`, role-based access checked against the database on
-> every request), and student registration. Items marked *planned* below don't exist yet. See the
-> [roadmap](#roadmap).
+> every request), student registration, and development demo data. Items marked *planned* below
+> don't exist yet. See the [roadmap](#roadmap).
 
 ## Tech stack
 
@@ -68,6 +68,9 @@ On first start, Flyway creates the schema in the local database. Then open
 <http://localhost:8080/actuator/health> (expect `{"status":"UP"}`) or
 <http://localhost:8080/swagger-ui.html>. Stop the backend with Ctrl+C.
 
+The database starts empty. For rooms, seats and accounts to try the API with, seed the
+[demo data](#demo-data-development-only).
+
 The quotes around `-Dspring-boot.run.profiles=dev` matter in PowerShell, which otherwise splits
 the argument at the dots. In bash, use `./mvnw` and no quotes are needed.
 
@@ -101,6 +104,7 @@ it.
 | `POSTGRES_PASSWORD` | `infra/postgres/superuser.env` | The PostgreSQL container only | The bootstrap superuser's password. Applied only when the volume is first initialized. |
 | `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | `.env` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
 | `STUDYROOM_JWT_SECRET` | `.env` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
+| `STUDYROOM_DEMO_PASSWORD` | `.env` | `dev` profile, only while seeding demo data | The password of every demo account: 8 to 72 bytes in UTF-8. Empty in the template. Never commit it. |
 
 - **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
   Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
@@ -125,6 +129,109 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 
 The API docs are off by default, and in that case their paths don't exist. A demo deployment can
 turn them on with `SPRINGDOC_API_DOCS_ENABLED=true` and `SPRINGDOC_SWAGGER_UI_ENABLED=true`.
+
+## Demo data (development only)
+
+The backend can fill the local database with a demo dataset: ten study rooms with 120 seats on
+three floors, one administrator and ten students. It never runs by default, and never outside the
+`dev` profile.
+
+**Seeding it** (Windows PowerShell, from the repository root):
+
+```powershell
+# Once: a password for every demo account, written into .env (8 to 72 bytes; this one is random)
+$d = New-Object byte[] 12; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($d)
+(Get-Content .env) -replace '^STUDYROOM_DEMO_PASSWORD=.*', "STUDYROOM_DEMO_PASSWORD=Demo-$([Convert]::ToBase64String($d))" | Set-Content .env
+
+# Then start the backend with seeding switched on, explicitly
+cd backend
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev" "-Dspring-boot.run.arguments=--app.demo.seed-enabled=true"
+# or, after a build, the packaged jar:
+java -jar target\study-room-reservation-0.1.0-SNAPSHOT.jar --spring.profiles.active=dev --app.demo.seed-enabled=true
+```
+
+The log reports what was created:
+
+```text
+Demo data: 10 of 10 rooms created with 120 seats (0 already present); 11 of 11 accounts created (0 already present)
+```
+
+- **Running it again changes nothing.** The next run reports
+  `0 of 10 rooms created with 0 seats (10 already present); 0 of 11 accounts created (11 already present)`.
+- **An `.env` from before Step 8** has no `STUDYROOM_DEMO_PASSWORD=` line, so the command above
+  finds nothing to replace. Add the line yourself (see `.env.example`).
+- **In bash:** `sed -i "s|^STUDYROOM_DEMO_PASSWORD=.*|STUDYROOM_DEMO_PASSWORD=Demo-$(openssl rand -base64 12)|" .env`.
+
+**When it runs.** Only when both of these hold, so neither a forgotten setting nor another profile
+can seed by accident:
+
+- the `dev` profile is active, and
+- `app.demo.seed-enabled=true`, as a command-line argument like above or as the environment
+  variable `APP_DEMO_SEED_ENABLED=true`. It defaults to `false`.
+
+While seeding is enabled, `STUDYROOM_DEMO_PASSWORD` is required: without it, or if it breaks the
+[registration rules](#security), the backend stops at startup with a message that never quotes it.
+
+**What it never does.** It only adds what's missing; it never updates or deletes anything.
+
+- **Existing accounts** keep their password, role, name and enabled flag. An account that already
+  uses a demo address is **never promoted**: if someone registered `admin@example.test` first, it
+  stays a student, and the log warns about it.
+- **Existing rooms** keep their seats and amenities. A room that already holds a demo code but
+  differs from the demo room is left alone, with a warning.
+- **Unrelated data** isn't touched at all.
+- **Several instances starting at once** still create every record exactly once: PostgreSQL's
+  unique constraints decide (`INSERT ... ON CONFLICT DO NOTHING`).
+
+**The rooms:**
+
+| Code | Name | Floor | Type | Seats | Open | Amenities |
+|---|---|---|---|---|---|---|
+| Q01 | Main Quiet Reading Room | 2 | QUIET | 20 | 08:00–22:00 | None |
+| Q02 | East Quiet Study | 2 | QUIET | 16 | 08:00–22:00 | None |
+| Q03 | Silent Study Room | 3 | QUIET | 16 | 07:30–23:00 | None |
+| Q04 | Postgraduate Reading Room | 3 | QUIET | 12 | 09:00–21:00 | None |
+| G01 | Maple Group Room | 1 | GROUP | 6 | 08:00–22:00 | Whiteboard, display screen |
+| G02 | Cedar Group Room | 1 | GROUP | 6 | 08:00–22:00 | Whiteboard |
+| G03 | Birch Project Room | 2 | GROUP | 8 | 08:00–22:00 | Whiteboard, projector |
+| G04 | Willow Seminar Room | 2 | GROUP | 8 | 09:00–21:00 | Whiteboard, projector, display screen |
+| C01 | Computer Lab 1 | 1 | COMPUTER | 14 | 08:00–21:00 | Monitors, projector |
+| C02 | Digital Media Lab | 1 | COMPUTER | 14 | 09:00–21:00 | Monitors, display screen |
+
+- **Seat labels:** lettered rows of numbered desks (`A1`, `A2`, ..., `B1`) in quiet and group rooms,
+  and workstations `PC01` to `PC14` in the labs.
+- **Power outlets** are at the end of each row in quiet rooms, at every desk in Q04, and at every
+  seat in group rooms and labs: 92 seats in all.
+- **Window seats:** 26.
+
+**The accounts** all share the password from `STUDYROOM_DEMO_PASSWORD`:
+
+| Email | Role | Name |
+|---|---|---|
+| `admin@example.test` | `ADMIN` | Demo Administrator |
+| `student01@example.test` to `student10@example.test` | `STUDENT` | Ava Thompson, Liam Chen, Sofia Garcia, Noah Okafor, Mia Kowalski, Ethan Nguyen, Zara Ahmed, Lucas Rossi, Hana Suzuki, Omar Haddad |
+
+`.test` is a reserved top-level domain (RFC 6761), so no real person can own these addresses.
+
+**Logging in as a demo account** (repository root, backend running):
+
+```powershell
+$demoPassword = (Get-Content .env | Where-Object { $_ -like 'STUDYROOM_DEMO_PASSWORD=*' } | Select-Object -First 1) -replace '^STUDYROOM_DEMO_PASSWORD=', ''
+$credentials = @{ email = "admin@example.test"; password = $demoPassword } | ConvertTo-Json
+$login = Invoke-RestMethod -Method Post http://localhost:8080/api/v1/auth/login -ContentType "application/json" -Body $credentials
+Invoke-RestMethod http://localhost:8080/api/v1/users/me -Headers @{ Authorization = "Bearer $($login.accessToken)" }
+```
+
+**Checking the database:**
+
+```powershell
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.room_type, count(DISTINCT r.id) AS rooms, count(s.id) AS seats FROM room r JOIN seat s ON s.room_id = r.id GROUP BY r.room_type ORDER BY r.room_type;"
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r.floor, r.name, count(s.id) AS seats FROM room r LEFT JOIN seat s ON s.room_id = r.id GROUP BY r.id ORDER BY r.code;"
+docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT email, role, enabled FROM app_user WHERE email LIKE '%@example.test' ORDER BY email;"
+```
+
+Expect `COMPUTER` 2 rooms with 28 seats, `GROUP` 4 with 28 and `QUIET` 4 with 64, then the ten rooms
+with their seats, and one `ADMIN` with ten `STUDENT`s.
 
 ## Building and testing
 
@@ -172,6 +279,9 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `DatabaseBackedAuthorizationIT` | Real PostgreSQL, tokens from real logins, accounts then changed with SQL: disabled, re-enabled, deleted, demoted, promoted; a stale `ADMIN` claim; an account that doesn't exist |
 | `DatabaseOutageIT` | PostgreSQL stopped mid-test: every request with a valid token, and the login, answer 500; nothing gets through |
 | `ApplicationSmokeIT` | The whole app over HTTP: health, probes, OpenAPI with its Bearer scheme and the public registration (201, three fields), Swagger UI, protected actuator endpoints, problem responses for unknown paths |
+| `DemoCatalogTest` | The demo dataset itself: 10 rooms and 120 seats in the specified distribution, three floors, values that fit the schema's constraints, amenities, seat labels, power outlets and window seats, eleven accounts at reserved `.test` addresses, and no password anywhere |
+| `DemoDataSeederGateTest` | Spring's own condition evaluation: the seeder exists only with the `dev` profile and `app.demo.seed-enabled=true` together, never with either alone or in another profile. A missing or rule-breaking demo password stops the startup without being quoted. |
+| `DemoDataSeederIT` | Seeding real PostgreSQL: exact counts, types, floors, seats and amenities read back through the JPA mappings; distinct BCrypt hashes; every demo account logs in, and only the administrator gets admin access. Seeding again changes nothing, not even ids or timestamps; later changes and unrelated accounts survive; partial data is completed; a taken room code or demo email is left alone and reported, never promoted; three seeders at once create every record exactly once; no password or hash in the log. |
 
 The test JVMs run in the `America/New_York` time zone, not UTC. That way any accidental time-zone
 conversion shows up on every machine, including UTC build servers.
@@ -303,6 +413,9 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 | The container stays `starting` or turns `unhealthy` | Check `docker compose logs postgres` and `docker inspect --format '{{json .State.Health}}' studyroom-postgres`. |
 | The backend fails with `Could not resolve placeholder 'STUDYROOM_DB_USERNAME'` | `.env` lacks the application-role variables, or the backend wasn't started from `backend/`. |
 | The backend fails with `Binding to target ... JwtProperties failed ... studyroom.security.jwt.secret`, or `... must be a Base64-encoded key of at least 32 bytes` | `STUDYROOM_JWT_SECRET` is missing, empty, not Base64 or too short. Generate a key as in the [quick start](#quick-start-windows-powershell). |
+| The backend stops with `Demo seeding is enabled ..., but no demo password is set`, or `The demo password (STUDYROOM_DEMO_PASSWORD) must ...` | Seeding was switched on without a usable demo password. Set `STUDYROOM_DEMO_PASSWORD` in `.env` as in [Demo data](#demo-data-development-only), or start without `--app.demo.seed-enabled=true`. |
+| No `Demo data:` line in the log, although `--app.demo.seed-enabled=true` was given | The `dev` profile isn't active. Seeding never runs in any other profile. |
+| The log warns `Demo data: room ... already exists as ...` or `Demo data: account ... already exists as ...` | A record with that demo code or email existed before, and differs from the demo's. The seeder never changes existing data, so it left that record alone and seeded everything else. |
 | `password authentication failed for user "studyroom_app"` | The role doesn't exist yet, or its password changed. Run the role script (see [The application role](#the-application-role)). |
 | `Validate failed ... checksum mismatch` at startup | An already-applied migration file was edited. Restore it and put the change in a new migration. |
 | `verify` fails with `Could not find a valid Docker environment` | Docker Desktop isn't running. The integration tests need it. |
@@ -506,8 +619,9 @@ A successful login answers with `Cache-Control: no-store`:
   catch { $stream = $_.Exception.Response.GetResponseStream(); $stream.Position = 0; (New-Object IO.StreamReader $stream).ReadToEnd() }
   ```
 
-- **The example credentials are illustrative.** There's no demo data yet (Step 8), so register
-  your own test accounts, and delete them when you're done:
+- **The example credentials are illustrative.** For ready-made accounts, seed the
+  [demo data](#demo-data-development-only) instead. Delete accounts you registered yourself when
+  you're done:
   `docker compose exec postgres psql -U studyroom -d studyroom -c "DELETE FROM app_user WHERE email = 'student@example.com';"`.
 
 **Registration rules.** The request is validated before anything is stored. Every violation is an
@@ -601,7 +715,9 @@ RFC 6750 `WWW-Authenticate` challenge:
 - **Passwords are stored as BCrypt hashes,** hashed at registration with the same encoder that
   verifies them at login. Both treat a password as its exact UTF-8 bytes, up to BCrypt's 72.
 - **Registration can't create administrators.** The server assigns the role, and the method that
-  creates accounts has no role parameter at all.
+  creates accounts has no role parameter at all. The only administrator the backend ever creates is
+  the development-only [demo](#demo-data-development-only) `admin@example.test`, and only if that
+  address is still free.
 - **Nothing secret leaves the server.** Passwords, hashes, tokens and the signing key are never
   logged or returned. The account responses have no password field. Request DTOs redact their
   `toString()`.
@@ -642,7 +758,8 @@ RFC 6750 `WWW-Authenticate` challenge:
 │       │   ├── availability/    availability queries and caching (planned)
 │       │   ├── security/        Spring Security: JWT issuing and validation, access rules, CurrentUser
 │       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class)
-│       │   └── config/          clock, JPA auditing, OpenAPI
+│       │   ├── config/          clock, JPA auditing, OpenAPI
+│       │   └── demo/            development demo data: the dataset and its opt-in seeder (dev profile only)
 │       ├── main/resources/
 │       │   ├── application.yml       shared settings (no credentials)
 │       │   ├── application-dev.yml   local development database
@@ -692,7 +809,7 @@ concurrency-control strategy, the reservation lifecycle, caching, security and t
   - [x] Step 6.1: security hardening (authorization from the database on every request; the
     superuser password kept out of the backend)
   - [x] Step 7: student registration
-  - [ ] Step 8: demo seed data
+  - [x] Step 8: development demo data (10 rooms, 120 seats, 1 administrator, 10 students)
   - [ ] Step 9: room browsing API
   - [ ] Step 10: admin room and seat management
   - [ ] Step 11: API docs polish and GitHub Actions CI

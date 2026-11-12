@@ -24,3 +24,12 @@ springdoc:
     enabled: true
   swagger-ui:
     enabled: true
+
+# Demo data: 10 rooms, 120 seats, 1 administrator and 10 students (com.studyroom.demo). Off unless
+# a run asks for it explicitly, with --app.demo.seed-enabled=true. Seeding is idempotent and never
+# changes existing rows. Every demo account gets the password from STUDYROOM_DEMO_PASSWORD (the
+# environment or .env), which is required only while seeding is enabled.
+app:
+  demo:
+    seed-enabled: false
+    password: ${STUDYROOM_DEMO_PASSWORD:}
