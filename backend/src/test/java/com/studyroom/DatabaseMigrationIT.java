@@ -3,6 +3,7 @@ package com.studyroom;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
 
+import com.studyroom.reservation.Reservation;
 import com.studyroom.room.Room;
 import com.studyroom.room.Seat;
 import com.studyroom.support.PostgresJpaTest;
@@ -16,6 +17,8 @@ import org.flywaydb.core.api.MigrationInfo;
 import org.flywaydb.core.api.MigrationState;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -50,7 +53,8 @@ class DatabaseMigrationIT {
                 .extracting(m -> m.getVersion().getVersion(), MigrationInfo::getDescription, MigrationInfo::getState)
                 .containsExactly(
                         tuple("1", "create app user", MigrationState.SUCCESS),
-                        tuple("2", "create room and seat", MigrationState.SUCCESS));
+                        tuple("2", "create room and seat", MigrationState.SUCCESS),
+                        tuple("3", "create reservation", MigrationState.SUCCESS));
         assertThat(flyway.validateWithResult().validationSuccessful)
                 .as("applied migrations match the files on the classpath")
                 .isTrue();
@@ -63,29 +67,39 @@ class DatabaseMigrationIT {
                         "SELECT installed_rank || ': V' || version || ' success=' || success "
                                 + "FROM flyway_schema_history ORDER BY installed_rank",
                         String.class))
-                .containsExactly("1: V1 success=true", "2: V2 success=true");
+                .containsExactly("1: V1 success=true", "2: V2 success=true", "3: V3 success=true");
     }
 
-    @Test
-    void v1IsUnchangedSinceItWasFirstApplied() {
-        // 1880941491 is the checksum Flyway recorded for V1 when it was first applied (Phase 1, Step 3).
-        // Applied migrations must never change; this test fails as soon as V1 is edited.
-        MigrationInfo v1 = Arrays.stream(flyway.info().applied())
-                .filter(migration -> migration.getVersion().getVersion().equals("1"))
+    /**
+     * Applied migrations must never change: each checksum below is the one Flyway recorded when the
+     * migration was first applied to the development database (V1 in Phase 1, Step 3; V2 in Step 4;
+     * V3 in Phase 2, Step 12). This test fails as soon as one of them is edited.
+     */
+    @ParameterizedTest(name = "V{0} is unchanged")
+    @CsvSource({
+            "1, V1__create_app_user.sql,      1880941491",
+            "2, V2__create_room_and_seat.sql, 866080864",
+            "3, V3__create_reservation.sql,   1890332250"})
+    void appliedMigrationsAreUnchangedSinceTheyWereFirstApplied(String version, String script, int checksum) {
+        MigrationInfo migration = Arrays.stream(flyway.info().applied())
+                .filter(applied -> applied.getVersion().getVersion().equals(version))
                 .findFirst()
                 .orElseThrow();
 
-        assertThat(v1.getScript()).isEqualTo("V1__create_app_user.sql");
-        assertThat(v1.getChecksum()).isEqualTo(1880941491);
+        assertThat(migration.getScript()).isEqualTo(script);
+        assertThat(migration.getChecksum()).isEqualTo(checksum);
     }
 
     @Test
     void flywayCreatedTheApplicationTables() {
         assertThat(jdbc.queryForList("""
-                        SELECT table_name FROM (VALUES ('app_user'), ('room'), ('seat'), ('room_amenity')) AS t(table_name)
+                        SELECT table_name
+                        FROM (VALUES (1, 'app_user'), (2, 'room'), (3, 'seat'), (4, 'room_amenity'), (5, 'reservation'))
+                             AS t(position, table_name)
                         WHERE to_regclass(table_name) IS NOT NULL
+                        ORDER BY position
                         """, String.class))
-                .containsExactly("app_user", "room", "seat", "room_amenity");
+                .containsExactly("app_user", "room", "seat", "room_amenity", "reservation");
     }
 
     @Test
@@ -96,7 +110,8 @@ class DatabaseMigrationIT {
         assertThat(entityManagerFactory.getProperties()).containsEntry("hibernate.hbm2ddl.auto", "validate");
         assertThat(entityManagerFactory.getMetamodel().getEntities())
                 .extracting(EntityType::getName)
-                .contains(User.class.getSimpleName(), Room.class.getSimpleName(), Seat.class.getSimpleName());
+                .contains(User.class.getSimpleName(), Room.class.getSimpleName(), Seat.class.getSimpleName(),
+                        Reservation.class.getSimpleName());
     }
 
     @Test

@@ -41,7 +41,15 @@ public final class DatabaseErrorTranslator {
     /**
      * Constraints with a specific API error, matched on constraint name and SQLSTATE. The names
      * come from the Flyway migrations. To give another constraint its own error, add an entry
-     * here; Phase 2 adds the reservation exclusion constraints this way.
+     * here.
+     *
+     * <p>The reservation exclusion constraints (V3) decide every booking conflict. When one
+     * reservation breaks both, the same student reserving the same seat twice, PostgreSQL checks the
+     * seat's constraint first, so the answer is {@link ErrorCode#SEAT_ALREADY_RESERVED}. A booking
+     * that loses a race against a simultaneous insert can be aborted by PostgreSQL's deadlock
+     * detector instead (SQLSTATE 40P01). That isn't an integrity error and never reaches this class:
+     * the booking workflow has to prevent it by locking first, or retry it (docs/architecture.md,
+     * section 7.4).
      */
     private static final List<KnownConstraint> KNOWN_CONSTRAINTS = List.of(
             new KnownConstraint("app_user_email_unique", UNIQUE_VIOLATION,
@@ -49,7 +57,11 @@ public final class DatabaseErrorTranslator {
             new KnownConstraint("room_code_unique", UNIQUE_VIOLATION,
                     ErrorCode.DUPLICATE_ROOM_CODE, "A room with this code already exists."),
             new KnownConstraint("seat_room_label_unique", UNIQUE_VIOLATION,
-                    ErrorCode.DUPLICATE_SEAT_LABEL, "This room already has a seat with this label."));
+                    ErrorCode.DUPLICATE_SEAT_LABEL, "This room already has a seat with this label."),
+            new KnownConstraint("reservation_seat_no_overlap", EXCLUSION_VIOLATION,
+                    ErrorCode.SEAT_ALREADY_RESERVED, "The seat is already reserved for an overlapping time."),
+            new KnownConstraint("reservation_user_no_overlap", EXCLUSION_VIOLATION,
+                    ErrorCode.OVERLAPPING_RESERVATION, "You already have a reservation for an overlapping time."));
 
     /** SQLSTATEs meaning "conflicts with existing data", as opposed to "the data itself is invalid". */
     private static final Set<String> CONFLICT_STATES =

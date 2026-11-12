@@ -36,11 +36,56 @@ class DatabaseErrorTranslatorTest {
         assertThat(translation.constraint()).isEqualTo(constraint);
     }
 
+    /**
+     * The two exclusion constraints that make double booking impossible (V3). Their SQLSTATE is
+     * 23P01, exclusion_violation, and the constraint name alone tells the two conflicts apart.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "reservation_seat_no_overlap | SEAT_ALREADY_RESERVED   | The seat is already reserved for an overlapping time.",
+            "reservation_user_no_overlap | OVERLAPPING_RESERVATION | You already have a reservation for an overlapping time."})
+    void theReservationExclusionConstraintsGetTheirOwnConflictCodes(String constraint, ErrorCode expected, String detail) {
+        Translation translation = translator.translate(thrownByJpa(exclusionError(constraint)));
+
+        assertThat(translation.code()).isEqualTo(expected);
+        assertThat(translation.code().status()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(translation.detail()).isEqualTo(detail);
+        assertThat(translation.recognized()).isTrue();
+        assertThat(translation.sqlState()).isEqualTo("23P01");
+        assertThat(translation.constraint()).isEqualTo(constraint);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "reservation_seat_no_overlap, SEAT_ALREADY_RESERVED",
+            "reservation_user_no_overlap, OVERLAPPING_RESERVATION"})
+    void theReservationConflictsAreRecognizedHoweverTheErrorIsWrapped(String constraint, ErrorCode expected) {
+        PSQLException overlap = exclusionError(constraint);
+        BatchUpdateException batch = new BatchUpdateException("Batch entry 0 was aborted", new int[0]);
+        batch.setNextException(overlap);
+
+        assertThat(translator.translate(thrownByJdbcTemplate(overlap)).code()).isEqualTo(expected);
+        assertThat(translator.translate(new DataIntegrityViolationException("batch failed", batch)).code())
+                .isEqualTo(expected);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"23505", "23503", "23514", "23000"})
+    void aReservationConstraintNameOnlyCountsAsAnExclusionViolation(String sqlState) {
+        Translation translation = translator.translate(thrownByJpa(postgresError(sqlState, "reservation_seat_no_overlap")));
+
+        assertThat(translation.recognized()).isFalse();
+        assertThat(translation.code()).isNotIn(ErrorCode.SEAT_ALREADY_RESERVED, ErrorCode.OVERLAPPING_RESERVATION);
+    }
+
     @ParameterizedTest
     @CsvSource({
             "23505, room_amenity_pkey",
             "23503, seat_room_fk",
             "23001, seat_room_fk",
+            "23503, reservation_seat_fk",
+            "23001, reservation_user_fk",
+            "23001, reservation_cancelled_by_fk",
             "23P01, some_future_exclusion_constraint"})
     void otherUniqueForeignKeyRestrictAndExclusionViolationsAreGenericConflicts(String sqlState, String constraint) {
         Translation translation = translator.translate(thrownByJpa(postgresError(sqlState, constraint)));
@@ -55,7 +100,11 @@ class DatabaseErrorTranslatorTest {
             "23514, room_hours_valid",
             "23502,",
             "23000, seat_room_id_immutable",
-            "22001,"})
+            "22001,",
+            "23514, reservation_end_after_start",
+            "23514, reservation_status_valid",
+            "23000, reservation_status_transition_allowed",
+            "23000, reservation_user_and_seat_immutable"})
     void otherIntegrityErrorsMeanInvalidDataNotAConflict(String sqlState, String constraint) {
         Translation translation = translator.translate(thrownByJdbcTemplate(postgresError(sqlState, constraint)));
 
@@ -106,6 +155,21 @@ class DatabaseErrorTranslatorTest {
                 .doesNotContain("insert");
     }
 
+    @ParameterizedTest
+    @CsvSource({"reservation_seat_no_overlap", "reservation_user_no_overlap"})
+    void theDetailOfAReservationConflictNeverContainsTheDatabaseMessage(String constraint) {
+        Translation translation = translator.translate(thrownByJpa(exclusionError(constraint)));
+
+        assertThat(translation.detail())
+                .doesNotContain(constraint)
+                .doesNotContain("conflicting key")
+                .doesNotContain("exclusion")
+                .doesNotContain("tstzrange")
+                .doesNotContain("Key (")
+                .doesNotContain("2026-11-20")
+                .doesNotContain("4711");
+    }
+
     @Test
     void survivesACyclicCauseChain() {
         RuntimeException first = new RuntimeException("first");
@@ -128,6 +192,23 @@ class DatabaseErrorTranslatorTest {
             fields.append('n').append(constraint).append('\0');
         }
         return new PSQLException(new ServerErrorMessage(fields.toString()));
+    }
+
+    /**
+     * An exclusion violation as PostgreSQL 18 reports it: the message names the constraint, and the
+     * detail quotes both conflicting keys, ids and time ranges included.
+     */
+    private static PSQLException exclusionError(String constraint) {
+        String fields = "SERROR\0"
+                + "VERROR\0"
+                + "C23P01\0"
+                + "Mconflicting key value violates exclusion constraint \"" + constraint + "\"\0"
+                + "DKey (seat_id, tstzrange(start_time, end_time, '[)'::text))=(4711, [\"2026-11-20 10:30:00+00\",\"2026-11-20 11:30:00+00\")) "
+                + "conflicts with existing key (seat_id, tstzrange(start_time, end_time, '[)'::text))=(4711, [\"2026-11-20 10:00:00+00\",\"2026-11-20 11:00:00+00\")).\0"
+                + "sreservation\0"
+                + "treservation\0"
+                + "n" + constraint + "\0";
+        return new PSQLException(new ServerErrorMessage(fields));
     }
 
     /** What a Spring Data JPA repository throws: Spring's exception, wrapping Hibernate's, wrapping the driver's. */

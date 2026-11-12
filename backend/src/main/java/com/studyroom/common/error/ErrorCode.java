@@ -59,6 +59,10 @@ public enum ErrorCode {
     DUPLICATE_SEAT_LABEL(HttpStatus.CONFLICT),
     /** The resource was changed by someone else since the client read it (stale version). */
     OPTIMISTIC_LOCK_CONFLICT(HttpStatus.CONFLICT),
+    /** The seat already has an active reservation (confirmed or checked in) for an overlapping time. */
+    SEAT_ALREADY_RESERVED(HttpStatus.CONFLICT),
+    /** The student already holds an active reservation for an overlapping time, on whichever seat. */
+    OVERLAPPING_RESERVATION(HttpStatus.CONFLICT),
 
     // ---- 500 Internal Server Error ----
 

@@ -3,7 +3,9 @@ package com.studyroom;
 import static com.studyroom.support.PostgresError.INSUFFICIENT_PRIVILEGE;
 import static com.studyroom.support.PostgresError.assertRejected;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
+import com.studyroom.support.PostgresError;
 import com.studyroom.support.TestcontainersConfiguration;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -88,18 +90,35 @@ class DatabaseRoleIT {
     }
 
     @Test
-    void applicationRoleCanCreateTheTrustedExtensionThatReservationsNeed() throws SQLException {
-        // The reservation constraints (Phase 2) need btree_gist. Rolled back, so nothing is left behind.
+    void applicationRoleInstalledTheTrustedExtensionThatTheReservationConstraintsNeed() {
+        // V3 creates btree_gist for the reservation exclusion constraints. The migrations ran as the
+        // application role, and the extension belongs to whoever created it: so the role installed it
+        // itself, without a superuser, as it will on the development database.
+        assertThat(superuser().queryForObject(
+                        "SELECT extowner::regrole::text FROM pg_extension WHERE extname = 'btree_gist'", String.class))
+                .isEqualTo(APP_ROLE);
+        assertThat(superuser().queryForList("""
+                        SELECT conname FROM pg_constraint
+                        WHERE conrelid = 'reservation'::regclass AND contype = 'x'
+                        ORDER BY conname
+                        """, String.class))
+                .containsExactly("reservation_seat_no_overlap", "reservation_user_no_overlap");
+    }
+
+    @Test
+    void applicationRoleCannotCreateAnExtensionThatIsNotTrusted() throws SQLException {
+        // Trusted extensions, such as btree_gist, are the only ones a non-superuser can create; dblink
+        // isn't one. Rolled back, so nothing is left behind even if the check failed.
         try (Connection connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), APP_ROLE, APP_PASSWORD)) {
             connection.setAutoCommit(false);
             try (Statement statement = connection.createStatement()) {
-                statement.execute("CREATE EXTENSION btree_gist");
+                Throwable thrown = catchThrowable(() -> statement.execute("CREATE EXTENSION dblink"));
+                assertThat(PostgresError.of(thrown).sqlState()).isEqualTo(INSUFFICIENT_PRIVILEGE);
             } finally {
                 connection.rollback();
             }
         }
-        assertThat(superuser().queryForObject(
-                        "SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'", Integer.class))
+        assertThat(superuser().queryForObject("SELECT count(*) FROM pg_extension WHERE extname = 'dblink'", Integer.class))
                 .isZero();
     }
 

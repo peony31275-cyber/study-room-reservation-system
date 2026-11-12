@@ -43,6 +43,8 @@ class ErrorCodeTest {
                 entry("DUPLICATE_ROOM_CODE", 409),
                 entry("DUPLICATE_SEAT_LABEL", 409),
                 entry("OPTIMISTIC_LOCK_CONFLICT", 409),
+                entry("SEAT_ALREADY_RESERVED", 409),
+                entry("OVERLAPPING_RESERVATION", 409),
                 entry("INTERNAL_SERVER_ERROR", 500)));
     }
 

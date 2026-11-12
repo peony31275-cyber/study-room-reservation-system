@@ -22,6 +22,14 @@ public record PostgresError(String sqlState, String constraint, String column) {
     public static final String FOREIGN_KEY_VIOLATION = "23503";
     public static final String UNIQUE_VIOLATION = "23505";
     public static final String CHECK_VIOLATION = "23514";
+    /** A row conflicts with another under an exclusion constraint, such as overlapping reservations. */
+    public static final String EXCLUSION_VIOLATION = "23P01";
+    /**
+     * PostgreSQL's deadlock detector aborted the transaction. Two transactions inserting conflicting
+     * rows at the same moment can each wait for the other's row; one of them gets this instead of
+     * {@link #EXCLUSION_VIOLATION}.
+     */
+    public static final String DEADLOCK_DETECTED = "40P01";
     public static final String INSUFFICIENT_PRIVILEGE = "42501";
 
     /** Finds the PostgreSQL error in the cause chain of {@code exception}. */

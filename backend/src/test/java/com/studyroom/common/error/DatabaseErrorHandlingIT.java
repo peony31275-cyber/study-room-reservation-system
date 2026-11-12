@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.jayway.jsonpath.DocumentContext;
 import com.jayway.jsonpath.JsonPath;
+import com.studyroom.reservation.Reservation;
 import com.studyroom.room.Room;
 import com.studyroom.room.RoomType;
 import com.studyroom.room.Seat;
@@ -97,6 +98,40 @@ class DatabaseErrorHandlingIT {
 
         assertProblem(response, HttpStatus.CONFLICT, ErrorCode.DUPLICATE_SEAT_LABEL, "/test/database/duplicate-seat-label");
         assertThat(response.body()).doesNotContain("seat_room_label_unique");
+    }
+
+    // ---- Reservation exclusion constraints: specific codes ----
+
+    @Test
+    void anOverlappingReservationOfTheSameSeatBecomes409SeatAlreadyReserved() throws Exception {
+        HttpResponse<String> response = post("/test/database/seat-already-reserved?code=RES-" + SEQUENCE.incrementAndGet());
+
+        DocumentContext json = assertProblem(response, HttpStatus.CONFLICT, ErrorCode.SEAT_ALREADY_RESERVED,
+                "/test/database/seat-already-reserved");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("The seat is already reserved for an overlapping time.");
+        assertThat(response.body()).doesNotContain(
+                "reservation_seat_no_overlap", "exclusion", "conflicting key", "tstzrange", "Key (", "2026-11-20");
+    }
+
+    @Test
+    void anOverlappingReservationOfTheSameStudentBecomes409OverlappingReservation() throws Exception {
+        HttpResponse<String> response = post("/test/database/overlapping-reservation?code=RES-" + SEQUENCE.incrementAndGet());
+
+        DocumentContext json = assertProblem(response, HttpStatus.CONFLICT, ErrorCode.OVERLAPPING_RESERVATION,
+                "/test/database/overlapping-reservation");
+        assertThat(json.read("$.detail", String.class)).isEqualTo("You already have a reservation for an overlapping time.");
+        assertThat(response.body()).doesNotContain(
+                "reservation_user_no_overlap", "exclusion", "conflicting key", "tstzrange", "Key (", "2026-11-20");
+    }
+
+    @Test
+    void aStatusChangeOutsideTheLifecycleBecomes400DataIntegrityViolation() throws Exception {
+        HttpResponse<String> response = post("/test/database/revived-reservation?code=RES-" + SEQUENCE.incrementAndGet());
+
+        DocumentContext json = assertProblem(response, HttpStatus.BAD_REQUEST, ErrorCode.DATA_INTEGRITY_VIOLATION,
+                "/test/database/revived-reservation");
+        assertThat(json.read("$.detail", String.class)).isEqualTo(DatabaseErrorTranslator.INVALID_DATA_DETAIL);
+        assertThat(response.body()).doesNotContain("reservation_status_transition_allowed", "CANCELLED", "cannot change");
     }
 
     // ---- Optimistic locking ----
@@ -244,6 +279,63 @@ class DatabaseErrorHandlingIT {
             entityManager.flush();
         }
 
+        /** Two students reserve one seat for overlapping times: the seat's exclusion constraint refuses the second. */
+        @Transactional
+        public void reserveOneSeatTwice(String roomCode) {
+            Seat seat = seatIn(roomCode);
+            User first = student(roomCode, "first");
+            User second = student(roomCode, "second");
+            entityManager.persist(new Reservation(first, seat, at("10:00"), at("12:00")));
+            entityManager.flush();
+            entityManager.persist(new Reservation(second, seat, at("11:00"), at("13:00")));
+            entityManager.flush();
+        }
+
+        /** One student reserves two seats for overlapping times: the student's exclusion constraint refuses the second. */
+        @Transactional
+        public void reserveTwoSeatsAtOnce(String roomCode) {
+            Seat seat = seatIn(roomCode);
+            Seat otherSeat = new Seat(seat.getRoom(), "A2", false, false);
+            entityManager.persist(otherSeat);
+            User student = student(roomCode, "only");
+            entityManager.persist(new Reservation(student, seat, at("10:00"), at("12:00")));
+            entityManager.flush();
+            entityManager.persist(new Reservation(student, otherSeat, at("11:00"), at("13:00")));
+            entityManager.flush();
+        }
+
+        /** A cancelled reservation set back to CONFIRMED with SQL: the lifecycle trigger refuses it. */
+        @Transactional
+        public void reviveACancelledReservation(String roomCode) {
+            Seat seat = seatIn(roomCode);
+            User student = student(roomCode, "reviver");
+            Reservation reservation = new Reservation(student, seat, at("10:00"), at("12:00"));
+            reservation.cancel(student, null, Instant.parse("2026-11-19T18:00:00Z"));
+            entityManager.persist(reservation);
+            entityManager.flush();
+            jdbc.update("UPDATE reservation SET status = 'CONFIRMED', cancelled_at = NULL, cancelled_by = NULL WHERE id = ?",
+                    reservation.getId());
+        }
+
+        private Seat seatIn(String roomCode) {
+            Room room = room(roomCode);
+            entityManager.persist(room);
+            Seat seat = new Seat(room, "A1", false, false);
+            entityManager.persist(seat);
+            return seat;
+        }
+
+        private User student(String roomCode, String name) {
+            User student = new User(name + "-" + roomCode.toLowerCase(Locale.ROOT) + "@example.com", "hash", "Probe Student",
+                    Role.STUDENT);
+            entityManager.persist(student);
+            return student;
+        }
+
+        private static Instant at(String time) {
+            return Instant.parse("2026-11-20T" + time + ":00Z");
+        }
+
         /** Commits the room, then merges a copy read before a concurrent change. */
         public void updateRoomFromAStaleCopy(String code) {
             Long id = transaction.execute(status -> {
@@ -330,6 +422,21 @@ class DatabaseErrorHandlingIT {
         @PostMapping("/duplicate-seat-label")
         void duplicateSeatLabel(@RequestParam String code) {
             probe.createTwoSeatsWithTheSameLabel(code);
+        }
+
+        @PostMapping("/seat-already-reserved")
+        void seatAlreadyReserved(@RequestParam String code) {
+            probe.reserveOneSeatTwice(code);
+        }
+
+        @PostMapping("/overlapping-reservation")
+        void overlappingReservation(@RequestParam String code) {
+            probe.reserveTwoSeatsAtOnce(code);
+        }
+
+        @PostMapping("/revived-reservation")
+        void revivedReservation(@RequestParam String code) {
+            probe.reviveACancelledReservation(code);
         }
 
         @PostMapping("/stale-room-update")
