@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.studyroom.support.PostgresJpaTest;
 import com.studyroom.support.SqlStatementRecorder;
 import java.time.Instant;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -163,6 +164,35 @@ class ReservationQueryPlansIT {
             assertThat(plan).containsPattern("reservation_(seat|user)_no_overlap")
                     .doesNotContain("Seq Scan on reservation", "reservation_seat_start_idx", "reservation_user_start_idx");
         }
+    }
+
+    @Test
+    void theReservationsNewOpeningHoursWouldLeaveOutAreCountedFromAnExclusionConstraintIndexNeverFromHistory() {
+        String plan = explainNative(ReservationRepository.NOT_ENDED_IN_ROOM_OUTSIDE_HOURS, Map.of("roomId", room,
+                "opensAt", LocalTime.of(8, 0), "closesAt", LocalTime.of(22, 0), "zone", "America/Los_Angeles", "now", NOW));
+
+        assertThat(plan).containsPattern("reservation_(seat|user)_no_overlap")
+                .doesNotContain("Seq Scan on reservation", "reservation_seat_start_idx", "reservation_user_start_idx");
+    }
+
+    @Test
+    void theReservationsNewOpeningHoursWouldLeaveOutAreReadInTheZonesLocalTime() {
+        Instant now = NOW.toInstant();
+        String losAngeles = "America/Los_Angeles";
+
+        // The slots start at 08:00 to 18:00 UTC, an hour each: 00:00 to 10:00 in Los Angeles, at -08:00 all
+        // fortnight. The first, 08:00 UTC on the first day, ends at now.
+        assertThat(reservations.countNotEndedInRoomOutsideHours(room, LocalTime.of(0, 0), LocalTime.of(23, 0), losAngeles, now))
+                .isZero();
+        assertThat(reservations.countNotEndedInRoomOutsideHours(room, LocalTime.of(1, 0), LocalTime.of(23, 0), losAngeles, now))
+                .as("the 00:00 slots, but the one that has ended").isEqualTo(40 * (14 - 1));
+        assertThat(reservations.countNotEndedInRoomOutsideHours(room, LocalTime.of(0, 0), LocalTime.of(10, 30), losAngeles, now))
+                .as("the 10:00 slots, which end at 11:00").isEqualTo(40 * 14);
+        // The same hours read in UTC hold every slot: the zone decides.
+        assertThat(reservations.countNotEndedInRoomOutsideHours(room, LocalTime.of(8, 0), LocalTime.of(19, 0), "UTC", now))
+                .isZero();
+        assertThat(reservations.countNotEndedInRoomOutsideHours(room, LocalTime.of(8, 0), LocalTime.of(19, 0), losAngeles, now))
+                .as("00:00 to 06:00 in Los Angeles").isEqualTo(40 * (14 * 4 - 1));
     }
 
     @Test

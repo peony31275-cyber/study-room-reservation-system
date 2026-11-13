@@ -3,6 +3,8 @@ package com.studyroom.support;
 import java.time.Duration;
 import java.time.Instant;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 
 /**
  * Waits, through {@code pg_stat_activity}, until sessions are blocked on a lock while running a
@@ -15,6 +17,15 @@ public final class LockWaits {
     private static final Duration LIMIT = Duration.ofSeconds(15);
 
     private LockWaits() {
+    }
+
+    /**
+     * {@link #awaitBlocked(JdbcTemplate, int, String)}, checking on connections of its own, outside
+     * the application's pool: for tests in which the requests under test hold every pooled connection.
+     */
+    public static void awaitBlocked(PostgreSQLContainer postgres, int count, String statementStart) {
+        awaitBlocked(new JdbcTemplate(new DriverManagerDataSource(postgres.getJdbcUrl(), postgres.getUsername(),
+                postgres.getPassword())), count, statementStart);
     }
 
     /**

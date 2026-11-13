@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.studyroom.common.error.ResourceNotFoundException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -143,6 +144,22 @@ class UserServiceTest {
         when(repository.lockStatusById(7L)).thenReturn(Optional.empty());
 
         assertThat(users.lockAccount(7L)).isEmpty();
+    }
+
+    @Test
+    void aLockThatBoundsTheTransactionsLockWaitsHandsPostgreSqlTheBoundInMilliseconds() {
+        when(repository.lockStatusByIdBoundingLockWaits(7L, "2000ms")).thenReturn(Optional.of(lockedRow(7L, "STUDENT", true)));
+
+        assertThat(users.lockAccount(7L, Duration.ofSeconds(2))).contains(new AccountStatus(7L, Role.STUDENT, true));
+        verify(repository, never()).lockStatusById(7L);
+    }
+
+    @Test
+    void aBoundOnLockWaitsIsPositiveWholeMilliseconds() {
+        for (Duration bound : List.of(Duration.ZERO, Duration.ofSeconds(-1), Duration.ofNanos(1_500_000))) {
+            assertThatThrownBy(() -> users.lockAccount(7L, bound)).as("%s", bound).isInstanceOf(IllegalArgumentException.class);
+        }
+        verify(repository, never()).lockStatusByIdBoundingLockWaits(any(Long.class), anyString());
     }
 
     @Test

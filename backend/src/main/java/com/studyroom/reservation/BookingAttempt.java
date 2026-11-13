@@ -13,6 +13,7 @@ import com.studyroom.user.UserService;
 import jakarta.persistence.EntityManager;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -56,10 +57,19 @@ class BookingAttempt {
      *   <li><strong>The rules that need no data</strong>, before any lock is taken: order, slot grid,
      *       duration, not in the past, within the horizon. One "now" from the clock serves the whole
      *       attempt.</li>
-     *   <li><strong>The user's {@code app_user} row, {@code FOR NO KEY UPDATE}.</strong> Bookings by
-     *       the same user queue here, so the quota is counted after the previous one has committed.
-     *       The account is read again under the lock: if it was disabled or deleted since the request
-     *       was authenticated, the booking is refused (401).</li>
+     *   <li><strong>The user's {@code app_user} row, {@code FOR NO KEY UPDATE}, and a bound on every
+     *       lock wait from here on.</strong> Bookings by the same user queue here, so the quota is
+     *       counted after the previous one has committed. The account is read again under the lock: if
+     *       it was disabled or deleted since the request was authenticated, the booking is refused
+     *       (401). The same statement sets the transaction's {@code lock_timeout}
+     *       ({@code studyroom.booking.lock-timeout}) before it waits for the row
+     *       ({@link UserService#lockAccount(long, java.time.Duration)}). A wait for this lock, or any
+     *       below, that lasts longer fails with SQLSTATE {@code 55P03}, which isn't retried: the
+     *       request gets 503, and the pooled connection it held goes back to the pool. Without it, a
+     *       lock held for long (by a stalled transaction, or someone's open {@code psql} session) would
+     *       hold one connection per waiting booking, until none was left for any request. It's
+     *       {@code SET LOCAL}, so it ends with the transaction and never affects another one on the
+     *       same connection; and it costs no round trip of its own.</li>
      *   <li><strong>The room, {@code FOR SHARE}, then the seat, {@code FOR NO KEY UPDATE}</strong>
      *       ({@link BookableSeats#lockForBooking}). Each read with its lock, so a deactivation that
      *       committed first is seen, and one that comes later waits for this transaction. Bookings of
@@ -85,7 +95,10 @@ class BookingAttempt {
         Instant now = clock.instant();
         policy.checkInterval(start, end, now);
 
-        AccountStatus account = users.lockAccount(userId).orElseThrow(() -> accountGone(userId));
+        Optional<AccountStatus> locked = policy.boundsLockWaits()
+                ? users.lockAccount(userId, policy.lockTimeout())
+                : users.lockAccount(userId);
+        AccountStatus account = locked.orElseThrow(() -> accountGone(userId));
         if (!account.enabled()) {
             throw accountGone(userId);
         }

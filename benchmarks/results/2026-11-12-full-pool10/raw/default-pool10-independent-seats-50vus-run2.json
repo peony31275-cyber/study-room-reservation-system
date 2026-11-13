@@ -1,0 +1,107 @@
+{
+    "workload":  "independent-seats",
+    "variant":  "default",
+    "label":  "run 2",
+    "vus":  50,
+    "durationSeconds":  30,
+    "poolSize":  10,
+    "measuredFrom":  "2026-11-13T03:09:03.831Z",
+    "testRunDurationMs":  30953.558,
+    "requests":  20870,
+    "throughputPerSecond":  695.6666666666666,
+    "outcomes":  {
+                     "ok":  20870,
+                     "conflict":  0,
+                     "busy":  0,
+                     "unavailable":  0,
+                     "server_error":  0,
+                     "client_error":  0,
+                     "network_error":  0
+                 },
+    "conflictsByCode":  {
+                            "SEAT_ALREADY_RESERVED":  0,
+                            "OVERLAPPING_RESERVATION":  0,
+                            "RESERVATION_LIMIT_REACHED":  0,
+                            "OTHER":  0
+                        },
+    "businessConflictRate":  0,
+    "systemFailureRate":  0,
+    "unexpectedClientErrorRate":  0,
+    "latencyMs":  {
+                      "avg":  71.76590106372784,
+                      "p50":  70.99445,
+                      "p90":  82.9994,
+                      "p95":  90.00496,
+                      "p99":  105.00195500000001,
+                      "max":  162.9962
+                  },
+    "endpoints":  {
+                      "book":  {
+                                   "requests":  10435,
+                                   "throughputPerSecond":  347.8333333333333,
+                                   "outcomes":  {
+                                                    "ok":  10435,
+                                                    "conflict":  0,
+                                                    "busy":  0,
+                                                    "unavailable":  0,
+                                                    "server_error":  0,
+                                                    "client_error":  0,
+                                                    "network_error":  0
+                                                },
+                                   "latencyMs":  {
+                                                     "avg":  74.10341371346438,
+                                                     "p50":  72.9992,
+                                                     "p90":  85.5507,
+                                                     "p95":  93.18273999999991,
+                                                     "p99":  106.73765799999995,
+                                                     "max":  161.0973
+                                                 }
+                               },
+                      "cancel":  {
+                                     "requests":  10435,
+                                     "throughputPerSecond":  347.8333333333333,
+                                     "outcomes":  {
+                                                      "ok":  10435,
+                                                      "conflict":  0,
+                                                      "busy":  0,
+                                                      "unavailable":  0,
+                                                      "server_error":  0,
+                                                      "client_error":  0,
+                                                      "network_error":  0
+                                                  },
+                                     "latencyMs":  {
+                                                       "avg":  69.4283884139913,
+                                                       "p50":  68.0027,
+                                                       "p90":  79.99946,
+                                                       "p95":  87.00192,
+                                                       "p99":  101.994664,
+                                                       "max":  162.9962
+                                                   }
+                                 }
+                  },
+    "repeat":  2,
+    "server":  {
+                   "connectionAcquisitions":  41796,
+                   "meanAcquireWaitMs":  28.065615282897934,
+                   "meanConnectionHoldMs":  6.6542252847162384,
+                   "poolTimeouts":  0,
+                   "transientFailures":  0,
+                   "postgresCommits":  42429,
+                   "postgresRollbacks":  0,
+                   "postgresDeadlocks":  0,
+                   "postgresRowsInserted":  10435,
+                   "postgresRowsUpdated":  10450
+               },
+    "postgresConnections":  {
+                                "samples":  300,
+                                "active: Client ClientRead":  0.233,
+                                "active: CPU -":  0.923,
+                                "active: IO WalSync":  0.773,
+                                "active: IO WalWrite":  0.01,
+                                "active: LWLock BufferContent":  0.01,
+                                "active: LWLock WALWrite":  1.217,
+                                "active: LWLock XactSLRU":  0.003,
+                                "idle":  1.723,
+                                "idle in transaction":  5.107
+                            }
+}

@@ -124,8 +124,12 @@ class AdminRoomController {
     @Operation(summary = "Change a room", description = """
             A partial update: fields left out keep their values, and `version` must be the room's current \
             version. `amenities` replaces the whole set; an empty `description` removes it; `openingHours` \
-            needs both times. The status is changed with PATCH /api/v1/admin/rooms/{id}/status. A change \
-            increments the version; a request that changes nothing keeps it.""")
+            needs both times. New opening hours must still hold every confirmed or checked-in reservation of \
+            the room that hasn't ended, in the library's local time: if one would start before the new \
+            opening time or end after the new closing time, the whole request is refused, and reservations \
+            are never cancelled or moved automatically. The status is changed with PATCH \
+            /api/v1/admin/rooms/{id}/status. A change increments the version; a request that changes nothing \
+            keeps it.""")
     @ApiResponse(responseCode = "200", description = "The room as changed, with its new version", useReturnTypeSchema = true)
     @ApiResponse(responseCode = "400", description = "VALIDATION_FAILED, with fieldErrors; MALFORMED_REQUEST for a body "
             + "that isn't valid JSON, has a value of the wrong type or an unknown field",
@@ -133,7 +137,8 @@ class AdminRoomController {
     @ApiResponse(responseCode = "404", description = "RESOURCE_NOT_FOUND: no room has this id",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @ApiResponse(responseCode = "409", description = "OPTIMISTIC_LOCK_CONFLICT: the room changed since `version` was read; "
-            + "DUPLICATE_ROOM_CODE: another room has the new code. Nothing was changed.",
+            + "DUPLICATE_ROOM_CODE: another room has the new code; OPENING_HOURS_CONFLICT: the new opening hours "
+            + "would leave out a confirmed or checked-in reservation that hasn't ended. Nothing was changed.",
             content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
     @PatchMapping("/{id}")
     AdminRoomDetailsResponse updateRoom(@Parameter(description = "The room's id") @PathVariable long id,

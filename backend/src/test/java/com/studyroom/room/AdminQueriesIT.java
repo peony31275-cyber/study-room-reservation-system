@@ -217,6 +217,38 @@ class AdminQueriesIT {
     }
 
     @Test
+    void anOpeningHoursChangeLocksTheRoomThenCountsTheReservationsItWouldLeaveOutThenUpdatesItWithItsVersion() {
+        // G-101 is open 08:00 to 22:00.
+        UpdateRoomRequest change = new UpdateRoomRequest(null, null, null, null, null,
+                new OpeningHours(LocalTime.of(9, 0), LocalTime.of(20, 0)), null, 0L, null);
+
+        List<String> statements = SqlStatementRecorder.record(() -> service.updateRoom(ids.get("G-101"), change, ADMIN))
+                .stream().map(String::strip).toList();
+
+        // Lock first, then look: a booking must lock the same row before it inserts (docs/architecture.md, 7.10).
+        assertThat(statements).hasSize(5);
+        assertThat(statements.get(0)).isEqualTo("SELECT * FROM room WHERE id = ? FOR NO KEY UPDATE");
+        assertThat(statements.get(1)).as("one count over the room's seats, in the library's local time")
+                .startsWith("SELECT count(*) FROM reservation").contains("room_id = ?", "AT TIME ZONE ?");
+        assertThat(statements.get(2)).startsWith("update room ").endsWith("where id=? and version=?");
+        assertThat(statements.subList(3, 5)).as("the response: the room's seats and amenities, one query each")
+                .anySatisfy(sql -> assertThat(sql).contains("from seat "))
+                .anySatisfy(sql -> assertThat(sql).contains("room_amenity"));
+    }
+
+    @Test
+    void openingHoursSentUnchangedAreNotCheckedAgainstReservationsAndWriteNothing() {
+        UpdateRoomRequest sameHours = new UpdateRoomRequest(null, null, null, null, null,
+                new OpeningHours(LocalTime.of(8, 0), LocalTime.of(22, 0)), null, 0L, null);
+
+        List<String> statements = SqlStatementRecorder.record(() -> service.updateRoom(ids.get("G-101"), sameHours, ADMIN));
+
+        assertThat(statements.getFirst()).containsIgnoringCase("for no key update");
+        assertThat(statements).noneMatch(sql -> sql.contains("reservation")).allMatch(sql -> sql.startsWith("SELECT")
+                || sql.startsWith("select"));
+    }
+
+    @Test
     void activatingARoomTakesNoLockAndLooksAtNoReservation() {
         UpdateRoomStatusRequest activation = new UpdateRoomStatusRequest(true, 0L);
 

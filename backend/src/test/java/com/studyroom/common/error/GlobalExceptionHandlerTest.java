@@ -16,13 +16,16 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import org.hibernate.exception.JDBCConnectionException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 import org.postgresql.util.ServerErrorMessage;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -41,6 +44,7 @@ import org.springframework.security.authentication.AuthenticationCredentialsNotF
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -325,6 +329,31 @@ class GlobalExceptionHandlerTest {
         assertThat(body(response)).doesNotContain("40P01", "deadlock");
     }
 
+    // ---- No database connection ----
+
+    @Test
+    void aRequestThatGotNoConnectionFromTheExhaustedPoolReturns503AndAsksTheClientToComeBack() throws Exception {
+        MockHttpServletResponse response = get("/test/errors/pool-exhausted");
+
+        DocumentContext json = assertProblem(response, HttpStatus.SERVICE_UNAVAILABLE, ErrorCode.SERVER_BUSY,
+                "/test/errors/pool-exhausted");
+        assertThat(json.read("$.detail", String.class)).isEqualTo(GlobalExceptionHandler.SERVER_BUSY_DETAIL);
+        assertThat(response.getHeader(HttpHeaders.RETRY_AFTER)).isEqualTo("2");
+        assertThat(body(response)).as("nothing of the pool, the driver or the persistence layer")
+                .doesNotContain("studyroom-db", "Connection is not available", "total=", "JDBC", "Hikari", "EntityManager");
+    }
+
+    @Test
+    void aDatabaseThatRefusesConnectionsIsStillAServerErrorAndNeverABusyServer() throws Exception {
+        MockHttpServletResponse response = get("/test/errors/database-unreachable");
+
+        DocumentContext json = assertProblem(response, HttpStatus.INTERNAL_SERVER_ERROR, ErrorCode.INTERNAL_SERVER_ERROR,
+                "/test/errors/database-unreachable");
+        assertThat(json.read("$.detail", String.class)).isEqualTo(GlobalExceptionHandler.UNEXPECTED_DETAIL);
+        assertThat(response.getHeader(HttpHeaders.RETRY_AFTER)).isNull();
+        assertThat(body(response)).doesNotContain("localhost", "5432", "refused", "08001", "Hikari", "studyroom-db");
+    }
+
     // ---- Unexpected errors ----
 
     @Test
@@ -532,6 +561,29 @@ class GlobalExceptionHandlerTest {
         void retriesExhausted() {
             throw new TemporarilyUnavailableException("Nothing was saved. Try again.", Duration.ofMillis(1500),
                     new CannotAcquireLockException("deadlock detected (40P01)"));
+        }
+
+        /** HikariCP's timeout as Spring and Hibernate wrap it when a transaction can't get its connection. */
+        @GetMapping("/pool-exhausted")
+        void poolExhausted() {
+            String timeout = "studyroom-db - Connection is not available, request timed out after 5000ms "
+                    + "(total=10, active=10, idle=0, waiting=3)";
+            throw new CannotCreateTransactionException("Could not open JPA EntityManager for transaction",
+                    new JDBCConnectionException("Unable to acquire JDBC Connection [" + timeout + "]",
+                            new SQLTransientConnectionException(timeout)));
+        }
+
+        /** The same timeout from a pool whose database refused the connections it tried to open. */
+        @GetMapping("/database-unreachable")
+        void databaseUnreachable() {
+            PSQLException refused = new PSQLException("Connection to localhost:5432 refused.",
+                    PSQLState.CONNECTION_UNABLE_TO_CONNECT);
+            SQLTransientConnectionException timeout = new SQLTransientConnectionException(
+                    "studyroom-db - Connection is not available, request timed out after 5000ms "
+                            + "(total=0, active=0, idle=0, waiting=1)", "08001", refused);
+            timeout.setNextException(refused);
+            throw new CannotCreateTransactionException("Could not open JPA EntityManager for transaction",
+                    new JDBCConnectionException("Unable to acquire JDBC Connection", timeout));
         }
 
         @GetMapping("/unexpected")

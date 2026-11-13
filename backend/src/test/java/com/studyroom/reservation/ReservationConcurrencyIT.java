@@ -81,7 +81,7 @@ class ReservationConcurrencyIT {
 
     private static final Logger log = LoggerFactory.getLogger(ReservationConcurrencyIT.class);
 
-    /** Fewer than the pool's 10 connections, so that the race is decided by PostgreSQL, not by the pool. */
+    /** Fewer than the pool's 20 connections, so that the race is decided by PostgreSQL, not by the pool. */
     private static final int CONTENDERS = 8;
     private static final AtomicInteger SEQUENCE = new AtomicInteger();
 

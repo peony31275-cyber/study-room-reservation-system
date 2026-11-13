@@ -88,16 +88,29 @@ public enum ErrorCode {
     ROOM_HAS_ACTIVE_RESERVATIONS(HttpStatus.CONFLICT),
     /** The seat can't be retired while it has confirmed or checked-in reservations that haven't ended. */
     SEAT_HAS_ACTIVE_RESERVATIONS(HttpStatus.CONFLICT),
+    /**
+     * The room's new opening hours would leave out confirmed or checked-in reservations that haven't
+     * ended: one would start before the new opening time or end after the new closing time.
+     */
+    OPENING_HOURS_CONFLICT(HttpStatus.CONFLICT),
 
     // ---- 500 Internal Server Error, 503 Service Unavailable ----
 
     /** Something failed on the server. Details are logged, never returned. */
     INTERNAL_SERVER_ERROR(HttpStatus.INTERNAL_SERVER_ERROR),
     /**
-     * PostgreSQL aborted the request's transaction for a transient reason, such as a deadlock, and
-     * nothing was changed. The request may be sent again; the {@code Retry-After} header says when.
+     * PostgreSQL aborted the request's transaction for a transient reason, such as a deadlock or a
+     * lock it waited for too long, and nothing was changed. The request may be sent again; the
+     * {@code Retry-After} header says when.
      */
-    TEMPORARILY_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE);
+    TEMPORARILY_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE),
+    /**
+     * The server was too busy to take the request on: no database connection became free in time,
+     * because every connection of the pool was in use. The request wasn't carried out, and nothing
+     * was changed. It may be sent again; the {@code Retry-After} header says when. A database that
+     * can't be reached at all is a different matter, and an {@link #INTERNAL_SERVER_ERROR}.
+     */
+    SERVER_BUSY(HttpStatus.SERVICE_UNAVAILABLE);
 
     private final HttpStatus status;
 

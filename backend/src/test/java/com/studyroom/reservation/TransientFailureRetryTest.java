@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import com.studyroom.common.error.BusinessRuleViolationException;
 import com.studyroom.common.error.ErrorCode;
 import com.studyroom.common.error.TemporarilyUnavailableException;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -169,7 +171,40 @@ class TransientFailureRetryTest {
         }
     }
 
+    @Test
+    void everyTransientFailureIsCountedWithItsSqlStateAndWhatHappenedNext() {
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        TransientFailureRetry counted = new TransientFailureRetry("Booking", THREE_ATTEMPTS, sleeps::add, () -> 0.0, meters);
+
+        // Two deadlocks, then a success; then a booking whose three attempts all fail to serialize.
+        counted.run(() -> {
+            if (attempts.incrementAndGet() < 3) {
+                throw failure("40P01");
+            }
+            return "booked";
+        });
+        assertThatThrownBy(() -> counted.run(() -> {
+            throw failure("40001");
+        })).isInstanceOf(TemporarilyUnavailableException.class);
+        // A conflict isn't transient: it isn't counted.
+        assertThatThrownBy(() -> counted.run(() -> {
+            throw new DataIntegrityViolationException("exclusion", driverError("23P01"));
+        })).isInstanceOf(DataIntegrityViolationException.class);
+
+        assertThat(failures(meters, "40P01", "retried")).isEqualTo(2);
+        assertThat(failures(meters, "40001", "retried")).isEqualTo(2);
+        assertThat(failures(meters, "40001", "exhausted")).isEqualTo(1);
+        assertThat(meters.find(TransientFailureRetry.FAILURES_METRIC).counters()).hasSize(3)
+                .allSatisfy(counter -> assertThat(counter.getId().getTag("operation")).isEqualTo("Booking"));
+    }
+
     // ---- Helpers ----
+
+    private static double failures(SimpleMeterRegistry meters, String sqlState, String outcome) {
+        Counter counter = meters.find(TransientFailureRetry.FAILURES_METRIC).tag("sqlstate", sqlState)
+                .tag("outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
+    }
 
     private TransientFailureRetry retry(BookingPolicy.Retry settings, double random) {
         return new TransientFailureRetry("Booking", settings, sleeps::add, () -> random);

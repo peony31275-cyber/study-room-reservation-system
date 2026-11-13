@@ -1,6 +1,7 @@
 package com.studyroom.user;
 
 import com.studyroom.common.error.ResourceNotFoundException;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Optional;
@@ -69,8 +70,27 @@ public class UserService {
      */
     @Transactional(propagation = Propagation.MANDATORY)
     public Optional<AccountStatus> lockAccount(long userId) {
-        return users.lockStatusById(userId)
-                .map(row -> new AccountStatus(row.getId(), Role.valueOf(row.getRole()), row.getEnabled()));
+        return users.lockStatusById(userId).map(UserService::status);
+    }
+
+    /**
+     * {@link #lockAccount(long)}, bounding every lock wait of the caller's transaction from here on,
+     * this lock's own included: the same statement sets PostgreSQL's {@code lock_timeout} for the rest
+     * of the transaction before it waits for the row. Any later wait for a lock that lasts longer than
+     * {@code lockTimeout} fails with SQLSTATE {@code 55P03}, and the bound ends with the transaction.
+     *
+     * @param lockTimeout positive, in whole milliseconds
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<AccountStatus> lockAccount(long userId, Duration lockTimeout) {
+        if (lockTimeout.isNegative() || lockTimeout.isZero() || lockTimeout.toNanosPart() % 1_000_000 != 0) {
+            throw new IllegalArgumentException("lockTimeout must be positive whole milliseconds, not " + lockTimeout);
+        }
+        return users.lockStatusByIdBoundingLockWaits(userId, lockTimeout.toMillis() + "ms").map(UserService::status);
+    }
+
+    private static AccountStatus status(UserRepository.LockedAccount row) {
+        return new AccountStatus(row.getId(), Role.valueOf(row.getRole()), row.getEnabled());
     }
 
     /**

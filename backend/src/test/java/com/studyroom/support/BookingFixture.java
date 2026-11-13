@@ -13,6 +13,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -79,6 +80,22 @@ public class BookingFixture {
             room(CLOSED, "08:00", "22:00", false, created, rooms, seats, List.of("C1", "C2"), List.of());
             room(EMPTY, "08:00", "22:00", true, created, rooms, seats, List.of(), List.of("E1"));
             return new Catalog(rooms, seats);
+        });
+    }
+
+    /**
+     * Adds an active room with {@code seatCount} active seats labeled L1, L2 and so on, committed: for
+     * tests that need more seats than the catalog has. It isn't in the catalog; the returned record
+     * has its ids. {@link #reset()} deletes it with everything else.
+     */
+    public ExtraRoom addRoom(String code, String opensAt, String closesAt, int seatCount) {
+        Instant created = TestClockConfiguration.START.minus(Duration.ofDays(30));
+        List<String> labels = IntStream.rangeClosed(1, seatCount).mapToObj(number -> "L" + number).toList();
+        return transaction.execute(status -> {
+            Map<String, Long> rooms = new LinkedHashMap<>();
+            Map<String, Long> seats = new LinkedHashMap<>();
+            room(code, opensAt, closesAt, true, created, rooms, seats, labels, List.of());
+            return new ExtraRoom(rooms.get(code), labels.stream().map(label -> seats.get(code + "/" + label)).toList());
         });
     }
 
@@ -180,6 +197,14 @@ public class BookingFixture {
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """, Long.class, roomId, label, number % 2 == 1, number <= 2, active, utc(created), utc(created));
+    }
+
+    /** A room added with {@link #addRoom}: its id, and its seats' ids in label order (L1 first). */
+    public record ExtraRoom(long id, List<Long> seats) {
+
+        public ExtraRoom {
+            seats = List.copyOf(seats);
+        }
     }
 
     /** The ids of the catalog's rooms by code, and of its seats by "code/label". */

@@ -10,8 +10,17 @@ spring:
   datasource:
     hikari:
       pool-name: studyroom-db
-      maximum-pool-size: 10      # small fixed pool; PostgreSQL connections are expensive
-      connection-timeout: 5000   # ms to wait for a free connection before failing (default 30000)
+      # A fixed pool (HikariCP keeps minimum-idle equal to it). 20 is measured, not guessed
+      # (benchmarks/results/2026-11-12-pools): on the reference machine, 20 connections served about
+      # 29% more uncontended bookings and cancellations per second than 10, with shorter tails, and
+      # decided a contended seat at the same rate; 40 gained only on uncontended bookings, while the
+      # contended seat got 11% slower and the tails longer. A connection spends most of its time
+      # waiting for the application between statements, so more of them overlap more transactions,
+      # until they mostly wait for each other's locks. Per application instance: across instances, the
+      # sum must stay well below PostgreSQL's max_connections (100 by default).
+      maximum-pool-size: 20
+      # ms to wait for a free connection; then 503 SERVER_BUSY (default 30000)
+      connection-timeout: 5000
 
   jpa:
     open-in-view: false          # no lazy loading outside service-layer transactions
@@ -122,6 +131,15 @@ studyroom:
     max-active-reservations: 3
     # How long before its start a user can no longer cancel their reservation themselves.
     cancellation-cutoff: 15m
+    # The longest a booking waits for any one lock: its student's row, the room's, the seat's, or a
+    # conflicting reservation another transaction is still writing. Under load such waits last
+    # milliseconds. A booking that waits longer is refused with 503 TEMPORARILY_UNAVAILABLE, and the
+    # pooled connection it held goes back to the pool, so a lock held for long (a stalled
+    # transaction, an open psql session) can't tie up every connection. Keep it above PostgreSQL's
+    # deadlock_timeout (1s by default), so a deadlock is detected, and retried, before the wait
+    # times out; and below the pool's connection-timeout, so waiting requests get the connections
+    # back before they give up themselves. 0 removes the bound, and the statement that sets it.
+    lock-timeout: 2s
     # A booking that PostgreSQL aborted as a deadlock victim (40P01) or for a serialization failure
     # (40001) is run again in a new transaction, at most max-attempts times in all, with jittered
     # exponential backoff. Then the request gets 503, having changed nothing.

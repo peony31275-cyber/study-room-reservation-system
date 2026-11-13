@@ -53,7 +53,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
  *
  * <ul>
  *   <li><strong>Free races</strong> release {@value #CONTENDERS} requests at once (fewer than the
- *       pool's 10 connections). Whatever the interleaving, the outcome must hold: exactly the right
+ *       pool's 20 connections). Whatever the interleaving, the outcome must hold: exactly the right
  *       number of 201s, every other request refused with the right 409, no 5xx, and the database
  *       agreeing. Each race logs its tally and how long it took on this machine.</li>
  *   <li><strong>Staged races</strong> fix the interleaving. The test holds a lock on a connection of

@@ -40,6 +40,9 @@ dist/
 # The PostgreSQL superuser's password (template: infra/postgres/superuser.env.example)
 infra/postgres/superuser.env
 
+# ---- Benchmarks: each run's working files (application logs, the fixture, k6's own output) ----
+benchmarks/results/*/work/
+
 # ---- Logs and OS files ----
 *.log
 logs/

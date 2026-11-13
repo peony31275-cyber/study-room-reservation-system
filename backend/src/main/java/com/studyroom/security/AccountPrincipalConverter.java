@@ -24,7 +24,8 @@ import org.springframework.security.oauth2.server.resource.InvalidBearerTokenExc
  *       which answers 401 {@code INVALID_ACCESS_TOKEN}. Both cases get the same answer.</li>
  *   <li><strong>The lookup itself fails</strong>, because the database is down for example:
  *       {@link InternalAuthenticationServiceException}. Access is denied (fail closed), and
- *       {@link ProblemAuthenticationFailureHandler} answers with a 500.</li>
+ *       {@link ProblemAuthenticationFailureHandler} answers with a 500, or with a 503 if the lookup
+ *       only found no free connection in the pool.</li>
  * </ul>
  */
 final class AccountPrincipalConverter implements Converter<Jwt, OAuth2AuthenticatedPrincipal> {

@@ -13,9 +13,12 @@ booking impossible, the `Reservation` entity and its lifecycle, the repository, 
 for booking conflicts (§6.4, §7). Step 13 built the booking workflow on it: booking with
 configurable rules in the library's time zone, a fixed lock order and bounded retries (§7.3–§7.4,
 §7.9); cancellation (§7.5); the owner's and administrators' reservation APIs (§11.10); seat
-availability for an interval (§9); and deactivation that respects reservations (§7.8). Check-in and
-the scheduled status changes (Step 15) don't exist yet, nor does anything else described here as
-planned.
+availability for an interval (§9); and deactivation that respects reservations (§7.8). Step 14
+hardened it under load: bursts of up to 100 concurrent requests in the test suite, opening-hours
+changes that respect reservations (§7.10), a bound on every booking's lock waits, and 503 for an
+exhausted connection pool (§7.11), with reproducible k6 benchmarks and their measured results (§7.12).
+Check-in and the scheduled status changes (Step 15) don't exist yet, nor does anything else described
+here as planned.
 
 ## Contents
 
@@ -342,8 +345,9 @@ CONSTRAINT reservation_user_no_overlap EXCLUDE USING gist (
   or alters tables. The dialect isn't configured: Hibernate detects PostgreSQL and its version from
   the JDBC connection.
 - **`spring.jpa.open-in-view=false`.** No lazy loading outside service transactions.
-- **Connection pool.** HikariCP, named `studyroom-db`: at most 10 connections, and a 5-second wait
-  for a free one before failing. The JDBC URL carries `ApplicationName`, so connections are
+- **Connection pool.** HikariCP, named `studyroom-db`: a fixed 20 connections (10 until Step 14,
+  which measured the difference, §7.12), and a 5-second wait for a free one before failing, with 503
+  `SERVER_BUSY` since Step 14 (§7.11). The JDBC URL carries `ApplicationName`, so connections are
   identifiable in `pg_stat_activity`.
 - **`User` entity** (`com.studyroom.user`, table `app_user`):
   - It normalizes emails itself (trimmed, lower-cased with `Locale.ROOT`) through
@@ -667,7 +671,9 @@ figure is claimed.
 Step 12 built the database's part: the constraints, and tests that prove them under competing
 transactions. Step 13 built the booking workflow on it: the lock order (§7.3, §7.9), the retry
 (§7.4), cancellation (§7.5) and reservation-aware deactivation (§7.8), with an API-level concurrency
-suite of its own (§7.7). Step 14 adds a larger suite, with bursts of many more requests.
+suite of its own (§7.7). Step 14 added bursts of up to 100 requests and mixed races (§7.7),
+opening-hours changes that respect reservations (§7.10), bounded lock waits and the answers to
+exhausted resources (§7.11), and measurements (§7.12).
 
 ### 7.1 The race, and why `@Transactional` alone can't prevent it
 
@@ -716,6 +722,7 @@ POST /api/v1/reservations                        ReservationController (the call
   +-- BookingAttempt.book()                      @Transactional, READ COMMITTED; one "now" from the Clock
         0. BookingPolicy.checkInterval            grid, duration, past, horizon -> 400, before any lock
         1. UserService.lockAccount                app_user  FOR NO KEY UPDATE  -> disabled since? 401
+                                                  (the same statement sets lock_timeout first, §7.11)
         2. BookableSeats.lockForBooking           room      FOR SHARE          -> inactive? 404
                                                   seat      FOR NO KEY UPDATE  -> retired?  404
         3. BookingPolicy.checkOpeningHours        -> 400 OUTSIDE_OPENING_HOURS
@@ -726,8 +733,8 @@ POST /api/v1/reservations                        ReservationController (the call
 ```
 
 `ReservationStatementsIT` records the statements a booking sends, and pins exactly this order:
-the account's row, the room, the seat, the count, the insert. A booking that breaks a rule needing
-no data sends no statement at all.
+the account's row (with the bound on lock waits, since Step 14), the room, the seat, the count, the
+insert. A booking that breaks a rule needing no data sends no statement at all.
 
 - **The locks don't make bookings correct; the constraints do.** A booking that skipped them still
   couldn't commit an overlap. Nothing in Java checks for an overlap before inserting. The locks do
@@ -816,10 +823,17 @@ no data sends no statement at all.
   3. **When the attempts run out: 503 `TEMPORARILY_UNAVAILABLE`, with `Retry-After: 1`.** Never a
      409: the request wasn't decided, and nothing was saved.
   4. **Never retried:** a conflict (`23P01`, a definite "the seat is taken"), a broken rule, a missing
-     seat, a stale version, a lock timeout (`55P03`): each would fail the same way again.
+     seat, a stale version: each would fail the same way again. Nor a lock wait over the booking's
+     bound (`55P03`, §7.11): whatever held the lock that long is likely to hold it a little longer,
+     and the request has waited its share. Nor a connection the pool couldn't provide (§7.11).
   5. **Anything else that PostgreSQL aborts for a transient reason** and nothing retried (a
      `PessimisticLockingFailureException`: `40P01`, `40001`, `55P03`) is answered with the same 503
      by `GlobalExceptionHandler`, instead of the generic 500 it got before Step 13.
+
+  6. **Counted** (Step 14): every transient failure increments the Micrometer counter
+     `studyroom.transient.failures`, tagged with the SQLSTATE and the outcome (`retried`, or
+     `exhausted` for the last attempt), so the deadlocks a workload causes are read, not guessed
+     (§7.12).
 
   `BookingConcurrencyIT` stages a real deadlock: a writer locks the seat, the booking locks the
   student and waits for the seat, the writer then asks for the student's row. The writer's own
@@ -921,9 +935,49 @@ test clock (`BookingApiTest`):
   with its row version (`xmin`), is the same after refusals as before, and the same student, room
   and seat book at once afterwards: no lock outlived its transaction.
 
-**At the API (planned, Step 14):** bursts of many more requests (50 students onto one seat and slot:
-exactly one 201, 49 409s, no 5xx), sustained mixes of bookings, cancellations and deactivations, and
-the connection pool's limits under them.
+**At the API under load (Step 14).** Two suites, with assertions on outcomes only, never on
+timings; each race logs its tally and duration:
+
+- **`HighConcurrencyBookingIT`, the application's own resources** (20 connections, a 5-second wait for
+  one, a 2-second bound on lock waits). Every burst stays within them, so every request is decided:
+  - 20, 50 and 100 students for one seat and slot: exactly one 201, every other a 409
+    `SEAT_ALREADY_RESERVED`;
+  - one student's 20 simultaneous bookings: of 20 seats for one slot (one 201, 19 409
+    `OVERLAPPING_RESERVATION`), of 20 slots that don't overlap (three 201, 17 409
+    `RESERVATION_LIMIT_REACHED`), of 20 slots that overlap in a chain (at most three succeed, none of
+    them overlapping another, and each refusal's reason checked against them);
+  - 50 students on 50 seats of one room: all 201; and 8 bookings of different seats seen holding the
+    room's shared lock at the same moment (stopped at their first look at reservations), which shows
+    that a room serializes nothing but deactivations and hours changes;
+  - ten rounds of a cancellation racing 11 bookings of its slot, the canceller's own new booking among
+    them: the freed slot goes to exactly one, every time;
+  - ten rounds each of a room deactivation, and of a seat retirement, racing 10 bookings: either it
+    comes first and alone (every booking 404), or it's refused (409) and the bookings stand. Both
+    outcomes occurred in the recorded runs;
+  - a shuffled burst of 100 mixed requests (bookings that collide, cancellations, availability,
+    lists): no 5xx, each kind only its own answers;
+  - a deadlock victim's retry: the first attempt's transaction id, read from `pg_stat_activity`
+    while it waits, isn't the one that wrote the reservation (`xmin`), and PostgreSQL reports it
+    aborted (`pg_xact_status`).
+
+  After every race, `ReservationInvariants` checks the table independently of the application: no
+  overlap on a seat or for a user (a self-join, not trusting the constraints), no user over the quota,
+  nothing active on a retired seat, in an inactive room, or outside its room's opening hours (by
+  `BookingPolicy` itself, in Java), and exactly the rows the 201s announced, so a refused request left
+  nothing behind. And the application's counter of transient failures didn't move: these workloads
+  caused no deadlock, which says nothing of a workload they don't cover.
+- **`ConstrainedResourcesIT`, resources made scarce on purpose** (a pool of 3, a 500 ms wait, a
+  5-second lock bound, one booking attempt), a context of its own (§7.11):
+  - while three bookings blocked behind a held lock take every connection, the account lookup (in the
+    security filters), a login and a booking each get 503 `SERVER_BUSY` with `Retry-After: 2`; the
+    liveness probe stays UP; once the lock is released the blocked bookings are decided (one 201, two
+    409), and the pool serves requests again;
+  - a burst of 20 bookings of one seat: exactly 1 × 201, 2 × 409, 17 × 503 `SERVER_BUSY`;
+  - bookings waiting for a lock held too long, on the seat or on the student's own row, give up at
+    the lock bound with 503 `TEMPORARILY_UNAVAILABLE` (`55P03`, not retried), and their connections
+    serve other requests while the lock is still held;
+  - a deadlock victim with no attempt left: 503 `TEMPORARILY_UNAVAILABLE`, nothing written, the
+    failure counted as `exhausted`.
 
 ### 7.8 Deactivating a room or seat (implemented in Step 13)
 
@@ -986,6 +1040,7 @@ make the two meet:
 | Booking | the caller's `app_user` `FOR NO KEY UPDATE` → the room `FOR SHARE` → the seat `FOR NO KEY UPDATE` | reads reservations (the quota), inserts one |
 | Room deactivation | the room `FOR NO KEY UPDATE` | reads reservations, updates the room |
 | Seat retirement | the seat `FOR NO KEY UPDATE` | reads reservations, updates the seat |
+| Opening-hours change (Step 14) | the room `FOR NO KEY UPDATE` | counts the reservations the new hours would leave out, updates the room |
 | Any other change of a room or seat | the row, by its own `UPDATE` | nothing else locked |
 | Cancellation (owner or administrator) | the reservation, by its own `UPDATE` | the canceller's `app_user` `FOR KEY SHARE` (the foreign key), which nothing here conflicts with |
 | Disabling an account, changing its role | the `app_user` row, by its own `UPDATE` | nothing else locked |
@@ -998,6 +1053,244 @@ wait is the exclusion constraint's own, an insert waiting for an uncommitted con
 conflicting booking would need the same seat or the same student's lock, which the inserting booking
 holds, so that wait can only be on a writer outside this protocol (such as raw SQL). A deadlock is
 therefore possible only with such a writer, and then the booking is retried (§7.4).
+
+**Bounded waits** (Step 14). A booking's waits for any of these locks, or at the exclusion constraint,
+end after `studyroom.booking.lock-timeout` (2 s) with `55P03` and a 503 (§7.11). The other operations'
+waits aren't bounded: they're short, administrative and rare, and the bookings they wait for are
+bounded themselves.
+
+### 7.10 Opening-hours changes (implemented in Step 14)
+
+**The rule.** New opening hours must still hold every *blocking* reservation of the room (confirmed or
+checked in, not ended, §7.8), by the rule a booking is checked with (`BookingPolicy.checkOpeningHours`):
+start and end on one local date of the library's time zone, the start at or after the opening time,
+the end at or before the closing time, both inclusive. Otherwise the whole request is refused with 409
+`OPENING_HOURS_CONFLICT`, saying how many reservations are in the way, and nothing changes: neither the
+hours nor any other field sent with them. Reservations are never cancelled or moved to make room.
+
+- **A reservation under way counts whole.** One from 08:00 to 10:00, at 09:00, keeps an opening time of
+  08:30 from taking effect until it ends, although its first half is past. The simple reading,
+  "after the change, every blocking reservation fits the hours", is easier to state and to check than
+  one that splits a reservation at "now".
+- **History doesn't block**, nor does a stale `CONFIRMED` row whose end has passed, exactly as for
+  deactivation. Every seat of the room counts, retired ones included.
+- **Unchanged hours check nothing**, and any change that keeps the reservations is applied, longer
+  hours included.
+
+**The implementation.** `RoomAdministrationService.updateRoom`, when the request carries opening hours:
+
+1. lock the room `FOR NO KEY UPDATE` (`RoomRepository.lockForUpdate`), *before* loading it, which also
+   loads it: an entity loaded earlier would keep the state it was read with;
+2. check the request's version;
+3. if the hours differ, ask `ActiveReservations.countOutsideOpeningHours(roomId, opensAt, closesAt,
+   now)`, the room module's port, and refuse with 409 if the count isn't zero;
+4. apply every field, flush, commit.
+
+A request without opening hours takes no lock and reads no reservation, as before (`AdminQueriesIT`
+pins both statement sequences). The count is one native query (`ReservationRepository
+.NOT_ENDED_IN_ROOM_OUTSIDE_HOURS`): the room's seats, the seat GiST index of
+`reservation_seat_no_overlap` for each, then the booking rule in SQL with `AT TIME ZONE` and the zone's
+name, which applies its daylight-saving rules. `ReservationQueryPlansIT` checks that the index serves
+it and that the zone decides the answer.
+
+**Coordination with bookings** is the deactivation's (§7.8): the hours are read by the booking from the
+room's row under its `FOR SHARE` lock, and the change takes `FOR NO KEY UPDATE` on the same row before
+it counts. A booking that holds the room first commits before the count runs, on a new snapshot, and
+is counted; a booking that comes later waits, then reads the row as committed, with the new hours, and
+is checked against them (400 `OUTSIDE_OPENING_HOURS`). `OpeningHoursChangeIT` stages both orders, and
+races the change against 10 bookings in ten rounds: either the change came first and every booking was
+refused, or a booking came first and the change was refused; both happened.
+
+**Daylight saving.** The rule reads local times, never instants or a fixed offset. On the night the
+clocks go forward, a reservation from 01:00 to 03:00 lasts one hour and fits hours of 01:00 to 03:00
+exactly; a fixed offset of -08:00 would read its end as 02:00, one of -07:00 its start as 02:00. On the
+night they go back, a reservation from the second 01:00 (-08:00) starts at local 01:00, so an opening at
+01:30 leaves it out, which a comparison of instants (01:30 at -07:00 is earlier) would miss.
+`OpeningHoursChangeIT` covers both nights, found from the zone's rules. The JVM and PostgreSQL apply
+the zone from their own time-zone databases, which must agree (§16).
+
+### 7.11 Resource limits: the connection pool, lock waits, and 409 versus 503 (Step 14)
+
+**What a request can run out of.** A database connection from the pool (HikariCP, 20 connections, a
+5-second wait), and patience for a lock. Neither is a business outcome, so neither may ever become a
+409, which claims a decision; and the client must be able to tell "try again shortly" from "the server
+is broken".
+
+| Situation | Answer | Retried by the server | Why |
+|---|---|---|---|
+| The seat or the student is taken; a rule refuses | 409, or 400 | No | Decided: the same request fails the same way again |
+| A deadlock or serialization failure (`40P01`, `40001`) | the booking is retried in a new transaction (§7.4); 503 `TEMPORARILY_UNAVAILABLE` once 3 attempts have failed | Yes, bookings | Not decided; PostgreSQL rolled everything back |
+| A lock waited for longer than the booking's bound (`55P03`) | 503 `TEMPORARILY_UNAVAILABLE`, `Retry-After: 1` | No | Whatever holds the lock may hold it longer; the connection goes back to the pool |
+| No connection free within the pool's wait | 503 `SERVER_BUSY`, `Retry-After: 2` | No | Waiting again at once would prolong the overload |
+| The database can't be reached | 500 `INTERNAL_SERVER_ERROR` | No | The server is broken, not busy; the readiness probe reports it |
+
+**Pool exhaustion, recognized precisely.** When its wait times out, HikariCP throws
+`SQLTransientConnectionException`, whether the pool was busy or the database was down; the difference
+is what it carries. An exhausted pool had no failure to report: no cause, no next exception, no
+SQLSTATE. A pool that couldn't open connections attaches its last failure (the driver's
+`PSQLException`, `08001` for a refused connection) as both. `ConnectionPoolExhaustion` reads exactly
+that, wherever the exception sits in the cause chain (Spring wraps it in a
+`CannotCreateTransactionException` or `CannotGetJdbcConnectionException`, Hibernate in a
+`JDBCConnectionException`, Spring Security in an `InternalAuthenticationServiceException`), never the
+message, which names the pool and its counts. In this application only HikariCP creates that exception
+type (checked against the jars of the driver, Hibernate and Spring). `ConnectionPoolExhaustionTest`
+proves both shapes on real pools: one of a single connection that's borrowed, and one whose database
+refuses every connection.
+
+It's answered in the two places a request can ask for a connection:
+
+- **in the security filters**, by the account lookup of every authenticated request (§10.6):
+  `ProblemAuthenticationFailureHandler` writes the 503, no `WWW-Authenticate` challenge (the token is
+  fine), where an outage still gets the 500 of Step 6.1 (`DatabaseOutageIT`, unchanged);
+- **anywhere after them**: `GlobalExceptionHandler`'s catch-all checks for it before treating an
+  exception as unexpected, logs one line at WARN without a stack trace (the pool's own metrics tell
+  the rest), and answers 503.
+
+Nothing was changed when it's answered: the connection is what every write needs first, and no
+endpoint writes in one transaction and then opens another. A database that hangs instead of refusing
+looks like an exhausted pool until the driver's own connect timeout fails (10 s): its first requests
+get the 503, later ones the 500.
+
+**Bounded lock waits.** Without a bound, a lock held for long (a stalled transaction, someone's open
+`psql` session holding a seat's row) holds one pooled connection per booking waiting behind it, until
+none is left for any request, and every endpoint fails with 503 while the lock lasts.
+`studyroom.booking.lock-timeout` (2 s) is PostgreSQL's `lock_timeout` for the booking's transaction:
+every wait for a row lock, or at the exclusion constraint, that lasts longer fails with `55P03`, and the
+connection goes back to the pool while the lock is still held (`ConstrainedResourcesIT`).
+
+- **Where it's set.** In the booking's first statement, the student's row lock:
+  `... WHERE id = :id AND set_config('lock_timeout', :bound, true) IS NOT NULL FOR NO KEY UPDATE`
+  (`UserRepository.lockStatusByIdBoundingLockWaits`). `set_config(..., true)` is `SET LOCAL`: it ends
+  with the transaction, so a pooled connection never carries it into another. It's in the `WHERE`
+  clause because PostgreSQL evaluates that before it locks a row (it locks only rows that pass), so the
+  bound applies to this lock's wait too, which `ConstrainedResourcesIT` checks by holding the student's
+  row. A separate `SET` statement did the same at the cost of a round trip, measured at about 5% of
+  the booking's throughput (§7.12), so it was folded in.
+- **Why only bookings.** A connection-wide setting (the driver's `options`) would bound Flyway's
+  migrations and the database-level race tests of Step 12 as well, which wait for seconds on purpose.
+  Bookings are where contention is expected; administrative operations wait only behind bookings,
+  which are bounded.
+- **The value.** Above PostgreSQL's `deadlock_timeout` (1 s), so a deadlock is detected, and retried,
+  before the wait times out; below the pool's wait (5 s), so requests waiting for a connection get one
+  back before they give up themselves. Under load, the longest average lock wait measured, 100 students
+  on one seat, was about 50 ms (§7.12). `0` removes the bound and its cost, which the benchmarks use
+  for the comparison.
+
+**The pool's size** became 20, from 10, by measurement (§7.12): on the reference machine, 20
+connections served about 29% more uncontended bookings and cancellations per second than 10, with
+shorter tails, and decided a contended seat at the same rate; 40 gained only on uncontended bookings,
+while the contended seat got 11% slower and the tails longer. A connection spends most of its time waiting for the application between
+statements, so more connections overlap more transactions, until most of them wait for each other's
+locks. The size is per application instance: across instances, the sum must stay well below
+PostgreSQL's `max_connections` (100 by default).
+
+### 7.12 Measured behavior (Step 14)
+
+Measured on one development laptop, the same way for every configuration: these numbers compare
+configurations and show where the time goes. None of them is a production capacity figure.
+
+**Method** (`benchmarks/README.md`). k6 1.8.2 workloads against the packaged application (the `dev`
+profile, default JVM settings, Java 21.0.13) and the development PostgreSQL 18.6, with PostgreSQL's
+defaults (`synchronous_commit` on, `fdatasync`, `shared_buffers` 128 MB, `max_connections` 100). One
+machine runs everything: an AMD Ryzen 7 5800U (8 cores, 16 threads), 15.3 GB, an NVMe SSD, Windows 10
+on the High performance plan, and Docker Desktop's WSL2 VM (16 vCPUs, 7.4 GiB) for PostgreSQL, so every
+round trip crosses into the VM. Each configuration: a 15-second warm-up run, then three 30-second runs
+11 seconds apart; medians, the range in brackets. The data is temporary, created through the API and
+deleted afterwards, every other row verified unchanged. **In every measured run** of every workload,
+pool size and variant (126 runs): no 5xx, no network error, no unexpected 4xx, no transient
+database failure, no pool timeout; and PostgreSQL's deadlock counter for the database stayed at 0.
+
+**The workloads with the default pool of 20** (`benchmarks/results/2026-11-12-full-pool20`;
+latencies of every measured request, in ms):
+
+| Workload | VUs | Requests/s | 2xx and 409 per run | p50 | p95 | p99 |
+|---|---|---|---|---|---|---|
+| Single seat: every VU books one seat; whoever gets it cancels at once | 20 | 301.6 [284.5-306.4] | 4,654 and 4,394 | 82.5 | 102.3 | 124.4 |
+| | 50 | 320.7 [298.4-331.5] | 582 and 9,040 | 155.0 | 189.9 | 210.9 |
+| | 100 | 326.2 [326.0-334.2] | 244 and 9,541 | 305.0 | 354.4 | 395.5 |
+| Independent seats: each VU books its own seat, then cancels | 10 | 593.5 [569.7-614.3] | 17,806 and 0 | 16.0 | 23.0 | 29.0 |
+| | 50 | 854.9 [796.9-883.1] | 25,648 and 0 | 57.0 | 80.0 | 97.0 |
+| | 100 | 855.3 [810.4-867.7] | 25,658 and 0 | 114.2 | 170.8 | 209.0 |
+| Booking and cancellation: 10 seats, 6 slots, random | 50 | 796.4 [710.0-809.2] | 17,392 and 6,485 | 42.0 | 66.0 | 81.0 |
+| Availability: 100 seats, random intervals | 50 | 1,050.8 [1,034.4-1,079.0] | 31,525 and 0 | 46.0 | 65.9 | 82.0 |
+| Moderate traffic: sessions with 0.5-1.5 s of think time | 30 | 32.1 [31.5-32.2] | 959 and 3 | 8.4 | 12.4 | 27.0 |
+
+- **Uncontended bookings saturate at about 850 requests per second** from 50 VUs on; beyond that,
+  only the wait for a connection grows (46 ms at 100 VUs). Below saturation a request takes about
+  16 ms, and with think time 8 ms.
+- **A contended seat is decided at a nearly constant rate** whatever the crowd (300 to 330 requests
+  per second, nearly all 409s): every attempt passes the one seat's row lock in turn.
+- **Where a connection's time goes** (`pg_stat_activity`, sampled every 100 ms). Independent seats at
+  100 VUs: of 16 busy connections, 64% of the time waiting for the application between statements
+  (`idle in transaction`: the JVM's work and the round trip into the VM), 23% writing and flushing the
+  WAL (commit durability), 9% on the CPU. PostgreSQL itself isn't the limit; the time between
+  statements is. Single seat at 100 VUs: 87% waiting for the seat's lock, by design. By Little's law,
+  16.7 waiting connections at about 320 bookings per second is an average lock wait of about 50 ms
+  (about 20 ms with the pool of 10), forty times shorter than the lock bound of 2 s.
+
+**The pool's size** (`benchmarks/results/2026-11-12-pools`, one session, so the comparison isn't
+blurred by drift between sessions; requests per second, p95 in ms):
+
+| Workload | Pool 5 | Pool 10 | Pool 20 | Pool 40 |
+|---|---|---|---|---|
+| Independent seats, 100 VUs | 463.6 [451.1-474.9], 255 | 675.5 [639.7-708.3], 185 | 874.3 [840.3-940.1], 172 | 1,021.9 [925.3-1,097.7], 155 |
+| Booking and cancellation, 50 VUs | 429.4 [428.9-444.6], 122 | 672.0 [660.6-678.4], 74 | 865.9 [830.9-866.3], 60 | 870.5 [842.2-890.9], 77 |
+| Single seat, 100 VUs | 352.6 [344.5-355.3], 326 | 353.4 [322.2-355.8], 321 | 354.3 [337.0-356.2], 322 | 314.7 [291.4-318.7], 377 |
+| the same: successful bookings per run | 109 | 116 | 133 | 161 |
+
+- **20 instead of 10: +29%** on uncontended and mixed work, ranges apart, with shorter tails there,
+  and the contended seat decided at the same rate and handed on more often. Connections spend most of
+  their time waiting for the application, so more of them overlap more transactions; the WAL's group
+  commit shares each flush among more of them.
+- **40 instead of 20** gains only on uncontended bookings (+17%, with the widest ranges), not on the
+  mixed workload, whose p99 rose from 73 to 103 ms; and the contended seat got 11% slower with a p95 of
+  377 ms: 37 of the 40 connections waited for its lock. The failed booking's own work between its
+  refused insert and its rollback is part of the seat's critical section, and it slows when the
+  application runs more requests at once.
+- So the default became **20** (it was 10). Across separate sessions, the full runs at 10 and at 20
+  agree on uncontended bookings (+20% to +23%; availability +11%); their contended runs differ by 6%
+  to 9% the other way,
+  as much as independent seats at 10 VUs differ (6.5%), where the pool can't matter at all: the spread
+  between sessions, not an effect. The same session showed none.
+
+**The lock-wait bound's cost** (`benchmarks/results/2026-11-12-lock-timeout`: two sessions, each
+comparing two builds back to back; independent seats at 100 VUs, pool 10):
+
+| Session | The bound | Requests/s | Connection held, mean |
+|---|---|---|---|
+| 1 | set by a statement of its own | 651.3 [649.3-660.5] | 7.16 ms |
+| 1 | none | 684.5 [680.3-698.9] | 6.78 ms |
+| 2 | set by the account lock's statement (committed) | 676.3 [664.4-676.9] | 6.88 ms |
+| 2 | none | 678.7 [677.7-692.9] | 6.85 ms |
+
+A statement of its own cost a round trip, 0.38 ms of every booking's connection, and about 5% of the
+throughput while the pool was saturated; folded into the first lock's statement (§7.11), the bound
+costs nothing measurable. The contended and mixed workloads vary between sessions by more than this
+effect, so nothing is read from them.
+
+**Changed because of these measurements:** the pool's size (10 to 20), and where the lock bound is set.
+**Considered and left as it is:**
+
+- **The commit's flush to disk** (a quarter of a busy connection's time): that's durability, not
+  waste, and group commit already spreads it as concurrency rises.
+- **The per-request account lookup,** one of the two connection checkouts of every authenticated
+  request: a primary-key read that makes authorization follow the database (§10.6).
+- **The booking's statements:** five round trips, each needed. Merging the room's and the seat's locks
+  into one statement would leave their order to the join's plan (§7.9).
+- **Failing faster at a taken seat** with a look before the insert: the same number of round trips
+  under the seat's lock, and the constraint must stay the only judge (§7.3).
+- **Slow queries:** every query of these workloads is served by its index (`ReservationQueryPlansIT`),
+  and none showed up slow. A connection's whole hold, every statement and the application's work
+  between them, averaged 3 to 15 ms per run with the pool of 10 (up to 34 ms with 20, for bookings
+  queuing at the contended seat).
+- **Retries:** none was needed in any run.
+
+**What these numbers don't say.** One machine runs the load, the application and the database's VM,
+so they compete for its CPU, and the VM boundary lengthens every round trip. A database on a host of
+its own, several application instances, or a real network between them would change the throughput
+and the best pool size; `run-benchmarks.ps1 -Plan pool` repeats the comparison anywhere. Contended
+workloads vary by 5% to 8% between sessions, and no effect smaller than a workload's spread is
+claimed.
 
 ## 8. Reservation lifecycle
 
@@ -1503,8 +1796,10 @@ which keep the status Spring MVC chose (413 or 503, for example):
 | 409 | `RESERVATION_LIMIT_REACHED` | The user already holds as many reservations that haven't ended as allowed (Step 13) |
 | 409 | `RESERVATION_NOT_CANCELLABLE`, `CANCELLATION_DEADLINE_PASSED` | A reservation that isn't `CONFIRMED`, or has ended, can't be cancelled; too close to its start for its owner to cancel (Step 13, §7.5) |
 | 409 | `ROOM_HAS_ACTIVE_RESERVATIONS`, `SEAT_HAS_ACTIVE_RESERVATIONS` | A room or seat with a confirmed or checked-in reservation that hasn't ended can't be taken out of service (Step 13, §7.8) |
+| 409 | `OPENING_HOURS_CONFLICT` | New opening hours would leave out such a reservation (Step 14, §7.10) |
 | 500, other 5xx | `INTERNAL_SERVER_ERROR` | Anything unexpected; the detail is generic |
-| 503 | `TEMPORARILY_UNAVAILABLE` | PostgreSQL aborted the transaction for a transient reason and nothing was changed: a booking's retries ran out, or a deadlock nothing retried. With `Retry-After` (Step 13, §7.4). |
+| 503 | `TEMPORARILY_UNAVAILABLE` | PostgreSQL aborted the transaction for a transient reason and nothing was changed: a booking's retries ran out, a deadlock nothing retried, or a lock waited for longer than the booking's bound. With `Retry-After` (Step 13, §7.4; Step 14, §7.11). |
+| 503 | `SERVER_BUSY` | No database connection became free within the pool's wait; nothing was changed. With `Retry-After` (Step 14, §7.11). |
 | other 4xx | `INVALID_REQUEST` | Fallback for rarer client errors |
 
 Codes are part of the API contract. `ErrorCodeTest` pins every name and status, so a code can be
@@ -1522,6 +1817,8 @@ Spring Data / Hibernate ───▶ DataIntegrityViolationException → Databas
                              PessimisticLockingFailureException (40P01, 40001, 55P03)
                                → TEMPORARILY_UNAVAILABLE, 503 with Retry-After
                                (a booking retries 40P01 and 40001 first, §7.4)
+HikariCP, any wrapping ────▶ the pool's timeout with no connection failure attached
+                               → SERVER_BUSY, 503 with Retry-After (§7.11)
 Spring MVC ────────────────▶ validation, malformed JSON, type mismatch, 404/405/406/415
                                (ResponseEntityExceptionHandler, with refined messages)
 anything else ─────────────▶ INTERNAL_SERVER_ERROR (logged with stack trace)
@@ -1595,7 +1892,10 @@ and locale, and it can contain the offending values. Classification:
    PostgreSQL aborted as a deadlock victim (`40P01`), for a serialization failure (`40001`) or for a
    lock it couldn't get (`55P03`) becomes 503 `TEMPORARILY_UNAVAILABLE` (Step 13, §7.4). The
    class's `sqlStateOf` reads the SQLSTATE for the booking retry.
-5. **Other database failures** (bad SQL, lost connections) become a generic 500.
+5. **No free connection in the pool** isn't a database error at all: it becomes 503 `SERVER_BUSY`
+   (Step 14, §7.11).
+6. **Other database failures** (bad SQL, lost connections, a database that refuses connections)
+   become a generic 500.
 
 The client always receives a fixed, safe sentence. Constraint names, SQL and values stay on the
 server.
@@ -1848,7 +2148,7 @@ Seven endpoints in the `room` module, the module they administer (§4): `AdminRo
 | `GET /api/v1/admin/rooms` | Lists rooms of any status: the browsing filters, paging and sorting, plus `active` | 200 `PageResponse<AdminRoomSummaryResponse>` | At most 4 |
 | `GET /api/v1/admin/rooms/{id}` | One room, active or not, with every seat | 200 `AdminRoomDetailsResponse` | 2 |
 | `POST /api/v1/admin/rooms` | Creates a room, active unless `active` is `false` | 201 + `Location` | 1, plus 1 per amenity |
-| `PATCH /api/v1/admin/rooms/{id}` | Changes the fields given | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats; plus 1 per amenity added or removed |
+| `PATCH /api/v1/admin/rooms/{id}` | Changes the fields given; new opening hours must hold the room's blocking reservations (Step 14, §7.10) | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats; plus 1 per amenity added or removed. With opening hours: the row locked first, then one count of the reservations they'd leave out if they differ |
 | `PATCH /api/v1/admin/rooms/{id}/status` | Activates or deactivates | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats |
 | `POST /api/v1/admin/rooms/{id}/seats` | Adds 1 to 200 seats, all or none | 201 `List<AdminSeatResponse>`, in request order | Room, taken labels, 1 `INSERT` per seat |
 | `PATCH /api/v1/admin/seats/{id}` | Relabels, changes features, retires or restores a seat | 200 `AdminSeatResponse` | Read, versioned `UPDATE` |
@@ -2121,7 +2421,8 @@ transaction each.
 | Room browsing | Unit tests; a `@WebMvcTest` slice with the real security configuration; `@SpringBootTest(RANDOM_PORT)` + Testcontainers with a fixture of rooms (`TestRooms`) and a SQL recorder (`SqlStatementRecorder`, a Hibernate `StatementInspector`) | Surefire (`*Test`), Failsafe (`*IT`) | `RoomSortTest`, `SeatLabelsTest`, `RoomSearchCriteriaTest`, `PageResponseTest`. `RoomControllerTest`: parameters, rejections, JSON. `RoomBrowsingIT`: filters, pages, sorts, details, seats and access over HTTP. `RoomQueriesIT`: the SQL, statement counts, no N+1 (§11.7) **(implemented)** |
 | Room administration | Unit tests with a plain Bean Validation `Validator`; a `@WebMvcTest` slice with the real security configuration; the room tests' context (`TestRooms`, `SqlStatementRecorder`) with real HTTP (`ApiClient`), committed transactions, and plain JDBC for competing transactions and row locks | Surefire (`*Test`), Failsafe (`*IT`) | `RoomAdministrationRequestsTest`: every rule. `AdminRoomControllerTest`: access, binding, rejections, JSON. `AdminRoomManagementIT`, `AdminSeatManagementIT`: every operation in the database and through the student API, rollback. `AdminOptimisticLockingIT`: versions, stale updates, concurrent writers, the lost update. `AdminAccessIT`: roles, disabled and demoted administrators, method security. `AdminQueriesIT`: the SQL (§11.8) **(implemented)** |
 | Booking API (Step 13) | `@BookingApiTest`: `@SpringBootTest(RANDOM_PORT)` + Testcontainers, a context of its own with a `MutableClock` in place of the system clock everywhere, fixture accounts, the booking catalog (`BookingFixture`) and the SQL recorder; real HTTP (`ApiClient`, `BookingApi`); held transactions on connections of their own (`HeldTransaction`) and `pg_stat_activity` (`LockWaits`) for staged races | Failsafe (`*IT`) | `BookingRulesIT`, `BookingTimeZoneIT`: every rule and boundary, daylight saving. `CancellationIT`, `ReservationListsIT`, `AvailabilityIT`, `ReservationAccessIT`, `ReservationAwareDeactivationIT`. `BookingConcurrencyIT`: free and staged races (§7.7). `ReservationStatementsIT`: the booking's lock order in SQL, no N+1 **(implemented)** |
-| Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Applied to registration (12 at once), demo seeding (3 seeders at once), room updates (8 at once), seat batches (6 at once), reservations at the database level (8 transactions at once, Step 12) and through the booking API (8 requests at once, Step 13) **(implemented)**; the larger API suite in Step 14. |
+| Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Applied to registration (12 at once), demo seeding (3 seeders at once), room updates (8 at once), seat batches (6 at once), reservations at the database level (8 transactions at once, Step 12) and through the booking API (8 requests at once, Step 13; up to 100 at once, Step 14) **(implemented)** |
+| Load and resource limits (Step 14) | `@BookingApiTest` with `Race` (dedicated threads, one start latch, tallies and durations) and `ReservationInvariants` (the table checked on its own terms after each race); a constrained context of its own (a pool of 3, a 500 ms wait); real HikariCP pools in a unit test; k6 outside the build | Surefire (`*Test`), Failsafe (`*IT`); benchmarks by hand | `HighConcurrencyBookingIT`, `ConstrainedResourcesIT`, `OpeningHoursChangeIT` (§7.7, §7.10, §7.11). `ConnectionPoolExhaustionTest`, `ProblemAuthenticationFailureHandlerTest`. The k6 benchmarks (`benchmarks/`, §7.12) aren't in the build: a load test on a shared CI runner measures the runner. **(implemented)** |
 | Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, Swagger UI, protected actuator paths, and the OpenAPI document as a contract (§11.9): operations and their parameters, documented errors, schemas, the `Problem` schema against real problems, Bearer authentication **(implemented)** |
 | Strict request bodies | Web slices; real HTTP and PostgreSQL | Surefire (`*Test`), Failsafe (`*IT`) | `GlobalExceptionHandlerTest`, `AuthControllerTest`, `AdminRoomControllerTest`: unknown members named with their path, unusual names not quoted, values never echoed, explicit nulls still "keep". `AdminRoomManagementIT`, `AdminSeatManagementIT`, `RegistrationIT`, `AuthenticationIT`: a refused request changes nothing in the database **(implemented)** |
 
@@ -2254,10 +2555,12 @@ troubleshooting table covers other machines.
 │       ├── test/java/com/studyroom/     *Test = unit/slice, *IT = integration;
 │       │                                support/ = Testcontainers config, test clock, token helpers,
 │       │                                HTTP client, the booking tests' context and fixture, held
-│       │                                transactions and lock waits for staged races
+│       │                                transactions and lock waits for staged races, the race runner
+│       │                                and the reservation invariants (Step 14)
 │       └── test/resources/config/       test-only settings, such as the test signing key
 ├── frontend/                            (Phase 4) Vite + React + TypeScript
-└── benchmarks/                          (Phase 3) k6 scripts, data generator, results
+└── benchmarks/                          k6 workloads, their runner and recorded results (Step 14);
+                                         cache comparisons in Phase 3
 ```
 
 ## 15. Roadmap
@@ -2292,7 +2595,7 @@ troubleshooting table covers other machines.
 |---|---|---|
 | 12 | Reservation schema and persistence foundation: the `reservation` table (V3) with its exclusion constraints, half-open ranges and lifecycle rules; the `Reservation` entity, `ReservationStatus` and the repository; error codes for booking conflicts; database-level integrity and concurrency tests; the deactivation policy (§7.8) | Done |
 | 13 | The booking workflow: configurable rules in the library's time zone, the lock order (student, room, seat), bounded retries with a 503 when they run out (§7.3, §7.4, §7.9); cancellation by owners and administrators (§7.5); the owner's and administrators' reservation APIs (§11.10); availability for an interval (§9); reservation-aware deactivation (§7.8); API-level concurrency tests | Done |
-| 14 | The booking API's larger concurrency suite: bursts of many more requests, mixed workloads, the connection pool's limits | Planned |
+| 14 | Concurrency at scale and reliability: bursts of 20 to 100 requests and mixed races with independent invariant checks (§7.7); opening-hours changes that respect reservations (§7.10); bounded lock waits, 503 for an exhausted pool, retries counted (§7.11); reproducible k6 benchmarks with measured results, the pool size and the lock bound's cost decided by them (§7.12) | Done |
 | 15 | Check-in, and the scheduled lifecycle job: no-shows and completion | Planned |
 
 ## 16. Risks and trade-offs
@@ -2301,11 +2604,11 @@ troubleshooting table covers other machines.
 |---|---|
 | Simultaneous conflicting inserts deadlock (`40P01`), and the resulting `CannotAcquireLockException` would become HTTP 500 | Measured in Step 12 (§7.3): in a simultaneous race of 8 transactions for one seat, all 7 losers were aborted by the deadlock detector, about a second apart, and none got `23P01`. Resolved in Step 13: bookings lock the student, the room and the seat in that order first, so they queue and get a `23P01` at once (8 requests at once through the API: no deadlock, no 5xx); a booking that's aborted anyway, by a writer outside the lock order, is retried in a new transaction, at most 3 attempts, then answered 503 (`BookingConcurrencyIT` stages a real deadlock); and any `PessimisticLockingFailureException` nothing retried is a 503, not a 500. |
 | A booking request's retries add latency, and its 503 when they run out isn't a decision | Retries happen only for `40P01` and `40001`, which the lock order makes rare: none occurred in the API races. The waits are short (at most 500 ms each, jittered) and bounded (3 attempts). A 503 says nothing was saved; the client sends the request again. |
-| Concurrency tests that end up measuring the connection pool instead of the database | Size the pool explicitly; assert outcomes, not timings |
-| Benchmark noise on a developer laptop; small datasets understate cache benefits | Synthetic history at realistic volume, warm-up, repeated runs, recorded hardware, committed raw output. Results are reported as measured, even if the gain is modest. |
+| Concurrency tests that end up measuring the connection pool instead of the database | Assert outcomes, never timings. The suite on the application's own resources keeps every burst within them (100 requests drain in well under the pool's 5-second wait), and the pool's limits are tested on purpose, in a context of their own with a pool of 3 (`ConstrainedResourcesIT`, §7.7) |
+| Benchmark noise on a developer laptop, where k6, the application and the database's VM share one CPU; small datasets understate cache benefits | Step 14: warm-up runs, three measured runs per configuration with medians and ranges, comparisons made back to back in one session, the hardware and settings recorded, raw output committed (§7.12). Effects smaller than a workload's run-to-run spread aren't claimed. The cache benchmarks of Phase 3 add synthetic history at realistic volume. |
 | A token issued before a role change or a disabled account kept its old rights for up to 60 minutes | Resolved in Step 6.1: every authenticated request reads the account's role and enabled flag from PostgreSQL, so changes apply to the very next request (§10.6) |
 | A single token can't be revoked before it expires, for example after a logout or when one device's token is stolen. Disabling the account stops all its tokens, but nothing narrower exists. | Short lifetime (60 minutes). Logout, refresh tokens and per-token revocation (a `jti` deny list, or a per-account token version checked in the same lookup) are decided in Phase 4. |
-| Every authenticated request costs one database query, and while PostgreSQL is unavailable every authenticated request fails (500) and logs an error with its stack trace | A single primary-key lookup in a short read-only transaction; anonymous and invalid tokens cost none. Failing closed is the intent. No cache, because a cache would reintroduce staleness; the cost is measured in Phase 3. The health check reports the outage (503). |
+| Every authenticated request costs one database query, and while PostgreSQL is unavailable every authenticated request fails (500) and logs an error with its stack trace | A single primary-key lookup in a short read-only transaction; anonymous and invalid tokens cost none. Failing closed is the intent. No cache, because a cache would reintroduce staleness; the cost is measured in Phase 3. The health check reports the outage (503). A lookup that only found the pool exhausted answers 503 `SERVER_BUSY` instead (Step 14, §7.11). |
 | Spring Security 7.1 serves RFC 9728 metadata (`/.well-known/oauth-protected-resource`) publicly, before the authorization rules, and it can't be switched off | It reveals only the base URL and the accepted token transport. Its incorrect certificate-binding claim is corrected, and `SecurityRulesIT` pins the exact document. |
 | `.env` is imported whole by the backend's dev profile, so any secret in it reaches the backend's `Environment` | Resolved in Step 6.1 for the superuser password, which moved to `infra/postgres/superuser.env`, read by the database container only. `.env` must only ever hold what the backend may see. |
 | Login has no rate limiting, so passwords can be guessed online, at BCrypt speed | The response never reveals whether an account exists, and BCrypt cost 10 slows every attempt. Rate limiting per client and per account comes with Redis in Phase 3. |
@@ -2340,10 +2643,16 @@ troubleshooting table covers other machines.
 | Hibernate pages a collection fetch join in memory when it can't do it in SQL, warning only | `hibernate.query.fail_on_pagination_over_collection_fetch=true` makes it an error, and `RoomQueriesIT` checks the setting with a query Hibernate can't page in SQL. The browsing queries never fetch a collection in a paginated query. |
 | The OpenAPI document showed a `currentUser` query parameter for `GET /api/v1/users/me`, which springdoc mistook the `CurrentUser` argument for (since Step 6) | Resolved in Step 11: springdoc ignores the type everywhere, and `ApplicationSmokeIT` pins every operation's parameters (§11.9) |
 | Deactivating a room or retiring a seat ignored reservations (Step 10's behavior) | Resolved in Step 13, before any booking endpoint existed (§7.8): refused with 409 while a confirmed or checked-in reservation hasn't ended, never cancelling it; the deactivation locks its row before it looks, so a booking and a deactivation can't both commit (`BookingConcurrencyIT`, both orders, rooms and seats). |
-| Changing a room's opening hours doesn't look at its reservations | A reservation made under the old hours may lie outside the new ones; it stays valid. The update and any booking in the room serialize on the room's row, so no booking is checked against hours that are being changed. Refusing (or flagging) such changes is a product decision for later. |
+| Changing a room's opening hours didn't look at its reservations (Step 10's behavior), so a reservation could end up outside its room's hours | Resolved in Step 14 (§7.10): hours that would leave out a confirmed or checked-in reservation that hasn't ended are refused with 409 `OPENING_HOURS_CONFLICT`, changing nothing, after the room's row is locked, so a booking and an hours change can't both commit (`OpeningHoursChangeIT`, both orders and ten free rounds). |
+| The opening-hours rule runs in Java for bookings and in SQL for hours changes, each with its own copy of the time-zone rules (the JVM's and PostgreSQL's tz databases) | The SQL repeats `BookingPolicy.checkOpeningHours` term by term in local time (`AT TIME ZONE` with the zone's name), and `OpeningHoursChangeIT` checks both daylight-saving nights through the API. The two copies agree for America/Los_Angeles; a change of a zone's rules must reach both (a JDK update and PostgreSQL's tzdata), or bookings and hours changes could disagree near a changed transition. |
+| The bound on a booking's lock waits is set by a function call in a `WHERE` clause, which relies on PostgreSQL evaluating the clause before it locks the row | Documented on the query. `ConstrainedResourcesIT` holds the student's own row and sees the booking give up at the bound, so a change of that behavior fails the test. A separate `SET` statement would do the same, measured at about 5% of the booking's throughput (§7.12). |
+| A booking whose lock wait exceeds the bound (2 s) gets 503, even if the lock would have been released a moment later, under a commit stalled by the disk, for example | Lock waits under load are far shorter (§7.12); the bound is a setting (`studyroom.booking.lock-timeout`, `0` for none). The client is told to try again (`Retry-After: 1`), and nothing was changed. |
+| Administrative waits aren't bounded: a deactivation or an hours change waits for the room's bookings under way, and rows locked `FOR SHARE` by a continuous stream of bookings can keep it waiting, since new share lockers don't queue behind it | Bookings hold the room's lock for milliseconds and are bounded themselves, and a room rarely sees bookings without a gap. Binding the administrative operations too would need the same statement-level bound; nothing so far needs it. |
+| Pool exhaustion is recognized by the structure of HikariCP's timeout exception (no cause, no next exception), an implementation detail | `ConnectionPoolExhaustionTest` checks both shapes on real pools of the HikariCP version in use, so an upgrade that changes them fails the build. Until the driver's connect timeout (10 s) fails, a database that hangs instead of refusing connections looks like an exhausted pool, and its first requests get 503 rather than 500. |
 | A confirmed reservation whose end has passed stays `CONFIRMED` until the lifecycle job (Step 15) marks it a no-show | It blocks nothing meanwhile: the quota, the deactivation checks and availability all count only reservations that haven't ended. History lists show it as `CONFIRMED` until then. |
 | The administrators' search without a user or seat filter reads the whole `reservation` table, and paging deep into it costs `OFFSET` | Bounded pages (at most 50, page 10,000), and administrators normally filter. An index on `start_time` (a new migration) can follow if `EXPLAIN` on real volumes asks for it; no figure is claimed. |
-| A burst of requests larger than the connection pool (10) waits for connections, up to 5 seconds, and a request that gets none fails with a 500 | Bookings hold a connection for milliseconds, and conflicting ones wait for each other inside PostgreSQL, not for the pool. The larger concurrency suite (Step 14) measures the pool's limits; answering pool exhaustion with 503 is a candidate change. |
+| A burst of requests larger than the connection pool (10 at the time) waits for connections, up to 5 seconds, and a request that got none failed with a 500 | Resolved in Step 14 (§7.11): it gets 503 `SERVER_BUSY` with `Retry-After`, never a 409 or a 500, and the pool recovers by itself (`ConstrainedResourcesIT`). Bookings hold a connection for milliseconds (§7.12), so the benchmarks' bursts of 100 queued for connections without one timeout; a burst that outlasts the 5-second wait gets the 503 by design. |
+| The pool's size (20) was chosen from measurements on one laptop, where k6, the application and the database's VM share the CPU and every round trip crosses into the VM | It's a setting (`spring.datasource.hikari.maximum-pool-size`, or `SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE`), per instance, and `run-benchmarks.ps1 -Plan pool` repeats the comparison on other hardware. What the measurements show holds beyond this machine: past the point where connections mostly wait for each other's locks (one contended seat), more connections only lengthen the queue (§7.12). |
 | Administrators can book seats for themselves | Deliberate: they book under the same rules and quota as students, for their own account only; acting on someone else's reservation needs `/api/v1/admin/reservations`. |
 | The `OVERLAPPING_RESERVATION` detail says "You already have ...", wrong if an administrator ever books on a student's behalf | No such operation exists: every booking is the caller's own. A booking on behalf would need its own wording. |
 | Who changed a room is recorded only in the application log (`Admin 1 updated room 11 (version 1 -> 2)`), not in the database | Enough while one team runs the system. An audit table, written in the same transaction, would make it queryable and tamper-evident. A reservation's cancellation records who and when on the row itself (Step 12). |

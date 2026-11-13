@@ -1,0 +1,30 @@
+{
+    "date":  "2026-11-12T19:21:16.9981066-08:00",
+    "cpu":  "AMD Ryzen 7 5800U with Radeon Graphics",
+    "cores":  8,
+    "logicalProcessors":  16,
+    "memoryGB":  15.3,
+    "os":  "Microsoft Windows NT 10.0.19045.0, 64-bit",
+    "powerPlan":  "High performance",
+    "java":  "openjdk version \"21.0.13\" 2026-10-20 LTS / OpenJDK Runtime Environment Temurin-21.0.13+9 (build 21.0.13+9-LTS)",
+    "docker":  "29.9.3 (linux/amd64)",
+    "dockerVm":  "16 CPUs, 7962759168 bytes, Docker Desktop, kernel 6.18.58.1-microsoft-standard-WSL2",
+    "postgres":  "PostgreSQL 18.6 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "postgresSettings":  "deadlock_timeout=1000ms, effective_io_concurrency=16, lock_timeout=0ms, max_connections=100, shared_buffers=163848kB, synchronous_commit=on, wal_sync_method=fdatasync, work_mem=4096kB",
+    "k6":  "k6.exe v1.8.2 (commit/682f083071, go1.26.9, windows/amd64)",
+    "clientAndServer":  "k6, the application (one JVM, default flags) and Docker Desktop share this one machine",
+    "poolSizes":  [
+                      5,
+                      10,
+                      20,
+                      40
+                  ],
+    "connectionTimeout":  "5000 ms (application.yml)",
+    "lockTimeout":  "2s (application.yml)",
+    "plan":  "pool",
+    "variant":  "default",
+    "appArguments":  "",
+    "repeats":  3,
+    "measureSeconds":  30,
+    "warmupSeconds":  15
+}

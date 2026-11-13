@@ -1,6 +1,7 @@
 package com.studyroom.reservation;
 
 import java.time.Instant;
+import java.time.LocalTime;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.domain.Page;
@@ -90,6 +91,24 @@ interface ReservationRepository extends JpaRepository<Reservation, Long>, JpaSpe
             """;
 
     /**
+     * The SQL of {@link #countNotEndedInRoomOutsideHours}: the room's seats, then the seat index of
+     * {@code reservation_seat_no_overlap} for each, then the opening-hours rule of
+     * {@code BookingPolicy.checkOpeningHours} for each reservation found, in the library's local time:
+     * start and end on one date, the start at or after the opening time, the end at or before the
+     * closing time. {@code AT TIME ZONE} with the zone's name applies its daylight-saving rules, as
+     * {@code java.time} does; only a reservation that fails the rule is counted.
+     */
+    String NOT_ENDED_IN_ROOM_OUTSIDE_HOURS = """
+            SELECT count(*) FROM reservation
+            WHERE seat_id IN (SELECT id FROM seat WHERE room_id = :roomId)
+              AND status IN ('CONFIRMED', 'CHECKED_IN')
+              AND tstzrange(start_time, end_time, '[)') && tstzrange(:now, NULL, '[)')
+              AND NOT ((start_time AT TIME ZONE :zone)::date = (end_time AT TIME ZONE :zone)::date
+                       AND (start_time AT TIME ZONE :zone)::time >= :opensAt
+                       AND (end_time AT TIME ZONE :zone)::time <= :closesAt)
+            """;
+
+    /**
      * The SQL of {@link #findOccupiedSeatIdsOfRoom}: the room's seats, then the seat index of
      * {@code reservation_seat_no_overlap} for each.
      */
@@ -171,6 +190,16 @@ interface ReservationRepository extends JpaRepository<Reservation, Long>, JpaSpe
     /** Whether any seat of the room has an active reservation that hasn't ended. */
     @Query(value = NOT_ENDED_IN_ROOM, nativeQuery = true)
     boolean existsNotEndedInRoom(long roomId, Instant now);
+
+    /**
+     * How many of the room's active reservations that haven't ended don't fit the opening hours
+     * {@code opensAt} to {@code closesAt} of their local date in {@code zone}: those a change to these
+     * hours would leave out.
+     *
+     * @param zone a time-zone name PostgreSQL knows, such as {@code America/Los_Angeles}
+     */
+    @Query(value = NOT_ENDED_IN_ROOM_OUTSIDE_HOURS, nativeQuery = true)
+    long countNotEndedInRoomOutsideHours(long roomId, LocalTime opensAt, LocalTime closesAt, String zone, Instant now);
 
     /**
      * The ids of the room's seats that have an active reservation overlapping [{@code from},

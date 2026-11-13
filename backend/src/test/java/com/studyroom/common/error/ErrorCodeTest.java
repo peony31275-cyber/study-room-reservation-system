@@ -55,8 +55,10 @@ class ErrorCodeTest {
                 entry("CANCELLATION_DEADLINE_PASSED", 409),
                 entry("ROOM_HAS_ACTIVE_RESERVATIONS", 409),
                 entry("SEAT_HAS_ACTIVE_RESERVATIONS", 409),
+                entry("OPENING_HOURS_CONFLICT", 409),
                 entry("INTERNAL_SERVER_ERROR", 500),
-                entry("TEMPORARILY_UNAVAILABLE", 503)));
+                entry("TEMPORARILY_UNAVAILABLE", 503),
+                entry("SERVER_BUSY", 503)));
     }
 
     @ParameterizedTest

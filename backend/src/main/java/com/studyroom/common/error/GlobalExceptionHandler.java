@@ -62,6 +62,9 @@ import tools.jackson.databind.exc.UnrecognizedPropertyException;
  *   <li>Optimistic-locking failures become 409 {@code OPTIMISTIC_LOCK_CONFLICT}.</li>
  *   <li>Transactions PostgreSQL aborted for a transient reason, such as a deadlock, become 503
  *       {@code TEMPORARILY_UNAVAILABLE}: nothing was changed, and the request may be sent again.</li>
+ *   <li>A request that found no free database connection in time, because the pool was exhausted,
+ *       becomes 503 {@code SERVER_BUSY} ({@link ConnectionPoolExhaustion}). A database that can't be
+ *       reached at all remains an unexpected error.</li>
  *   <li>Database integrity errors are classified by {@link DatabaseErrorTranslator}.</li>
  *   <li>Spring MVC's own exceptions (validation, malformed JSON, wrong method, unknown URL and so
  *       on) are handled by the {@link ResponseEntityExceptionHandler} base class. This class
@@ -86,6 +89,18 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
             "The database was busy with conflicting requests, and nothing was changed. Try again in a moment.";
     /** How long a client is asked to wait after a transient database failure, in seconds. */
     static final long TRANSIENT_FAILURE_RETRY_AFTER_SECONDS = 1;
+    /**
+     * The detail of every {@link ErrorCode#SERVER_BUSY} problem, wherever it's written: here, and in
+     * the security filter chain when the access token's account can't be read for the same reason.
+     */
+    public static final String SERVER_BUSY_DETAIL =
+            "The server is too busy to handle the request right now, and nothing was changed. Try again in a moment.";
+    /**
+     * How long a client is asked to wait when no database connection became free, in seconds: a bit
+     * longer than after a transient failure, because an exhausted pool means sustained load, which
+     * clients retrying at once would only prolong.
+     */
+    public static final long SERVER_BUSY_RETRY_AFTER_SECONDS = 2;
     /**
      * The detail of every 500 problem, wherever it's written: here, and in the security filter chain
      * when an access token can't be checked.
@@ -171,8 +186,16 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     // ---- Anything else ----
 
     /**
-     * The catch-all for unexpected exceptions. Two kinds are declined by rethrowing them, which
-     * tells Spring that this handler doesn't apply:
+     * The catch-all for unexpected exceptions. One kind isn't unexpected at all: a request that
+     * waited {@code spring.datasource.hikari.connection-timeout} for a database connection without
+     * getting one, because every connection of the pool was in use. It surfaces wrapped in whatever
+     * asked for the connection (a transaction that couldn't begin, a JDBC call), so it's recognized
+     * here by its cause ({@link ConnectionPoolExhaustion}) and answered with 503
+     * {@code SERVER_BUSY} and a {@code Retry-After} header. Nothing was changed: the connection is
+     * what every write needs first. A database that can't be reached is still an unexpected error.
+     *
+     * <p>Two kinds are declined by rethrowing them, which tells Spring that this handler doesn't
+     * apply:
      *
      * <ul>
      *   <li><strong>Fatal JVM errors.</strong> Spring MVC wraps an {@link Error} thrown by a
@@ -193,6 +216,13 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
                 || exception instanceof AuthenticationException
                 || exception instanceof AccessDeniedException) {
             throw exception;
+        }
+        if (ConnectionPoolExhaustion.causedBy(exception)) {
+            // Expected under overload, so no stack trace: the pool's own metrics tell the rest.
+            log.warn("{} {} got no database connection in time: the connection pool is exhausted",
+                    request.getMethod(), request.getRequestURI());
+            return respondLater(problems.create(ErrorCode.SERVER_BUSY, SERVER_BUSY_DETAIL, request.getRequestURI()),
+                    SERVER_BUSY_RETRY_AFTER_SECONDS);
         }
         log.error("Unexpected error while handling {} {}", request.getMethod(), request.getRequestURI(), exception);
         return respond(problems.create(ErrorCode.INTERNAL_SERVER_ERROR, UNEXPECTED_DETAIL, request.getRequestURI()));

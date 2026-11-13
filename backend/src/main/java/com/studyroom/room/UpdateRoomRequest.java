@@ -25,7 +25,9 @@ import java.util.Set;
  *       on, as last read. If the room has changed since, the update is refused with 409 and nothing
  *       is written.</li>
  *   <li><strong>{@code description}</strong>: an empty or blank text removes it.</li>
- *   <li><strong>{@code openingHours}</strong>: both times, always; they're one rule.</li>
+ *   <li><strong>{@code openingHours}</strong>: both times, always; they're one rule. New hours must
+ *       still hold every confirmed or checked-in reservation of the room that hasn't ended, or the
+ *       whole request is refused with 409 {@code OPENING_HOURS_CONFLICT}.</li>
  *   <li><strong>{@code amenities}</strong>: the complete new set, not additions; {@code []} removes
  *       them all.</li>
  *   <li><strong>{@code active}</strong> exists only to be rejected: a room is activated and

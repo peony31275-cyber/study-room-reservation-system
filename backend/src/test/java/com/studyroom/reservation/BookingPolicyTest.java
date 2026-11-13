@@ -222,6 +222,7 @@ class BookingPolicyTest {
                 .withPropertyValues("studyroom.booking.time-zone=Europe/Paris", "studyroom.booking.slot=15m",
                         "studyroom.booking.max-duration=2h", "studyroom.booking.horizon=2w",
                         "studyroom.booking.max-active-reservations=5", "studyroom.booking.cancellation-cutoff=0s",
+                        "studyroom.booking.lock-timeout=750ms",
                         "studyroom.booking.retry.max-attempts=1", "studyroom.booking.retry.initial-backoff=10ms",
                         "studyroom.booking.retry.max-backoff=10ms")
                 .run(context -> {
@@ -232,6 +233,8 @@ class BookingPolicyTest {
                     assertThat(policy.horizon()).isEqualTo(Period.ofWeeks(2));
                     assertThat(policy.maxActiveReservations()).isEqualTo(5);
                     assertThat(policy.cancellationCutoff()).isZero();
+                    assertThat(policy.lockTimeout()).isEqualTo(Duration.ofMillis(750));
+                    assertThat(policy.boundsLockWaits()).isTrue();
                     assertThat(policy.retry()).isEqualTo(new BookingPolicy.Retry(1, Duration.ofMillis(10), Duration.ofMillis(10)));
                 });
     }
@@ -245,6 +248,10 @@ class BookingPolicyTest {
             "studyroom.booking.max-duration=25h|max-duration must be a whole number of slots",
             "studyroom.booking.horizon=0d|horizon must be positive",
             "studyroom.booking.cancellation-cutoff=-1m|cancellation-cutoff must be between 0 and a day",
+            "studyroom.booking.lock-timeout=50ms|lock-timeout must be whole milliseconds, from 100ms to 1m, or 0",
+            "studyroom.booking.lock-timeout=2m|lock-timeout must be whole milliseconds, from 100ms to 1m, or 0",
+            "studyroom.booking.lock-timeout=PT1.0005S|lock-timeout must be whole milliseconds, from 100ms to 1m, or 0",
+            "studyroom.booking.lock-timeout=-1s|lock-timeout must be whole milliseconds, from 100ms to 1m, or 0",
             "studyroom.booking.retry.max-backoff=10ms|retry backoffs must satisfy",
             "studyroom.booking.max-active-reservations=0|maxActiveReservations",
             "studyroom.booking.retry.max-attempts=11|maxAttempts",
@@ -256,6 +263,16 @@ class BookingPolicyTest {
                 .withPropertyValues(setting)
                 .run(context -> assertThat(context).hasFailed().getFailure().satisfies(failure ->
                         assertThat(causes(failure)).contains(reason)));
+    }
+
+    @Test
+    void aLockTimeoutOfZeroMeansNoBound() {
+        new ApplicationContextRunner()
+                .withConfiguration(UserConfigurations.of(BookingConfig.class))
+                .withPropertyValues(validSettings())
+                .withPropertyValues("studyroom.booking.lock-timeout=0")
+                .run(context -> assertThat(context.getBean(BookingPolicy.class).boundsLockWaits()).isFalse());
+        assertThat(POLICY.boundsLockWaits()).as("the default, 2 seconds").isTrue();
     }
 
     @Test
@@ -286,13 +303,14 @@ class BookingPolicyTest {
 
     static BookingPolicy policy(ZoneId zone) {
         return new BookingPolicy(zone, Duration.ofMinutes(30), Duration.ofHours(4), Period.ofDays(7), 3, Duration.ofMinutes(15),
-                new BookingPolicy.Retry(3, Duration.ofMillis(50), Duration.ofMillis(500)));
+                Duration.ofSeconds(2), new BookingPolicy.Retry(3, Duration.ofMillis(50), Duration.ofMillis(500)));
     }
 
     private static String[] validSettings() {
         return new String[] {"studyroom.booking.time-zone=America/Los_Angeles", "studyroom.booking.slot=30m",
                 "studyroom.booking.max-duration=4h", "studyroom.booking.horizon=7d",
                 "studyroom.booking.max-active-reservations=3", "studyroom.booking.cancellation-cutoff=15m",
+                "studyroom.booking.lock-timeout=2s",
                 "studyroom.booking.retry.max-attempts=3", "studyroom.booking.retry.initial-backoff=50ms",
                 "studyroom.booking.retry.max-backoff=500ms"};
     }

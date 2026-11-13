@@ -5,8 +5,10 @@ import com.studyroom.common.error.ResourceConflictException;
 import com.studyroom.common.error.ResourceNotFoundException;
 import com.studyroom.security.CurrentUser;
 import java.time.Clock;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -46,6 +48,9 @@ import org.springframework.transaction.annotation.Transactional;
  * Reservations are never cancelled to make room for a deactivation. A deactivation locks its row
  * first and only then asks {@link ActiveReservations}: a booking has to lock the same row before it
  * inserts, so the two can't both commit (docs/architecture.md, section 7.8).
+ *
+ * <p><strong>Reservations block opening hours that would leave them out</strong> in the same way: 409
+ * {@code OPENING_HOURS_CONFLICT}, after the same lock (docs/architecture.md, section 7.10).
  */
 @Service
 @Transactional
@@ -56,6 +61,7 @@ class RoomAdministrationService {
 
     /** How many already-taken labels a conflict message names before it summarizes the rest. */
     private static final int LABELS_NAMED = 10;
+    private static final DateTimeFormatter HOURS = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT);
 
     private final RoomRepository rooms;
     private final SeatRepository seats;
@@ -131,14 +137,36 @@ class RoomAdministrationService {
      * Changes the fields the request gives and keeps the others. A request that changes nothing
      * writes nothing and keeps the version.
      *
+     * <p><strong>New opening hours must keep every reservation that blocks them.</strong> A request
+     * with opening hours locks the room's row ({@code FOR NO KEY UPDATE}) before anything else, as a
+     * deactivation does, and if the hours differ from the current ones, counts the room's confirmed
+     * or checked-in reservations that haven't ended and wouldn't fit them
+     * ({@link ActiveReservations#countOutsideOpeningHours}). If there's one, the whole request is
+     * refused with 409 {@code OPENING_HOURS_CONFLICT}, before any field changes: a new name sent with
+     * the hours isn't applied either. Reservations are never cancelled or shortened to make room for
+     * new hours.
+     *
+     * <p>The lock waits for every booking of the room under way, which holds the row's shared lock,
+     * and makes every later one wait until this transaction ends. A booking that went first has
+     * committed by the time the count runs, so it's counted; one that comes later reads the new hours
+     * with its lock, and is checked against them. Either way, no reservation ends up outside its
+     * room's hours. A request without opening hours takes no lock and looks at no reservation.
+     *
      * @throws ResourceNotFoundException       if no room has this id
-     * @throws ResourceConflictException       if the request's version isn't the room's
+     * @throws ResourceConflictException       if the request's version isn't the room's, or
+     *         ({@code OPENING_HOURS_CONFLICT}) if the new hours would leave out a reservation
      * @throws OptimisticLockingFailureException if another update was committed meanwhile
      * @throws DataIntegrityViolationException if the new code belongs to another room
      */
     public AdminRoomDetailsResponse updateRoom(long id, UpdateRoomRequest request, CurrentUser admin) {
-        Room room = findRoom(id);
+        OpeningHours newHours = request.openingHours();
+        // The lock comes first, before the room is loaded: loaded earlier, the entity would keep the
+        // state it was read with, whatever the locking query returned.
+        Room room = newHours == null ? findRoom(id) : rooms.lockForUpdate(id).orElseThrow(() -> roomNotFound(id));
         requireVersion("Room", id, room.getVersion(), request.version());
+        if (newHours != null && !newHours.equals(OpeningHours.of(room))) {
+            requireReservationsFit(id, newHours);
+        }
         if (request.code() != null) {
             room.changeCode(request.code());
         }
@@ -277,6 +305,20 @@ class RoomAdministrationService {
     }
 
     // ---- Helpers ----
+
+    /** Refuses new opening hours that would leave out a reservation that blocks them. */
+    private void requireReservationsFit(long roomId, OpeningHours newHours) {
+        long outside = reservations.countOutsideOpeningHours(roomId, newHours.opensAt(), newHours.closesAt(),
+                clock.instant());
+        if (outside > 0) {
+            String reservationsText = outside == 1 ? "1 confirmed or checked-in reservation that hasn't"
+                    : outside + " confirmed or checked-in reservations that haven't";
+            throw new ResourceConflictException(ErrorCode.OPENING_HOURS_CONFLICT, "The new opening hours of room "
+                    + roomId + ", " + newHours.opensAt().format(HOURS) + " to " + newHours.closesAt().format(HOURS)
+                    + ", would leave out " + reservationsText + " ended. Nothing was changed. Reservations are never "
+                    + "cancelled or moved automatically: cancel them first, or change the hours once they have ended.");
+        }
+    }
 
     private Room findRoom(long id) {
         return rooms.findWithAmenitiesById(id).orElseThrow(() -> roomNotFound(id));

@@ -38,22 +38,34 @@ final class SecurityProblemWriter {
      */
     void write(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail,
             String wwwAuthenticate) throws IOException {
-        writeProblem(request, response, code, detail, wwwAuthenticate);
+        writeProblem(request, response, code, detail, wwwAuthenticate, null);
     }
 
     /** Writes a problem with the status of {@code code}, without a challenge: for server errors. */
     void write(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail)
             throws IOException {
-        writeProblem(request, response, code, detail, null);
+        writeProblem(request, response, code, detail, null, null);
+    }
+
+    /**
+     * Writes a problem with the status of {@code code} and a {@code Retry-After} header, without a
+     * challenge: for a server too busy to check the token now, which the client may ask again later.
+     */
+    void writeRetryLater(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail,
+            long retryAfterSeconds) throws IOException {
+        writeProblem(request, response, code, detail, null, retryAfterSeconds);
     }
 
     private void writeProblem(HttpServletRequest request, HttpServletResponse response, ErrorCode code, String detail,
-            String wwwAuthenticate) throws IOException {
+            String wwwAuthenticate, Long retryAfterSeconds) throws IOException {
         ProblemDetail problem = problems.create(code, detail, request.getRequestURI());
         ServletServerHttpResponse output = new ServletServerHttpResponse(response);
         output.setStatusCode(code.status());
         if (wwwAuthenticate != null) {
             output.getHeaders().set(HttpHeaders.WWW_AUTHENTICATE, wwwAuthenticate);
+        }
+        if (retryAfterSeconds != null) {
+            output.getHeaders().set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds));
         }
         json.write(problem, MediaType.APPLICATION_PROBLEM_JSON, output);
         output.flush();

@@ -1,6 +1,7 @@
 package com.studyroom.reservation;
 
 import com.studyroom.security.CurrentUser;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Instant;
 import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.stereotype.Service;
@@ -20,7 +21,9 @@ import org.springframework.stereotype.Service;
  *       {@code TEMPORARILY_UNAVAILABLE}: nothing was saved, and the booking wasn't decided either
  *       way.</li>
  *   <li>Never retried: everything else. A broken rule (400), a missing seat (404), a taken seat or
- *       an overlap (409, decided by the exclusion constraints), a full quota (409).</li>
+ *       an overlap (409, decided by the exclusion constraints), a full quota (409), a lock waited for
+ *       longer than {@code studyroom.booking.lock-timeout} (503 {@code TEMPORARILY_UNAVAILABLE}), no
+ *       free database connection (503 {@code SERVER_BUSY}).</li>
  * </ul>
  */
 @Service
@@ -29,10 +32,10 @@ class BookingService {
     private final BookingAttempt attempt;
     private final TransientFailureRetry retry;
 
-    BookingService(BookingAttempt attempt, BookingPolicy policy) {
+    BookingService(BookingAttempt attempt, BookingPolicy policy, MeterRegistry meters) {
         this.attempt = attempt;
         this.retry = new TransientFailureRetry("Booking", policy.retry(), Thread::sleep,
-                () -> ThreadLocalRandom.current().nextDouble());
+                () -> ThreadLocalRandom.current().nextDouble(), meters);
     }
 
     /** Books the request's seat for the caller, whoever the request might claim to be: the token decides. */

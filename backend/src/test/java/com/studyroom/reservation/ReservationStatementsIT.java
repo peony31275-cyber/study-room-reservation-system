@@ -106,8 +106,10 @@ class ReservationStatementsIT {
                 .map(String::strip).toList();
 
         assertThat(statements).hasSize(5);
-        assertThat(statements.get(0)).as("1. the student's row, exclusively")
-                .startsWith("SELECT id, role, enabled FROM app_user").endsWith("FOR NO KEY UPDATE");
+        assertThat(statements.get(0)).as("1. the student's row, exclusively; and, before its wait, every lock wait bounded")
+                .startsWith("SELECT id, role, enabled FROM app_user")
+                .contains("WHERE id = ? AND set_config('lock_timeout', ?, true) IS NOT NULL")
+                .endsWith("FOR NO KEY UPDATE");
         assertThat(statements.get(1)).as("2. the room, shared with the room's other bookings")
                 .startsWith("SELECT * FROM room").contains("AND active").endsWith("FOR SHARE");
         assertThat(statements.get(2)).as("3. the seat, exclusively")

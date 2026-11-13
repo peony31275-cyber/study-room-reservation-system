@@ -58,6 +58,12 @@ import org.springframework.validation.annotation.Validated;
  * @param maxActiveReservations how many reservations that haven't ended a student may hold
  * @param cancellationCutoff    how long before its start a student's reservation can no longer be
  *                              cancelled by the student; zero allows it until the start
+ * @param lockTimeout           the longest a booking waits for any one lock (PostgreSQL's
+ *                              {@code lock_timeout}, for the booking's transaction only): a booking
+ *                              waiting longer is refused with 503 instead of holding its pooled
+ *                              connection until the lock is released. Whole milliseconds, from 100
+ *                              milliseconds to a minute; or zero, for no bound at all (PostgreSQL's
+ *                              default), which also saves the statement that sets it.
  * @param retry                 how a booking is retried after a transient database failure
  */
 @Validated
@@ -69,9 +75,12 @@ public record BookingPolicy(
         @NotNull Period horizon,
         @Min(1) @Max(100) int maxActiveReservations,
         @NotNull Duration cancellationCutoff,
+        @NotNull Duration lockTimeout,
         @NotNull @Valid Retry retry) {
 
     private static final Duration DAY = Duration.ofDays(1);
+    private static final Duration SHORTEST_LOCK_TIMEOUT = Duration.ofMillis(100);
+    private static final Duration LONGEST_LOCK_TIMEOUT = Duration.ofMinutes(1);
     private static final DateTimeFormatter LOCAL_TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT);
     private static final DateTimeFormatter LOCAL_DATE_TIME =
             DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm", Locale.ROOT);
@@ -97,6 +106,11 @@ public record BookingPolicy(
         if (cancellationCutoff != null) {
             require(!cancellationCutoff.isNegative() && cancellationCutoff.compareTo(DAY) <= 0,
                     "cancellation-cutoff must be between 0 and a day");
+        }
+        if (lockTimeout != null) {
+            require(lockTimeout.isZero() || lockTimeout.compareTo(SHORTEST_LOCK_TIMEOUT) >= 0
+                    && lockTimeout.compareTo(LONGEST_LOCK_TIMEOUT) <= 0 && lockTimeout.toNanosPart() % 1_000_000 == 0,
+                    "lock-timeout must be whole milliseconds, from 100ms to 1m, or 0 for no bound");
         }
     }
 
@@ -160,6 +174,11 @@ public record BookingPolicy(
     /** Until when, exclusive, the owner may cancel a reservation that starts at {@code start}. */
     public Instant cancellationDeadline(Instant start) {
         return start.minus(cancellationCutoff);
+    }
+
+    /** Whether bookings bound their lock waits: unless {@link #lockTimeout} is zero. */
+    boolean boundsLockWaits() {
+        return !lockTimeout.isZero();
     }
 
     /** Whether the instant is on the slot grid of the library's time zone: no seconds, a multiple of the slot. */
