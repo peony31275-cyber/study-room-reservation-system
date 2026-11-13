@@ -93,6 +93,21 @@ public enum ErrorCode {
      * ended: one would start before the new opening time or end after the new closing time.
      */
     OPENING_HOURS_CONFLICT(HttpStatus.CONFLICT),
+    /**
+     * Too early to check in: the reservation's check-in window hasn't opened yet. It opens a set
+     * time before the start ({@code studyroom.booking.check-in.opens-before}).
+     */
+    CHECK_IN_TOO_EARLY(HttpStatus.CONFLICT),
+    /**
+     * Too late to check in: the reservation's check-in window closed a set time after the start
+     * ({@code studyroom.booking.check-in.closes-after}), or the reservation has ended.
+     */
+    CHECK_IN_TOO_LATE(HttpStatus.CONFLICT),
+    /**
+     * The reservation's status doesn't allow the change asked for: only a {@code CONFIRMED}
+     * reservation can be checked in to, not one already checked in, cancelled, completed or a no-show.
+     */
+    INVALID_STATUS_TRANSITION(HttpStatus.CONFLICT),
 
     // ---- 500 Internal Server Error, 503 Service Unavailable ----
 

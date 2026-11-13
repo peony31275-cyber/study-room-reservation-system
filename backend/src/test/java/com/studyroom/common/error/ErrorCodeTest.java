@@ -56,6 +56,9 @@ class ErrorCodeTest {
                 entry("ROOM_HAS_ACTIVE_RESERVATIONS", 409),
                 entry("SEAT_HAS_ACTIVE_RESERVATIONS", 409),
                 entry("OPENING_HOURS_CONFLICT", 409),
+                entry("CHECK_IN_TOO_EARLY", 409),
+                entry("CHECK_IN_TOO_LATE", 409),
+                entry("INVALID_STATUS_TRANSITION", 409),
                 entry("INTERNAL_SERVER_ERROR", 500),
                 entry("TEMPORARILY_UNAVAILABLE", 503),
                 entry("SERVER_BUSY", 503)));

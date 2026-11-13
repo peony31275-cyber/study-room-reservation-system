@@ -64,6 +64,16 @@ spring:
     locale: en
     locale-resolver: fixed
 
+  # The scheduler that runs the reservation lifecycle job (studyroom.lifecycle). On shutdown, no new
+  # run starts, and one in progress gets up to 10 seconds to finish before the database connections
+  # close. A run is a series of short transactions, one per batch, so it rarely needs that long, and
+  # a batch cut short is rolled back whole: the next run, on any instance, does it again.
+  task:
+    scheduling:
+      shutdown:
+        await-termination: true
+        await-termination-period: 10s
+
 server:
   port: 8080
   # Errors are reported as RFC 9457 problems by GlobalExceptionHandler. Boot's fallback /error
@@ -131,6 +141,14 @@ studyroom:
     max-active-reservations: 3
     # How long before its start a user can no longer cancel their reservation themselves.
     cancellation-cutoff: 15m
+    # When the owner may check in: from opens-before the start to closes-after it, both instants
+    # included, and never once the reservation has ended. In elapsed time, like max-duration. A
+    # confirmed reservation still not checked in to when the window has closed becomes a no-show
+    # (studyroom.lifecycle), and the rest of its time is free again. closes-after is at most one slot,
+    # so the window never outlasts the shortest reservation.
+    check-in:
+      opens-before: 15m
+      closes-after: 15m
     # The longest a booking waits for any one lock: its student's row, the room's, the seat's, or a
     # conflicting reservation another transaction is still writing. Under load such waits last
     # milliseconds. A booking that waits longer is refused with 503 TEMPORARILY_UNAVAILABLE, and the
@@ -147,6 +165,20 @@ studyroom:
       max-attempts: 3
       initial-backoff: 50ms
       max-backoff: 500ms
+  # The lifecycle job (com.studyroom.reservation.ReservationLifecycle): a confirmed reservation whose
+  # check-in window has closed becomes NO_SHOW, a checked-in one that has ended becomes COMPLETED.
+  # Each run settles everything due at that moment, however long ago it became due, so a run after
+  # downtime catches up at once. Every instance may run it: batches lock their rows with SKIP LOCKED,
+  # so instances share the work and never change a reservation twice.
+  lifecycle:
+    # Whether this instance runs the job on a schedule. The tests switch it off and run it themselves.
+    enabled: true
+    # The pause from the end of one run to the start of the next (so one instance's runs never
+    # overlap): how long a seat nobody checked in to can stay blocked after its window has closed.
+    interval: 1m
+    # The most reservations one transaction changes. Each batch commits on its own, so a long backlog
+    # never becomes one long transaction holding many row locks.
+    batch-size: 100
   security:
     jwt:
       issuer: study-room-reservation

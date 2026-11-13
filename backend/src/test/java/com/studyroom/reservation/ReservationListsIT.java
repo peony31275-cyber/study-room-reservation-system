@@ -100,7 +100,7 @@ class ReservationListsIT {
 
         Map<String, Object> first = page.read("$.content[0]");
         assertThat(first).containsOnlyKeys("id", "status", "startTime", "endTime", "room", "seat", "createdAt",
-                "checkedInAt", "cancelledAt", "cancelledBy", "cancellationReason");
+                "checkedInAt", "cancelledAt", "cancelledBy", "cancellationReason", "version");
         assertThat(first.get("room")).isEqualTo(Map.of("id", (int) catalog.room(MAIN), "code", MAIN, "name", "Room " + MAIN,
                 "floor", 1));
         assertThat(first.get("seat")).isEqualTo(Map.of("id", (int) catalog.seat(MAIN, "M2"), "label", "M2"));
@@ -193,7 +193,7 @@ class ReservationListsIT {
         assertThat(page.read("$.totalElements", Integer.class)).isEqualTo(7);
         Map<String, Object> first = page.read("$.content[0]");
         assertThat(first).containsOnlyKeys("id", "status", "startTime", "endTime", "room", "seat", "owner", "createdAt",
-                "updatedAt", "checkedInAt", "cancelledAt", "cancelledByUserId", "cancellationReason");
+                "updatedAt", "checkedInAt", "cancelledAt", "cancelledByUserId", "cancellationReason", "version");
         assertThat(page.read("$.content[?(@.id == " + alices.get(0) + ")].owner", List.class))
                 .containsExactly(Map.of("id", (int) alice.id(), "fullName", "Fixture STUDENT", "email", alice.email()));
         assertThat(page.read("$.content[?(@.id == " + bobs.get(2) + ")].cancelledByUserId", List.class))

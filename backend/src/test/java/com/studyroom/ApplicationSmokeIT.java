@@ -73,6 +73,7 @@ class ApplicationSmokeIT {
             entry("GET /api/v1/reservations/my", List.of("status", "from", "to", "page", "size", "sort")),
             entry("GET /api/v1/reservations/{id}", List.of("id")),
             entry("DELETE /api/v1/reservations/{id}", List.of("id")),
+            entry("POST /api/v1/reservations/{id}/check-in", List.of("id")),
             entry("GET /api/v1/admin/reservations",
                     List.of("userId", "roomId", "seatId", "status", "from", "to", "page", "size", "sort")),
             entry("DELETE /api/v1/admin/reservations/{id}", List.of("id", "reason")));
@@ -492,6 +493,7 @@ class ApplicationSmokeIT {
         String book = "$.paths['/api/v1/reservations'].post";
         String mine = "$.paths['/api/v1/reservations/my'].get";
         String cancel = "$.paths['/api/v1/reservations/{id}'].delete";
+        String checkIn = "$.paths['/api/v1/reservations/{id}/check-in'].post";
         String adminCancel = "$.paths['/api/v1/admin/reservations/{id}'].delete";
         String availability = "$.paths['/api/v1/rooms/{id}/availability'].get";
         String problem = "['application/problem+json'].schema['$ref']";
@@ -527,6 +529,14 @@ class ApplicationSmokeIT {
                         .isEqualTo("#/components/schemas/ReservationResponse")
                 .jsonPath(cancel + ".responses['409'].description").<String>value(description ->
                         assertThat(description).contains("RESERVATION_NOT_CANCELLABLE", "CANCELLATION_DEADLINE_PASSED"))
+                // Check-in: no body, the reservation back with its new version, and every conflict named.
+                .jsonPath(checkIn + ".requestBody").doesNotExist()
+                .jsonPath(checkIn + ".responses['200'].content['application/json'].schema['$ref']")
+                        .isEqualTo("#/components/schemas/ReservationResponse")
+                .jsonPath(checkIn + ".responses['404'].content" + problem).isEqualTo(problemSchema)
+                .jsonPath(checkIn + ".responses['409'].description").<String>value(description ->
+                        assertThat(description).contains("CHECK_IN_TOO_EARLY", "CHECK_IN_TOO_LATE",
+                                "INVALID_STATUS_TRANSITION", "OPTIMISTIC_LOCK_CONFLICT"))
                 // Administrators.
                 .jsonPath(adminCancel + ".parameters[?(@.name == 'reason')].schema.maxLength").isEqualTo(List.of(255))
                 .jsonPath(adminCancel + ".responses['403'].content" + problem).isEqualTo(problemSchema)
@@ -546,7 +556,8 @@ class ApplicationSmokeIT {
                 .jsonPath(schemas + "ReservationResponse.properties.cancelledBy.enum").isEqualTo(List.of("OWNER", "ADMINISTRATOR"))
                 .jsonPath(schemas + "ReservationResponse.properties.room['$ref']").isEqualTo("#/components/schemas/ReservedRoom")
                 .jsonPath(schemas + "ReservationResponse.properties.userId").doesNotExist()
-                .jsonPath(schemas + "ReservationResponse.properties.version").doesNotExist()
+                .jsonPath(schemas + "ReservationResponse.properties.version.type").isEqualTo("integer")
+                .jsonPath(schemas + "AdminReservationResponse.properties.version.type").isEqualTo("integer")
                 .jsonPath(schemas + "AdminReservationResponse.properties.owner['$ref']")
                         .isEqualTo("#/components/schemas/ReservationOwner")
                 .jsonPath(schemas + "ReservationOwner.properties.email").exists()

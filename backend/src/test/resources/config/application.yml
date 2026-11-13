@@ -3,6 +3,11 @@
 # file exists only on the test classpath.
 
 studyroom:
+  # No test context runs the lifecycle job on a schedule: a run at a moment the test didn't choose
+  # would change reservations under it. Tests call ReservationLifecycle.run with the instant they
+  # want; LifecycleConfigTest checks the schedule itself.
+  lifecycle:
+    enabled: false
   security:
     jwt:
       # A dedicated test-only signing key: 32 random bytes, Base64-encoded. It's public on purpose

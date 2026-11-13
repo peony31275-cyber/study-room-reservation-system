@@ -17,8 +17,8 @@ availability for an interval (§9); and deactivation that respects reservations 
 hardened it under load: bursts of up to 100 concurrent requests in the test suite, opening-hours
 changes that respect reservations (§7.10), a bound on every booking's lock waits, and 503 for an
 exhausted connection pool (§7.11), with reproducible k6 benchmarks and their measured results (§7.12).
-Check-in and the scheduled status changes (Step 15) don't exist yet, nor does anything else described
-here as planned.
+Step 15 added check-in and the scheduled lifecycle job, which records no-shows and completions (§8).
+Anything described here as planned doesn't exist yet.
 
 ## Contents
 
@@ -96,7 +96,7 @@ made through the booking API.
 | `auth` | Login: `AuthController`, `AuthService` (Step 6); student registration: `RegistrationService`, `RegistrationRequest`, and `PasswordPolicy`, which login and the demo seeder share (Step 7) | 1 |
 | `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6); `AccountStatus`, the per-request authorization lookup (Step 6.1); `registerStudent`, the only method that creates accounts (Step 7; the development-only demo seeder inserts its own with SQL, §6.3); `lockAccount`, a booking's account row lock, and `findSummaries`, accounts' id, name and email for listings (Step 13) | 1–2 |
 | `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for every signed-in user: `RoomController`, `RoomBrowsingService`, `RoomSpecifications` (Step 9, §11.7); management for administrators: `AdminRoomController`, `AdminSeatController`, `RoomAdministrationService`, with the request DTOs and their constraints (Step 10, §11.8); `BookableSeats`, the room and seat row locks of a booking and availability's view of a room, and `ActiveReservations`, the interface through which deactivation asks about reservations (Step 13, §7.8) | 1–2 |
-| `reservation` | The persistence foundation (Step 12, §6.4): the `Reservation` entity, `ReservationStatus` with the lifecycle, the package-private `ReservationRepository`. The workflow (Step 13): `BookingPolicy` (the rules, `studyroom.booking.*`), `BookingService` and `TransientFailureRetry` around `BookingAttempt` (§7.3–§7.4), `ReservationService` (the owner's list, details and cancellation), `ReservationAdministrationService`, the two controllers, `ActiveReservationsQuery` (implements the room module's interface), `SeatOccupancy` (for availability). Later: check-in, no-show detection, completion (Step 15) | 2 |
+| `reservation` | The persistence foundation (Step 12, §6.4): the `Reservation` entity, `ReservationStatus` with the lifecycle, the package-private `ReservationRepository`. The workflow (Step 13): `BookingPolicy` (the rules, `studyroom.booking.*`), `BookingService` and `TransientFailureRetry` around `BookingAttempt` (§7.3–§7.4), `ReservationService` (the owner's list, details and cancellation), `ReservationAdministrationService`, the two controllers, `ActiveReservationsQuery` (implements the room module's interface), `SeatOccupancy` (for availability). The lifecycle (Step 15, §8): check-in (`ReservationService.checkInOwn`), and the job that records no-shows and completions (`ReservationLifecycle`, run by `ReservationLifecycleScheduler`; `LifecycleSettings`, `LifecycleConfig`) | 2 |
 | `availability` | Free seats of a room for an interval: `AvailabilityController`, `AvailabilityService`, composing the room and reservation modules' views (Step 13, §9). Cache-aside caching in Phase 3 | 2–3 |
 | `security` | Spring Security configuration, token issuing (`TokenService`) and validation, access rules, `CurrentUser` (Step 6); each request's account loaded from the database (`AccountPrincipalConverter`, Step 6.1) | 1 |
 | `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types: `PageResponse`, the page DTO, and `ProblemSchema`, the OpenAPI reference for error responses (Step 9) | 1 |
@@ -533,7 +533,7 @@ Never the password or a hash.
 
 Package `com.studyroom.reservation`, migration `V3__create_reservation.sql`. Step 12 built the
 storage and its guarantees; Step 13 the workflow that uses them (§7, §11.10), with no change to the
-schema. No scheduled job writes reservations yet (Step 15).
+schema; Step 15 check-in and the lifecycle job (§8), again without one.
 
 **What PostgreSQL guarantees by itself**, for every writer (the application, an administrator's SQL,
 a future import), whatever the Java code does:
@@ -599,7 +599,8 @@ Reservation * ── 0..1 User   cancelledBy: @ManyToOne(LAZY), cancelled_by
   `markNoShow` allow exactly the changes of `ReservationStatus.canChangeTo`, and leave the entity
   unchanged when they refuse. `ReservationTableIT` checks the database's trigger against
   `canChangeTo`, pair by pair. The methods guard the state machine only. When a change is allowed
-  (the check-in window, who may cancel, the no-show grace period) is booking logic, for later steps.
+  (the check-in window, who may cancel, when a no-show is due) is booking logic: `BookingPolicy` and
+  the services (Steps 13 and 15).
 - **Optimistic locking.** `@Version`, as on rooms and seats. Of a check-in and a no-show, or a
   cancellation, racing for one reservation, only one can win (§7.2, I5).
 - **Not an API type.** Responses will be DTOs. `toString()` shows ids, the interval and the status,
@@ -643,7 +644,7 @@ Reservation * ── 0..1 User   cancelledBy: @ManyToOne(LAZY), cancelled_by
 | Active reservations of a seat or a user in a period: conflict checks, the overlap queries, the quota count, the deactivation checks, availability | The exclusion constraints' partial GiST indexes | They exist anyway, and they hold active rows only, so they stay small as history grows |
 | A user's reservations of every status by start time: their list and history; the FK check when an account is deleted | **`reservation_user_start_idx (user_id, start_time)`** | The GiST indexes can't answer anything that includes history |
 | A seat's reservations of every status by start time; the FK check when a seat is deleted | **`reservation_seat_start_idx (seat_id, start_time)`** | The same |
-| Reservations by status alone | None | Five distinct values. The lifecycle job (Step 15) gets an index shaped like its own query, if `EXPLAIN` shows it needs one. |
+| Reservations by status alone | None | Five distinct values. The lifecycle job (Step 15) needed no index of its own: its conditions are served by the GiST indexes (§8.2, `ReservationQueryPlansIT`). |
 | Reservations by who cancelled them | None | No query reads by `cancelled_by`, and accounts are never deleted |
 
 A B-tree is read in either direction, so the two serve oldest-first and newest-first alike;
@@ -712,7 +713,7 @@ free, and only the constraint refuses the second insert.
 | I2 | A student never holds two overlapping active reservations | Exclusion constraint `reservation_user_no_overlap` | Implemented (Step 12) |
 | I3 | No ongoing or upcoming active reservation is left on a deactivated seat or room | A booking locks the room `FOR SHARE` and the seat `FOR NO KEY UPDATE`, reading `active` with each lock; a deactivation locks its row `FOR NO KEY UPDATE`, then refuses while blocking reservations remain (§7.8). No constraint can express this write skew. | Implemented (Step 13) |
 | I4 | A student holds at most N reservations that haven't ended | A booking locks the student's own `app_user` row `FOR NO KEY UPDATE`, then counts. A count can't be a constraint, and the lock only contends with the same student. | Implemented (Step 13) |
-| I5 | Check-in, cancellation, no-show and completion never overwrite each other | `@Version` optimistic locking; the losing request gets 409 `OPTIMISTIC_LOCK_CONFLICT`. The lifecycle job's bulk updates will be conditional (`WHERE status = ...`) and bump `version`. | `@Version` and its races tested (Step 12); cancellation uses it (Step 13); the job in Step 15 |
+| I5 | Check-in, cancellation, no-show and completion never overwrite each other | `@Version` optimistic locking; the losing request gets 409 `OPTIMISTIC_LOCK_CONFLICT`. The lifecycle job's batches lock their rows `FOR UPDATE SKIP LOCKED`, change only the status they name (`WHERE status = ...`) and bump `version` (§8.2). | Implemented: `@Version` (Step 12), cancellation (Step 13), check-in and the job (Step 15, races in §8.4) |
 
 ### 7.3 The booking transaction (implemented in Step 13)
 
@@ -989,7 +990,7 @@ timings; each race logs its tally and duration:
   - Blocking means `CONFIRMED` or `CHECKED_IN` with `end_time > now`: ongoing or upcoming. A
     reservation stops blocking at the very instant it ends.
   - History (completed, cancelled, no-show) doesn't block.
-  - Nor do stale active rows whose time has passed, which the lifecycle job settles (Step 15).
+  - Nor do stale active rows whose time has passed, before the lifecycle job settles them (§8.2).
   - For a room, the reservations of every one of its seats count, retired seats included.
 - **Students' reservations are never cancelled silently.** An administrator cancels them on purpose
   first, each one visibly (`cancelled_by` and a reason), through `/api/v1/admin/reservations`. A
@@ -1043,11 +1044,14 @@ make the two meet:
 | Opening-hours change (Step 14) | the room `FOR NO KEY UPDATE` | counts the reservations the new hours would leave out, updates the room |
 | Any other change of a room or seat | the row, by its own `UPDATE` | nothing else locked |
 | Cancellation (owner or administrator) | the reservation, by its own `UPDATE` | the canceller's `app_user` `FOR KEY SHARE` (the foreign key), which nothing here conflicts with |
+| Check-in (Step 15) | the reservation, by its own `UPDATE` | nothing else locked |
+| A lifecycle batch (Step 15) | up to `batch-size` reservations, `FOR UPDATE SKIP LOCKED`: it never waits for a lock, it passes over the row | updates them; nothing else locked |
 | Disabling an account, changing its role | the `app_user` row, by its own `UPDATE` | nothing else locked |
 
 **Why no two of these deadlock.** A booking takes one row of each kind, always in the order account,
 room, seat; every other operation locks a single row and then only reads, or locks nothing more. So
-whatever a waiting operation holds, the one it waits for never needs: a cycle would need some
+whatever a waiting operation holds, the one it waits for never needs (the lifecycle job never waits
+at all): a cycle would need some
 operation to wait for a lock of an earlier kind than one it holds, and none does. The one remaining
 wait is the exclusion constraint's own, an insert waiting for an uncommitted conflicting row. A
 conflicting booking would need the same seat or the same student's lock, which the inserting booking
@@ -1294,14 +1298,15 @@ claimed.
 
 ## 8. Reservation lifecycle
 
-The statuses, the allowed changes and the database rules that hold them are implemented (Step 12,
-§6.4). A booking creates a `CONFIRMED` reservation, and cancellation is implemented (Step 13, §7.5).
-Check-in, no-show detection and completion come with Step 15.
+A booking creates a `CONFIRMED` reservation (Step 13). Four changes follow from there, and the
+database allows no others (Step 12, §6.4): its owner checks in; its owner or an administrator cancels
+it (§7.5); or, once its check-in window has closed, the lifecycle job records it as a no-show. A
+checked-in reservation is completed by the job when it ends. Check-in and the job are Step 15.
 
 ```text
-CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end time passes (job)──▶ COMPLETED
+CONFIRMED ──check-in by the owner, 15 min before to 15 min after the start──▶ CHECKED_IN ──its end (job)──▶ COMPLETED
     │
-    ├──no check-in within 15 min of start (job)──▶ NO_SHOW
+    ├──not checked in to by 15 min after the start (job)──▶ NO_SHOW
     │
     └──cancel: by the owner before the cutoff, or an administrator before the end──▶ CANCELLED
 ```
@@ -1320,16 +1325,190 @@ CONFIRMED ──check-in (window around start)──▶ CHECKED_IN ──end tim
 - **A checked-in reservation isn't cancelled.** Ending one early is completing it, which the lifecycle
   allows. An earlier draft let administrators cancel checked-in reservations; the lifecycle of
   Step 12 doesn't, and allowing it would take a migration of the trigger and the CHECK constraints.
-- **Lifecycle job (Step 15).** It runs every minute and applies set-based, conditional `UPDATE`s that
-  are idempotent and bump `version`. A PostgreSQL advisory lock (`pg_try_advisory_xact_lock`) ensures
-  only one instance runs it at a time. After commit, the job evicts the cache entries it affected
-  (once the cache exists, Phase 3). A no-show racing a late check-in is settled by `@Version`: one
-  wins, the other fails (`ReservationConcurrencyIT`).
-- **Booking rules are configuration** (`studyroom.booking.*`, `BookingPolicy`, Step 13), checked
-  at startup: the library's time zone, 30-minute slots, a 4-hour maximum, a 7-day horizon, at most 3
-  reservations that haven't ended per user, a 15-minute cancellation cutoff, and the retry settings
-  (§11.10). None of them is in the schema, so they change without a migration. The check-in window
-  and its grace period come with check-in (Step 15).
+- **When is a booking rule** (`BookingPolicy`, `studyroom.booking.*`, checked at startup): the
+  library's time zone, 30-minute slots, a 4-hour maximum, a 7-day horizon, at most 3 reservations that
+  haven't ended per user, a 15-minute cancellation cutoff, the check-in window (15 minutes either side
+  of the start) and the retry settings (§11.10). None of them is in the schema, so they change without
+  a migration. How the job runs is a setting of its own, `studyroom.lifecycle.*` (§8.2).
+
+### 8.1 Check-in (implemented in Step 15)
+
+`POST /api/v1/reservations/{id}/check-in`, without a body, for the owner only
+(`ReservationService.checkInOwn`).
+
+- **When.** From the start minus `check-in.opens-before` to the start plus `check-in.closes-after`,
+  both instants included, and only before the end. With the defaults, a reservation from 10:00 to
+  12:00 can be checked in to from 09:45:00 to 10:15:00 exactly. A microsecond earlier is 409
+  `CHECK_IN_TOO_EARLY`, a microsecond later 409 `CHECK_IN_TOO_LATE`, and so is any instant from the
+  end on, with a detail of its own ("The reservation ended at ..."). A detail gives the boundary in
+  the library's local time with its offset, `2026-11-11 09:45 -08:00 (America/Los_Angeles)`, because
+  on the night the clocks go back a local time happens twice.
+- **Elapsed time, compared as instants.** The window is arithmetic on the start instant, never on the
+  wall clock. On the night the clocks go forward, a reservation at 03:00 PDT opens for check-in at
+  01:45 PST, fifteen real minutes earlier; on the night they go back, one at the second 01:00 (PST)
+  opens at the first 01:45 (PDT) (`BookingPolicyTest`, `CheckInIT`). The library's zone only formats
+  the details. "Now" is the injected `Clock`; the server's default zone is never consulted (the tests
+  run in America/New_York).
+- **Only a `CONFIRMED` reservation,** checked before the window: a second check-in, or a check-in of
+  a cancelled, completed or no-show reservation, is 409 `INVALID_STATUS_TRANSITION` ("Reservation 42
+  is CHECKED_IN: only a confirmed reservation can be checked in to."), even at an instant its window
+  would have allowed. Another user's reservation, or an unknown id, is 404, and a disabled account's
+  token 401, as everywhere (§10.6).
+- **What changes:** `status`, `checked_in_at` (the clock's instant, in microseconds), `updated_at` and
+  `version`; nothing else. The owner, the seat and the interval stay, and the reservation goes on
+  blocking its seat and its owner's time until it ends. The response is the `ReservationResponse`,
+  with the new `version`.
+- **One read-write transaction, optimistic locking,** as for a cancellation: the reservation is read
+  (scoped to the caller), checked, changed and flushed, so its `UPDATE ... WHERE id = ? AND
+  version = ?` runs before the response is built. If anything changed the row since it was read, the
+  job's no-show, an administrator's cancellation or a second check-in, that `UPDATE` matches nothing:
+  409 `OPTIMISTIC_LOCK_CONFLICT`, and nothing changed. Asked again, the client gets the precise answer,
+  such as `INVALID_STATUS_TRANSITION` for a reservation that has become a no-show. No lock is taken
+  before the update, so a check-in waits only behind a transaction changing the same reservation.
+- **The owner's cancellation and check-in never overlap:** with the defaults, cancellations close and
+  check-in opens at the same instant, 15 minutes before the start (`CheckInIT`). Only an
+  administrator's cancellation can race a check-in, and the version settles it (§8.4).
+- Logged at debug level only: a check-in is the normal course of a reservation.
+
+### 8.2 The lifecycle job (implemented in Step 15)
+
+`ReservationLifecycle`, run by `ReservationLifecycleScheduler` (Spring's `@Scheduled`, with a fixed
+delay). At the run's instant, now:
+
+| Change | Due when | Boundary |
+|---|---|---|
+| `CONFIRMED` → `NO_SHOW` | its check-in window has closed: start + `check-in.closes-after` < now | exclusive: at 10:15:00 exactly the owner may still check in; from 10:15:00.000001 it's a no-show |
+| `CHECKED_IN` → `COMPLETED` | it has ended: end ≤ now | inclusive: at its end, which the interval excludes |
+
+Both are conditions on instants, whatever happened before. A reservation that became due while the
+application was down is due at the first run after it, a no-show even if it ended days ago, so a run
+after downtime catches up at once, with no state of its own to recover.
+
+**A batch is one statement in a short transaction of its own.** For the no-shows:
+
+```sql
+WITH due AS MATERIALIZED (
+    SELECT id FROM reservation
+    WHERE status = 'CONFIRMED'
+      AND tstzrange(start_time, end_time, '[)') && tstzrange(NULL, :cutoff, '[)')   -- start < now - closes-after
+      AND NOT (id = ANY (:excluded))
+    LIMIT :limit                                                                     -- the batch size, 100
+    FOR UPDATE SKIP LOCKED)
+UPDATE reservation AS r
+SET status = 'NO_SHOW', updated_at = :now, version = r.version + 1
+FROM due
+WHERE r.id = due.id AND r.status = 'CONFIRMED'
+```
+
+The completions' batch is the same with `CHECKED_IN`, `COMPLETED`, and
+`tstzrange(start_time, end_time, '[)') << tstzrange(:now, NULL, '[)')`: the reservation lies wholly
+before now, so its end is at or before now. A run records the no-shows, then the completions, batch
+after batch while one comes back full.
+
+- **Nothing in memory, nothing held between batches.** PostgreSQL selects, locks and changes the rows,
+  and returns how many; no entity is loaded. Each batch commits on its own (`REQUIRES_NEW`, with a
+  30-second timeout no batch comes near), so a backlog of thousands is many short transactions, each
+  holding at most 100 row locks for a few milliseconds, and no connection is held between batches or
+  between runs. In `ReservationLifecycleIT`, a backlog of 250 of each kind is committed by three
+  transactions each (the rows' `xmin`).
+- **Exactly once, whoever else runs.** `FOR UPDATE SKIP LOCKED` locks the batch's rows and passes over
+  every row another transaction holds, without waiting: another instance's batch, a check-in or a
+  cancellation in progress. Instances share the work and never take the same row, and a run can't
+  wait or deadlock. A row changed and committed after the statement's snapshot is read again in its
+  latest version before it's locked (READ COMMITTED's re-check), so a reservation checked in a moment
+  earlier is no longer `CONFIRMED` and drops out. The `UPDATE` names the status again, and the trigger
+  would refuse any other change anyway. `MATERIALIZED` makes the locking subquery run exactly once.
+- **Consistent with optimistic locking and auditing.** Every change increments `version` and sets
+  `updated_at` to the run's instant (in microseconds, as JPA auditing writes it), exactly as a change
+  through JPA would, so a request that read the reservation before gets 409 `OPTIMISTIC_LOCK_CONFLICT`
+  (§8.1). `checked_in_at`, the owner, the seat and the interval are never touched: a completion keeps
+  its check-in time.
+- **Idempotent.** A settled reservation has a final status, which no condition selects again: another
+  run at the same instant, or at any later one, changes nothing.
+- **One refused row doesn't hold up the rest.** A batch the database refuses is rolled back whole, and
+  the job changes the rows it would have taken one by one, each in a transaction of its own, by
+  primary key, under the same conditions and with `SKIP LOCKED`. A row refused again is logged at WARN
+  with its id, the SQLSTATE and the constraint (never its values), counted as failed, left as it was,
+  and excluded for the rest of the run (`:excluded`); the next run tries it again. What could refuse
+  one: a rule a later migration adds, or `updated_at >= created_at` for a row another instance created
+  with a clock ahead of this one's (`ReservationLifecycleIT` stages exactly that). A failure that isn't
+  about a row, such as no connection, ends that run's transition and is logged once.
+
+**No index of its own,** the question V3 left to this step. The conditions are written for the
+exclusion constraints' partial GiST indexes: the statuses as literals, so PostgreSQL can prove the rows
+lie in the indexes (`WHERE status IN ('CONFIRMED', 'CHECKED_IN')`), and the constraints' own range
+expression with a range operator. `ReservationQueryPlansIT` reads the plan of every statement on 2,000
+rows of history and 3,360 active reservations: each one is served by a GiST index, never by a
+sequential scan or a B-tree (the one-by-one fallback, by the primary key). Those indexes hold active
+reservations only, so a run reads at most what the booking horizon holds however long history grows,
+while a new index would cost every booking and every change its upkeep. The condition is on the
+indexes' second column, so a run reads the active part of an index rather than a narrow range of it:
+at a library's scale (120 seats, 7 days ahead), a few thousand entries at most. If active reservations
+ever numbered hundreds of thousands, a partial B-tree index on `start_time WHERE status = 'CONFIRMED'`,
+in a new migration, would make the no-show scan proportional to what's due.
+
+**Scheduling.** `@Scheduled(fixedDelayString = "${studyroom.lifecycle.interval}")` counts from the end
+of one run to the start of the next, so one instance's runs never overlap, and a long run delays the
+next instead of piling up. The first run starts with the application. Every instance with
+`studyroom.lifecycle.enabled` runs the job, and they share the work; switching it off on all but one
+instance is just as correct. Off, nothing is scheduled at all, because `@EnableScheduling` sits in a
+configuration that exists only when it's on (`LifecycleConfigTest`). The tests switch it off
+(`src/test/resources/config/application.yml`) and call `ReservationLifecycle.run(Instant)` at the
+instants they choose. On shutdown, a run in progress gets 10 seconds to finish
+(`spring.task.scheduling.shutdown`), and a batch cut short is rolled back whole.
+
+| Setting | Default | Range |
+|---|---|---|
+| `studyroom.booking.check-in.opens-before` | `15m` | whole minutes, 0 to a day |
+| `studyroom.booking.check-in.closes-after` | `15m` | whole minutes, 0 to one slot, so the window never outlasts the shortest reservation; the two can't both be 0 |
+| `studyroom.lifecycle.enabled` | `true` | |
+| `studyroom.lifecycle.interval` | `1m` | 1 second to 1 hour: how long a seat nobody checked in to can stay blocked after its window has closed, and how long a reservation that has ended still shows as `CHECKED_IN` |
+| `studyroom.lifecycle.batch-size` | `100` | 1 to 1,000 |
+
+**Observability.** One INFO line per run that recorded, skipped or failed anything, never one per
+reservation: `Reservation lifecycle at 2026-11-11T20:00:00Z: no-shows recorded 1, completions recorded
+1, skipped 0 (held by another transaction), failed 0, in 5 ms`. A run with nothing to do logs at debug
+level only. "Skipped" counts the reservations still due when the run ended: another transaction held
+them as the run passed, and that transaction, or the next run, settles them. The counts also go to the
+Micrometer counter `studyroom.lifecycle.reservations` (tags `transition`, `no-show` or `completion`, and
+`outcome`, `processed`, `skipped` or `failed`), and each run's duration to the timer
+`studyroom.lifecycle.runs`. The INFO line names no reservation, account or value.
+
+No notifications, and no penalties: a no-show is recorded, and that's all.
+
+### 8.3 What the changes mean for the booking rules
+
+- **`NO_SHOW` and `COMPLETED` block nothing.** The exclusion constraints, the quota, availability, the
+  deactivation checks and the opening-hours check count only `CONFIRMED` and `CHECKED_IN`. What's left
+  of a no-show's time is free for anyone, its former owner included, and its owner's quota is back
+  (`ReservationLifecycleIT`).
+- **Until the job has run, PostgreSQL still decides.** A confirmed reservation whose window has closed
+  keeps its seat and counts toward its owner's quota until the job records it, at most one interval
+  later: the exclusion constraint counts it, and nothing in Java second-guesses the constraint.
+- **`CHECKED_IN` counts until it ends,** even before the job completes it: a reservation that has ended
+  never counts toward the quota or blocks a deactivation, whatever its status (Step 13).
+- **History stays.** Completed and no-show reservations appear in their owner's list and history and in
+  the administrators' search, with their status, `updatedAt` (the job's instant) and `version`; a
+  completion keeps its `checkedInAt`.
+
+### 8.4 Races (Step 15)
+
+`LifecycleConcurrencyIT` stages each race first: a transaction of the test's own holds the reservation,
+and `pg_stat_activity` shows the request under test blocked exactly there. Then free rounds, released
+by a latch. No sleeps.
+
+| Race | Outcome |
+|---|---|
+| A. A check-in against the no-show | The job's batch holds the row: the check-in's `UPDATE` waits for it, then matches nothing (409 `OPTIMISTIC_LOCK_CONFLICT`), and asked again it's `INVALID_STATUS_TRANSITION`. The check-in holds the row: the job passes over it at once (skipped), and the check-in stands. Free rounds, a check-in at the window's last instant against the job a microsecond later: never both, the version always 1. |
+| B. Two check-ins at once | Both blocked at the row, then released: one 200, one 409 `OPTIMISTIC_LOCK_CONFLICT`. Eight at once, five rounds: exactly one 200 each time. |
+| C. Two instances on the same reservations | One instance's uncommitted batch holds 4 of 10: the other records the 6 others and reports 4 skipped, and all 10 change once. Four instances at once on 300: they split them, the counts add up to 300, every version is 1. |
+| D. A completion while another transaction holds the row | Passed over and reported skipped; the next run completes it, once: version 2, never 3. |
+| E. A cancellation against a check-in | The owner's can't race their own (§8.1). An administrator's and the owner's, both blocked at the row: one 200, one 409 `OPTIMISTIC_LOCK_CONFLICT`, and the row has exactly the winner's columns. Free rounds: one winner each time, the loser 409 `OPTIMISTIC_LOCK_CONFLICT`, `RESERVATION_NOT_CANCELLABLE` or `INVALID_STATUS_TRANSITION`. |
+| F. A restart after missed runs | Two days of reservations and no run until two days later: one run, in batches of 3, records 10 no-shows and 2 completions, each changed once, at the run's instant (`ReservationLifecycleIT`). |
+| G. A batch of due and other rows | Due no-shows and completions change. Confirmed reservations inside or before their window, a checked-in one under way or ending a microsecond later, and every final status stay exactly as they were (`ReservationLifecycleIT`, batches of 2). |
+
+In the free rounds of A, the job, running in-process, reached the row before the check-in's HTTP request
+every time; the staged races are what prove the other orders.
 
 ## 9. Availability and caching
 
@@ -1797,6 +1976,8 @@ which keep the status Spring MVC chose (413 or 503, for example):
 | 409 | `RESERVATION_NOT_CANCELLABLE`, `CANCELLATION_DEADLINE_PASSED` | A reservation that isn't `CONFIRMED`, or has ended, can't be cancelled; too close to its start for its owner to cancel (Step 13, §7.5) |
 | 409 | `ROOM_HAS_ACTIVE_RESERVATIONS`, `SEAT_HAS_ACTIVE_RESERVATIONS` | A room or seat with a confirmed or checked-in reservation that hasn't ended can't be taken out of service (Step 13, §7.8) |
 | 409 | `OPENING_HOURS_CONFLICT` | New opening hours would leave out such a reservation (Step 14, §7.10) |
+| 409 | `CHECK_IN_TOO_EARLY`, `CHECK_IN_TOO_LATE` | Before the reservation's check-in window opens; after it has closed, or once the reservation has ended (Step 15, §8.1) |
+| 409 | `INVALID_STATUS_TRANSITION` | The reservation's status doesn't allow the change: only a `CONFIRMED` reservation can be checked in to (Step 15, §8.1) |
 | 500, other 5xx | `INTERNAL_SERVER_ERROR` | Anything unexpected; the detail is generic |
 | 503 | `TEMPORARILY_UNAVAILABLE` | PostgreSQL aborted the transaction for a transient reason and nothing was changed: a booking's retries ran out, a deadlock nothing retried, or a lock waited for longer than the booking's bound. With `Retry-After` (Step 13, §7.4; Step 14, §7.11). |
 | 503 | `SERVER_BUSY` | No database connection became free within the pool's wait; nothing was changed. With `Retry-After` (Step 14, §7.11). |
@@ -2320,6 +2501,7 @@ Packages `reservation` and `availability`; the rules are §7 and §8, the securi
 | `GET /api/v1/reservations/my` | the caller | `status` (repeatable), `from`, `to`, `page`, `size`, `sort` | 200 `PageResponse<ReservationResponse>` | 400 |
 | `GET /api/v1/reservations/{id}` | the owner | | 200 `ReservationResponse` | 400, 404 (unknown, or someone else's) |
 | `DELETE /api/v1/reservations/{id}` | the owner | | 200 `ReservationResponse`, `CANCELLED` | 400, 404, 409 (`RESERVATION_NOT_CANCELLABLE`, `CANCELLATION_DEADLINE_PASSED`, `OPTIMISTIC_LOCK_CONFLICT`) |
+| `POST /api/v1/reservations/{id}/check-in` (Step 15) | the owner | no body | 200 `ReservationResponse`, `CHECKED_IN` | 400, 404, 409 (`CHECK_IN_TOO_EARLY`, `CHECK_IN_TOO_LATE`, `INVALID_STATUS_TRANSITION`, `OPTIMISTIC_LOCK_CONFLICT`) |
 | `GET /api/v1/rooms/{id}/availability` | any signed-in user | `startTime`, `endTime` (required) | 200 `RoomAvailabilityResponse` | 400 (missing or malformed times, the time rules), 404 (unknown or inactive room) |
 | `GET /api/v1/admin/reservations` | `ADMIN` | `userId`, `roomId`, `seatId`, `status`, `from`, `to`, `page`, `size`, `sort` | 200 `PageResponse<AdminReservationResponse>` | 400 |
 | `DELETE /api/v1/admin/reservations/{id}` | `ADMIN` | `reason` (optional: one line, at most 255 characters) | 200 `AdminReservationResponse`, `CANCELLED` | 400, 404, 409 (`RESERVATION_NOT_CANCELLABLE`, `OPTIMISTIC_LOCK_CONFLICT`) |
@@ -2337,6 +2519,8 @@ setting that makes no sense, such as slots that don't divide a day, stops the ap
 | (the room's hours) | | Start at or after opening, end at or before closing, on the same local date | inclusive both ends |
 | `max-active-reservations` | `3` | `CONFIRMED` or `CHECKED_IN` reservations whose end is after now, the new one included | ended ones don't count |
 | `cancellation-cutoff` | `15m` | The owner cancels while now is before start minus the cutoff | exclusive |
+| `check-in.opens-before`, `check-in.closes-after` | `15m`, `15m` | The owner checks in from start minus the first to start plus the second, and before the end (§8.1) | inclusive both ends |
+| (the job) | | A confirmed reservation is a no-show once start plus `closes-after` is before now; a checked-in one is completed once its end is at or before now (§8.2) | the no-show exclusive, the completion inclusive |
 | `retry.max-attempts`, `retry.initial-backoff`, `retry.max-backoff` | `3`, `50ms`, `500ms` | §7.4 | |
 
 **Times.** Requests carry ISO-8601 timestamps with an explicit offset. Any offset is accepted, and
@@ -2350,8 +2534,9 @@ in America/Los_Angeles, and tests evaluate both daylight-saving nights (§12).
 
 **Responses.** `ReservationResponse` holds the id, status, interval, the room (`ReservedRoom`: id,
 code, name, floor) and seat (`ReservedSeat`: id, label), when it was made, checked in and cancelled,
-who cancelled it (`OWNER` or `ADMINISTRATOR`, derived from the foreign keys) and the reason. It has
-no user id and no version: nothing a client sends depends on either. `AdminReservationResponse` adds
+who cancelled it (`OWNER` or `ADMINISTRATOR`, derived from the foreign keys), the reason, and its
+`version` (Step 15): 0 when booked, one more with each change, so a client can tell which of two copies
+is newer, though no owner's request sends it back. It has no user id. `AdminReservationResponse` adds
 the owner (`ReservationOwner`: id, full name, email), the canceller's account id and the update time.
 The owners are read for a whole page in one query (`UserService.findSummaries`), as a projection, so
 no account entity, and no password hash, is loaded. `RoomAvailabilityResponse` holds the room, the
@@ -2369,8 +2554,9 @@ the page shows it, plus one for the owners in the administrators' search (`Reser
 
 **Transactions.** A booking: one transaction per attempt, around nothing but the attempt
 (`BookingAttempt`, §7.3), the retry outside it. A cancellation: one read-write transaction, flushed
-inside it, so a stale version surfaces as 409 before the response is built. Reads: one read-only
-transaction each.
+inside it, so a stale version surfaces as 409 before the response is built. A check-in: the same
+(Step 15, §8.1). The lifecycle job: one transaction per batch (§8.2). Reads: one read-only transaction
+each.
 
 ## 12. Time handling
 
@@ -2400,7 +2586,8 @@ transaction each.
 - **Clients send any offset.** Booking times and query parameters need an explicit offset; only the
   instant counts. Responses are UTC.
 - An injected `java.time.Clock` is the only source of "now": a booking reads it once per attempt
-  for all its rules, and the lifecycle job will pass it as SQL parameters. Tests pin the clock. The
+  for all its rules, a check-in once, and the lifecycle job passes its run's instant to SQL as
+  parameters (§8.2). Tests pin the clock, and call the job with the instants they choose. The
   booking tests derive their daylight-saving dates from the configured zone's rules, relative to the
   clock, rather than fixing dates (`BookingTimeZoneIT`); the policy's unit test uses the known 2026
   changes of America/Los_Angeles (`BookingPolicyTest`).
@@ -2422,6 +2609,7 @@ transaction each.
 | Room administration | Unit tests with a plain Bean Validation `Validator`; a `@WebMvcTest` slice with the real security configuration; the room tests' context (`TestRooms`, `SqlStatementRecorder`) with real HTTP (`ApiClient`), committed transactions, and plain JDBC for competing transactions and row locks | Surefire (`*Test`), Failsafe (`*IT`) | `RoomAdministrationRequestsTest`: every rule. `AdminRoomControllerTest`: access, binding, rejections, JSON. `AdminRoomManagementIT`, `AdminSeatManagementIT`: every operation in the database and through the student API, rollback. `AdminOptimisticLockingIT`: versions, stale updates, concurrent writers, the lost update. `AdminAccessIT`: roles, disabled and demoted administrators, method security. `AdminQueriesIT`: the SQL (§11.8) **(implemented)** |
 | Booking API (Step 13) | `@BookingApiTest`: `@SpringBootTest(RANDOM_PORT)` + Testcontainers, a context of its own with a `MutableClock` in place of the system clock everywhere, fixture accounts, the booking catalog (`BookingFixture`) and the SQL recorder; real HTTP (`ApiClient`, `BookingApi`); held transactions on connections of their own (`HeldTransaction`) and `pg_stat_activity` (`LockWaits`) for staged races | Failsafe (`*IT`) | `BookingRulesIT`, `BookingTimeZoneIT`: every rule and boundary, daylight saving. `CancellationIT`, `ReservationListsIT`, `AvailabilityIT`, `ReservationAccessIT`, `ReservationAwareDeactivationIT`. `BookingConcurrencyIT`: free and staged races (§7.7). `ReservationStatementsIT`: the booking's lock order in SQL, no N+1 **(implemented)** |
 | Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Applied to registration (12 at once), demo seeding (3 seeders at once), room updates (8 at once), seat batches (6 at once), reservations at the database level (8 transactions at once, Step 12) and through the booking API (8 requests at once, Step 13; up to 100 at once, Step 14) **(implemented)** |
+| Check-in and the lifecycle (Step 15) | `@BookingApiTest` with the job called directly at chosen instants (its schedule is off in every test context); held transactions running the job's own statements as another instance's batch in progress; log capture; an `ApplicationContextRunner` for the schedule | Surefire (`*Test`), Failsafe (`*IT`) | `CheckInIT`: the window to the microsecond on both sides, the end, every status, others' reservations, a disabled account, daylight saving. `ReservationLifecycleIT`: both changes at their boundaries, repeated runs, downtime, batches and their transactions, a refused row, the trigger, the quota, availability, history, deactivation, logs and metrics. `LifecycleConcurrencyIT`: the races of §8.4. `LifecycleConfigTest`: the schedule and its settings. `ReservationQueryPlansIT`: the job's plans **(implemented)** |
 | Load and resource limits (Step 14) | `@BookingApiTest` with `Race` (dedicated threads, one start latch, tallies and durations) and `ReservationInvariants` (the table checked on its own terms after each race); a constrained context of its own (a pool of 3, a 500 ms wait); real HikariCP pools in a unit test; k6 outside the build | Surefire (`*Test`), Failsafe (`*IT`); benchmarks by hand | `HighConcurrencyBookingIT`, `ConstrainedResourcesIT`, `OpeningHoursChangeIT` (§7.7, §7.10, §7.11). `ConnectionPoolExhaustionTest`, `ProblemAuthenticationFailureHandlerTest`. The k6 benchmarks (`benchmarks/`, §7.12) aren't in the build: a load test on a shared CI runner measures the runner. **(implemented)** |
 | Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, Swagger UI, protected actuator paths, and the OpenAPI document as a contract (§11.9): operations and their parameters, documented errors, schemas, the `Problem` schema against real problems, Bearer authentication **(implemented)** |
 | Strict request bodies | Web slices; real HTTP and PostgreSQL | Surefire (`*Test`), Failsafe (`*IT`) | `GlobalExceptionHandlerTest`, `AuthControllerTest`, `AdminRoomControllerTest`: unknown members named with their path, unusual names not quoted, values never echoed, explicit nulls still "keep". `AdminRoomManagementIT`, `AdminSeatManagementIT`, `RegistrationIT`, `AuthenticationIT`: a refused request changes nothing in the database **(implemented)** |
@@ -2596,7 +2784,7 @@ troubleshooting table covers other machines.
 | 12 | Reservation schema and persistence foundation: the `reservation` table (V3) with its exclusion constraints, half-open ranges and lifecycle rules; the `Reservation` entity, `ReservationStatus` and the repository; error codes for booking conflicts; database-level integrity and concurrency tests; the deactivation policy (§7.8) | Done |
 | 13 | The booking workflow: configurable rules in the library's time zone, the lock order (student, room, seat), bounded retries with a 503 when they run out (§7.3, §7.4, §7.9); cancellation by owners and administrators (§7.5); the owner's and administrators' reservation APIs (§11.10); availability for an interval (§9); reservation-aware deactivation (§7.8); API-level concurrency tests | Done |
 | 14 | Concurrency at scale and reliability: bursts of 20 to 100 requests and mixed races with independent invariant checks (§7.7); opening-hours changes that respect reservations (§7.10); bounded lock waits, 503 for an exhausted pool, retries counted (§7.11); reproducible k6 benchmarks with measured results, the pool size and the lock bound's cost decided by them (§7.12) | Done |
-| 15 | Check-in, and the scheduled lifecycle job: no-shows and completion | Planned |
+| 15 | Check-in with a configurable window in elapsed time (§8.1); the scheduled lifecycle job: no-shows and completions in batched, `SKIP LOCKED` statements served by the existing GiST indexes, safe on any number of instances, catching up after downtime, a refused row isolated, counts logged and measured (§8.2); the version in reservation responses; the races of §8.4 | Done |
 
 ## 16. Risks and trade-offs
 
@@ -2649,7 +2837,14 @@ troubleshooting table covers other machines.
 | A booking whose lock wait exceeds the bound (2 s) gets 503, even if the lock would have been released a moment later, under a commit stalled by the disk, for example | Lock waits under load are far shorter (§7.12); the bound is a setting (`studyroom.booking.lock-timeout`, `0` for none). The client is told to try again (`Retry-After: 1`), and nothing was changed. |
 | Administrative waits aren't bounded: a deactivation or an hours change waits for the room's bookings under way, and rows locked `FOR SHARE` by a continuous stream of bookings can keep it waiting, since new share lockers don't queue behind it | Bookings hold the room's lock for milliseconds and are bounded themselves, and a room rarely sees bookings without a gap. Binding the administrative operations too would need the same statement-level bound; nothing so far needs it. |
 | Pool exhaustion is recognized by the structure of HikariCP's timeout exception (no cause, no next exception), an implementation detail | `ConnectionPoolExhaustionTest` checks both shapes on real pools of the HikariCP version in use, so an upgrade that changes them fails the build. Until the driver's connect timeout (10 s) fails, a database that hangs instead of refusing connections looks like an exhausted pool, and its first requests get 503 rather than 500. |
-| A confirmed reservation whose end has passed stays `CONFIRMED` until the lifecycle job (Step 15) marks it a no-show | It blocks nothing meanwhile: the quota, the deactivation checks and availability all count only reservations that haven't ended. History lists show it as `CONFIRMED` until then. |
+| A confirmed reservation whose end has passed stayed `CONFIRMED`, as nothing recorded no-shows | Resolved in Step 15 (§8.2): the lifecycle job records it as `NO_SHOW` at its first run after the window has closed, however long ago that was. |
+| A no-show's seat, and its owner's quota, stay taken from the window's close until the job runs: up to one interval (1 minute by default) plus the run itself | The exclusion constraint counts the row until its status changes, by design: nothing in Java second-guesses it. The interval is a setting (`studyroom.lifecycle.interval`, down to 1 second). Recording the no-show on demand, at the next booking of the seat, would remove the wait at the cost of a second writer of the change. |
+| Instances decide by their own clocks: the check-in window and what's due are read from each instance's clock | Whatever the clocks say, the version lets only one change win (§8.4, race A), and every change is one the lifecycle allows. A clock behind another's could record an update time before the creation time, which the table refuses: that row is reported as failed and tried again by the next run (`ReservationLifecycleIT`). Clocks should still be synchronized (NTP). |
+| Every instance runs the job by default, so the due queries repeat on every instance each interval | Each is a few index reads, and `SKIP LOCKED` keeps the instances from waiting for each other. `studyroom.lifecycle.enabled=false` on all but one instance removes the repetition. |
+| A row the database refuses to change is logged at WARN at every run until someone fixes it | Deliberately visible: it's a data problem nothing else reports. The line names the id, the SQLSTATE and the constraint, nothing else, and the counter `studyroom.lifecycle.reservations{outcome=failed}` counts it. |
+| The job's due conditions read the active part of a GiST index, whose first column is the seat or the user: proportional to the active reservations (bounded by the horizon), not to what's due | No index to maintain on every booking. At a library's scale that's a few thousand entries per run; a partial B-tree index on `start_time` for confirmed rows (a new migration) would make it proportional to what's due, if active reservations ever reach hundreds of thousands (§8.2). |
+| A check-in by an account disabled after its request was authenticated, but before the update, goes through | As for a cancellation: authorization reads the account at the start of every request (§10.6). A booking re-reads it under the account's lock because of the quota; a check-in changes only its own reservation and takes no such lock. |
+| In the free races of a check-in against the job, the in-process job always reached the row first | The staged races force each order (§8.4); the free rounds show that whatever the timing, never both win. |
 | The administrators' search without a user or seat filter reads the whole `reservation` table, and paging deep into it costs `OFFSET` | Bounded pages (at most 50, page 10,000), and administrators normally filter. An index on `start_time` (a new migration) can follow if `EXPLAIN` on real volumes asks for it; no figure is claimed. |
 | A burst of requests larger than the connection pool (10 at the time) waits for connections, up to 5 seconds, and a request that got none failed with a 500 | Resolved in Step 14 (§7.11): it gets 503 `SERVER_BUSY` with `Retry-After`, never a 409 or a 500, and the pool recovers by itself (`ConstrainedResourcesIT`). Bookings hold a connection for milliseconds (§7.12), so the benchmarks' bursts of 100 queued for connections without one timeout; a burst that outlasts the 5-second wait gets the 503 by design. |
 | The pool's size (20) was chosen from measurements on one laptop, where k6, the application and the database's VM share the CPU and every round trip crosses into the VM | It's a setting (`spring.datasource.hikari.maximum-pool-size`, or `SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE`), per instance, and `run-benchmarks.ps1 -Plan pool` repeats the comparison on other hardware. What the measurements show holds beyond this machine: past the point where connections mostly wait for each other's locks (one contended seat), more connections only lengthen the queue (§7.12). |

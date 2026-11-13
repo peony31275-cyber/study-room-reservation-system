@@ -99,7 +99,8 @@ class ReservationControllerTest {
 
     @ParameterizedTest(name = "{0} {1}")
     @CsvSource({"POST, /api/v1/reservations", "GET, /api/v1/reservations/my", "GET, /api/v1/reservations/1",
-            "DELETE, /api/v1/reservations/1", "GET, /api/v1/admin/reservations", "DELETE, /api/v1/admin/reservations/1"})
+            "DELETE, /api/v1/reservations/1", "POST, /api/v1/reservations/1/check-in", "GET, /api/v1/admin/reservations",
+            "DELETE, /api/v1/admin/reservations/1"})
     void anonymousRequestsAreAskedToAuthenticate(String method, String path) throws Exception {
         MockHttpServletResponse response = perform(request(method, path).contentType(MediaType.APPLICATION_JSON).content(BODY));
 
@@ -226,6 +227,58 @@ class ReservationControllerTest {
         verifyNoInteractions(reservations);
     }
 
+    // ---- Check-in ----
+
+    @Test
+    void aCheckInPassesTheIdAndTheCallerAndAnswersWithTheReservationAndItsVersion() throws Exception {
+        ReservationResponse checkedIn = new ReservationResponse(5, ReservationStatus.CHECKED_IN, Instant.parse("2026-11-20T18:00:00Z"),
+                Instant.parse("2026-11-20T20:00:00Z"), new ReservedRoom(1, "Q01", "Quiet Room", 2), new ReservedSeat(12, "A12"),
+                Instant.parse("2026-11-10T15:30:00Z"), Instant.parse("2026-11-20T17:50:00Z"), null, null, null, 1);
+        when(reservations.checkInOwn(anyLong(), any())).thenReturn(checkedIn);
+
+        MockHttpServletResponse response = perform(MockMvcRequestBuilders.post("/api/v1/reservations/5/check-in")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + studentToken));
+
+        assertThat(response.getStatus()).isEqualTo(200);
+        DocumentContext json = JsonPath.parse(body(response));
+        assertThat(json.read("$.status", String.class)).isEqualTo("CHECKED_IN");
+        assertThat(json.read("$.version", Long.class)).isEqualTo(1L);
+        assertThat(json.read("$.checkedInAt", String.class)).isEqualTo("2026-11-20T17:50:00Z");
+        verify(reservations).checkInOwn(5, new CurrentUser(STUDENT_ID, Role.STUDENT));
+    }
+
+    @Test
+    void aCheckInNeedsNoBodyAndIgnoresOneNamingAnotherUser() throws Exception {
+        when(reservations.checkInOwn(anyLong(), any())).thenReturn(response(5));
+
+        MockHttpServletResponse response = perform(post("/api/v1/reservations/5/check-in", studentToken)
+                .content("{\"userId\": 99}"));
+
+        // The body isn't read at all: whose reservation it is comes from the token, as always.
+        assertThat(response.getStatus()).isEqualTo(200);
+        verify(reservations).checkInOwn(5, new CurrentUser(STUDENT_ID, Role.STUDENT));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"/api/v1/reservations/latest/check-in", "/api/v1/reservations/1.5/check-in"})
+    void aCheckInWithAnIdThatIsNotANumberIsRefusedBeforeTheService(String path) throws Exception {
+        MockHttpServletResponse response = perform(MockMvcRequestBuilders.post(path)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + studentToken));
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThat(code(response)).isEqualTo("INVALID_PARAMETER");
+        verifyNoInteractions(reservations);
+    }
+
+    @Test
+    void aCheckInIsAPostOnly() throws Exception {
+        MockHttpServletResponse response = perform(get("/api/v1/reservations/5/check-in", studentToken));
+
+        assertThat(response.getStatus()).isEqualTo(405);
+        assertThat(code(response)).isEqualTo("METHOD_NOT_ALLOWED");
+        verifyNoInteractions(reservations);
+    }
+
     // ---- Administrators ----
 
     @Test
@@ -274,7 +327,7 @@ class ReservationControllerTest {
     private static ReservationResponse response(long id) {
         return new ReservationResponse(id, ReservationStatus.CONFIRMED, Instant.parse("2026-11-20T18:00:00Z"),
                 Instant.parse("2026-11-20T20:00:00Z"), new ReservedRoom(1, "Q01", "Quiet Room", 2), new ReservedSeat(12, "A12"),
-                Instant.parse("2026-11-10T15:30:00Z"), null, null, null, null);
+                Instant.parse("2026-11-10T15:30:00Z"), null, null, null, null, 0);
     }
 
     private MockHttpServletRequestBuilder post(String path, String token) {

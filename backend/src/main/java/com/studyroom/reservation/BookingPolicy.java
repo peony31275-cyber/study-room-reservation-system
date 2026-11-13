@@ -2,6 +2,7 @@ package com.studyroom.reservation;
 
 import com.studyroom.common.error.BusinessRuleViolationException;
 import com.studyroom.common.error.ErrorCode;
+import com.studyroom.common.error.ResourceConflictException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -49,6 +50,16 @@ import org.springframework.validation.annotation.Validated;
  *   <li><strong>Cancellation by the owner:</strong> while now is before start minus
  *       {@link #cancellationCutoff}: with a 15-minute cutoff, a reservation starting at 10:00 can be
  *       cancelled until 09:45, exclusive.</li>
+ *   <li><strong>Check-in by the owner:</strong> from start minus {@link CheckIn#opensBefore} to start
+ *       plus {@link CheckIn#closesAfter}, both instants included, and only before the end. With the
+ *       defaults, a reservation starting at 10:00 can be checked in to from 09:45:00 to 10:15:00
+ *       exactly. Elapsed time, like the duration: on the night the clocks go forward, a reservation
+ *       at 03:00 can be checked in to from 01:45, a quarter of an hour earlier.</li>
+ *   <li><strong>No-show:</strong> a {@code CONFIRMED} reservation once its check-in window has
+ *       closed, from the first instant after start plus {@link CheckIn#closesAfter}: at 10:15:00
+ *       exactly the owner may still check in, a microsecond later it's a no-show.</li>
+ *   <li><strong>Completion:</strong> a {@code CHECKED_IN} reservation once it has ended, at its end
+ *       (which the interval excludes).</li>
  * </ul>
  *
  * @param timeZone              the library's time zone
@@ -58,7 +69,9 @@ import org.springframework.validation.annotation.Validated;
  * @param maxActiveReservations how many reservations that haven't ended a student may hold
  * @param cancellationCutoff    how long before its start a student's reservation can no longer be
  *                              cancelled by the student; zero allows it until the start
- * @param lockTimeout           the longest a booking waits for any one lock (PostgreSQL's
+ * @param checkIn               when the owner may check in, and so when a reservation they didn't
+ *                              check in to becomes a no-show
+ * @param lockTimeout          the longest a booking waits for any one lock (PostgreSQL's
  *                              {@code lock_timeout}, for the booking's transaction only): a booking
  *                              waiting longer is refused with 503 instead of holding its pooled
  *                              connection until the lock is released. Whole milliseconds, from 100
@@ -75,6 +88,7 @@ public record BookingPolicy(
         @NotNull Period horizon,
         @Min(1) @Max(100) int maxActiveReservations,
         @NotNull Duration cancellationCutoff,
+        @NotNull @Valid CheckIn checkIn,
         @NotNull Duration lockTimeout,
         @NotNull @Valid Retry retry) {
 
@@ -84,6 +98,9 @@ public record BookingPolicy(
     private static final DateTimeFormatter LOCAL_TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT);
     private static final DateTimeFormatter LOCAL_DATE_TIME =
             DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm", Locale.ROOT);
+    /** With the offset: on the night the clocks go back, 01:45 happens twice. */
+    private static final DateTimeFormatter LOCAL_DATE_TIME_OFFSET =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm xxx", Locale.ROOT);
 
     /**
      * Checks what doesn't need annotations: the rules that tie values together. A missing value is
@@ -106,6 +123,11 @@ public record BookingPolicy(
         if (cancellationCutoff != null) {
             require(!cancellationCutoff.isNegative() && cancellationCutoff.compareTo(DAY) <= 0,
                     "cancellation-cutoff must be between 0 and a day");
+        }
+        if (checkIn != null && checkIn.closesAfter() != null && slot != null) {
+            // So the window closes before the shortest reservation ends, or as it ends: never after it.
+            require(checkIn.closesAfter().compareTo(slot) <= 0,
+                    "check-in.closes-after must be at most one slot, the shortest reservation");
         }
         if (lockTimeout != null) {
             require(lockTimeout.isZero() || lockTimeout.compareTo(SHORTEST_LOCK_TIMEOUT) >= 0
@@ -176,6 +198,55 @@ public record BookingPolicy(
         return start.minus(cancellationCutoff);
     }
 
+    /** The first instant the owner may check in to a reservation that starts at {@code start}. */
+    public Instant checkInOpensAt(Instant start) {
+        return start.minus(checkIn.opensBefore());
+    }
+
+    /**
+     * The last instant, inclusive, the owner may check in to a reservation that starts at
+     * {@code start}. A {@code CONFIRMED} reservation is a no-show from the next instant on.
+     */
+    public Instant checkInClosesAt(Instant start) {
+        return start.plus(checkIn.closesAfter());
+    }
+
+    /**
+     * The owner may check in at {@code now} to a reservation of [{@code start}, {@code end}): within
+     * its window, both instants included, and before its end. Its status is the caller's to check.
+     *
+     * @throws ResourceConflictException {@code CHECK_IN_TOO_EARLY} before the window opens;
+     *         {@code CHECK_IN_TOO_LATE} once it has closed, or once the reservation has ended
+     */
+    public void checkCheckInTime(Instant start, Instant end, Instant now) {
+        Instant opensAt = checkInOpensAt(start);
+        Instant closesAt = checkInClosesAt(start);
+        if (now.isBefore(opensAt)) {
+            throw new ResourceConflictException(ErrorCode.CHECK_IN_TOO_EARLY, "Check-in opens at " + describeLocal(opensAt)
+                    + (checkIn.opensBefore().isZero() ? ", when the reservation starts."
+                            : ", " + describe(checkIn.opensBefore()) + " before the reservation starts."));
+        }
+        if (!now.isBefore(end)) {
+            throw new ResourceConflictException(ErrorCode.CHECK_IN_TOO_LATE, "The reservation ended at "
+                    + describeLocal(end) + ", so it can no longer be checked in to.");
+        }
+        if (now.isAfter(closesAt)) {
+            throw new ResourceConflictException(ErrorCode.CHECK_IN_TOO_LATE, "Check-in closed at " + describeLocal(closesAt)
+                    + (checkIn.closesAfter().isZero() ? ", when the reservation started."
+                            : ", " + describe(checkIn.closesAfter()) + " after the reservation started."));
+        }
+    }
+
+    /**
+     * The instant before which a {@code CONFIRMED} reservation must have started to be a no-show at
+     * {@code now}: a reservation that starts before it had its check-in window close before now.
+     * Exact, with no rounding: start plus {@link CheckIn#closesAfter} is before {@code now} exactly
+     * when start is before {@code now} minus it.
+     */
+    public Instant noShowIfStartedBefore(Instant now) {
+        return now.minus(checkIn.closesAfter());
+    }
+
     /** Whether bookings bound their lock waits: unless {@link #lockTimeout} is zero. */
     boolean boundsLockWaits() {
         return !lockTimeout.isZero();
@@ -210,6 +281,11 @@ public record BookingPolicy(
         return ten.format(LOCAL_TIME) + " or " + ten.plus(slot).format(LOCAL_TIME);
     }
 
+    /** "2026-11-11 09:45 -08:00 (America/Los_Angeles)": the library's local time, with its offset. */
+    private String describeLocal(Instant instant) {
+        return instant.atZone(timeZone).format(LOCAL_DATE_TIME_OFFSET) + " (" + timeZone.getId() + ")";
+    }
+
     private static void require(boolean condition, String message) {
         if (!condition) {
             throw new IllegalArgumentException("studyroom.booking: " + message);
@@ -237,6 +313,37 @@ public record BookingPolicy(
                         && maxBackoff.compareTo(Duration.ofSeconds(10)) <= 0,
                         "retry backoffs must satisfy 0 <= initial-backoff <= max-backoff <= 10s");
             }
+        }
+    }
+
+    /**
+     * The owner's check-in window around a reservation's start: from {@code opensBefore} before it
+     * to {@code closesAfter} after it, both instants included. A {@code CONFIRMED} reservation still
+     * not checked in to once the window has closed is a no-show, and the lifecycle job records it.
+     *
+     * @param opensBefore how long before the start check-in opens: whole minutes, at most a day
+     * @param closesAfter how long after the start check-in closes: whole minutes, at most one slot
+     *                    (checked by {@link BookingPolicy}), so the window never outlasts the
+     *                    shortest reservation
+     */
+    public record CheckIn(@NotNull Duration opensBefore, @NotNull Duration closesAfter) {
+
+        public CheckIn {
+            if (opensBefore != null) {
+                require(isWholeMinutes(opensBefore) && opensBefore.compareTo(DAY) <= 0,
+                        "check-in.opens-before must be whole minutes, from 0 to a day");
+            }
+            if (closesAfter != null) {
+                require(isWholeMinutes(closesAfter), "check-in.closes-after must be whole minutes, 0 or more");
+            }
+            if (opensBefore != null && closesAfter != null) {
+                require(!opensBefore.isZero() || !closesAfter.isZero(),
+                        "check-in.opens-before and check-in.closes-after can't both be 0: the window would be a single instant");
+            }
+        }
+
+        private static boolean isWholeMinutes(Duration duration) {
+            return !duration.isNegative() && duration.toSecondsPart() == 0 && duration.toNanosPart() == 0;
         }
     }
 }

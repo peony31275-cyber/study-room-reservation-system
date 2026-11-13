@@ -138,7 +138,16 @@ public class BookingFixture {
      * @param status CONFIRMED, CHECKED_IN, COMPLETED, CANCELLED or NO_SHOW
      */
     public long insertReservation(long userId, long seatId, Instant start, Instant end, String status) {
-        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        return insertReservation(userId, seatId, start, end, status, clock.instant());
+    }
+
+    /**
+     * {@link #insertReservation(long, long, Instant, Instant, String)}, created (and last updated) at
+     * {@code createdAt} instead of the clock's current time: for example later than a change the
+     * test then makes, which the table's {@code updated_at >= created_at} check refuses.
+     */
+    public long insertReservation(long userId, long seatId, Instant start, Instant end, String status, Instant createdAt) {
+        Instant created = createdAt.truncatedTo(ChronoUnit.MICROS);
         boolean checkedIn = status.equals("CHECKED_IN") || status.equals("COMPLETED");
         boolean cancelled = status.equals("CANCELLED");
         return jdbc.queryForObject("""
@@ -147,16 +156,41 @@ public class BookingFixture {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """, Long.class, userId, seatId, utc(start), utc(end), status, checkedIn ? utc(start) : null,
-                cancelled ? utc(now) : null, cancelled ? userId : null, utc(now), utc(now));
+                cancelled ? utc(created) : null, cancelled ? userId : null, utc(created), utc(created));
     }
 
-    /** A reservation's row: status, times, version and the cancellation columns. */
+    /**
+     * Inserts {@code count} reservations of one student on one seat, back to back, each
+     * {@code length} long, the last one ending at {@code lastEnd}, in one statement, the status columns
+     * filled as {@link #insertReservation} fills them: a backlog for the lifecycle job.
+     *
+     * @return their ids, the earliest first
+     */
+    public List<Long> insertBackToBack(long userId, long seatId, Instant lastEnd, Duration length, int count, String status) {
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        boolean checkedIn = status.equals("CHECKED_IN") || status.equals("COMPLETED");
+        return jdbc.queryForList("""
+                INSERT INTO reservation (user_id, seat_id, start_time, end_time, status, checked_in_at, created_at, updated_at)
+                SELECT ?, ?, slot_end - ?::interval, slot_end, ?, CASE WHEN ? THEN slot_end - ?::interval END, ?, ?
+                FROM (SELECT ?::timestamptz - (n * ?::interval) AS slot_end FROM generate_series(0, ? - 1) AS n) AS slots
+                ORDER BY slot_end
+                RETURNING id
+                """, Long.class, userId, seatId, length.toString(), status, checkedIn, length.toString(), utc(now), utc(now),
+                utc(lastEnd), length.toString(), count).stream().sorted().toList();
+    }
+
+    /** A reservation's row: status, times, version, the audit times and the cancellation columns. */
     public Map<String, Object> row(long reservationId) {
         return jdbc.queryForMap("""
                 SELECT user_id, seat_id, start_time, end_time, status, checked_in_at, cancelled_at, cancelled_by,
-                       cancellation_reason, version
+                       cancellation_reason, version, created_at, updated_at
                 FROM reservation WHERE id = ?
                 """, reservationId);
+    }
+
+    /** The instant a timestamp column of {@link #row} holds. */
+    public static Instant instant(Object timestamp) {
+        return timestamp == null ? null : ((java.sql.Timestamp) timestamp).toInstant();
     }
 
     public int reservationCount() {

@@ -33,7 +33,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 /**
- * The caller's own reservations: book a seat, list them, read one, cancel one. Every signed-in user
+ * The caller's own reservations: book a seat, list them, read one, cancel one, check in to one. Every signed-in user
  * may use it, for themselves only: whose reservation it is comes from the access token, never from
  * the request, and another user's reservation answers 404, like one that doesn't exist.
  *
@@ -153,5 +153,29 @@ class ReservationController {
     @DeleteMapping("/{id}")
     ReservationResponse cancelMine(@Parameter(description = "The reservation's id") @PathVariable long id, CurrentUser caller) {
         return reservations.cancelOwn(id, caller);
+    }
+
+    @Operation(summary = "Check in to one of the caller's reservations", description = """
+            A CONFIRMED reservation can be checked in to from 15 minutes before its start to 15 minutes \
+            after it, both instants included, and never once it has ended (the defaults: \
+            studyroom.booking.check-in.*, in elapsed time). It becomes CHECKED_IN, with the time recorded, \
+            and keeps its seat until it ends; then the lifecycle job records it as COMPLETED. A reservation \
+            not checked in to when its window closes becomes NO_SHOW, and the rest of its time is free \
+            again for anyone. No request body; nothing but the status, the check-in time and the version \
+            changes.""")
+    @ApiResponse(responseCode = "200", description = "The reservation, now CHECKED_IN, with its new version",
+            useReturnTypeSchema = true)
+    @ApiResponse(responseCode = "400", description = "INVALID_PARAMETER: the id isn't an integer",
+            content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
+    @ApiResponse(responseCode = "404", description = "RESOURCE_NOT_FOUND, for an unknown id and another user's reservation alike",
+            content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
+    @ApiResponse(responseCode = "409", description = "CHECK_IN_TOO_EARLY: the window hasn't opened yet; CHECK_IN_TOO_LATE: "
+            + "it has closed, or the reservation has ended; INVALID_STATUS_TRANSITION: it isn't CONFIRMED (already checked "
+            + "in, cancelled, completed or a no-show); OPTIMISTIC_LOCK_CONFLICT: it was changed at the same moment, by the "
+            + "lifecycle job or an administrator. Nothing was changed.",
+            content = @Content(mediaType = APPLICATION_PROBLEM_JSON_VALUE, schema = @Schema(ref = ProblemSchema.REF)))
+    @PostMapping("/{id}/check-in")
+    ReservationResponse checkInMine(@Parameter(description = "The reservation's id") @PathVariable long id, CurrentUser caller) {
+        return reservations.checkInOwn(id, caller);
     }
 }

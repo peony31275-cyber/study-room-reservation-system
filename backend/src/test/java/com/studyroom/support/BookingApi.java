@@ -52,6 +52,11 @@ public final class BookingApi {
         return api.delete(RESERVATIONS + "/" + reservationId, token(user));
     }
 
+    /** {@code POST /api/v1/reservations/{id}/check-in}, without a body. */
+    public Reply checkIn(TestUser user, long reservationId) {
+        return api.post(RESERVATIONS + "/" + reservationId + "/check-in", token(user), null);
+    }
+
     public Reply adminCancel(TestUser admin, long reservationId, String reason) {
         String query = reason == null ? "" : "?reason=" + encode(reason);
         return api.delete(ADMIN_RESERVATIONS + "/" + reservationId + query, token(admin));

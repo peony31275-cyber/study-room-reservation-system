@@ -239,10 +239,43 @@ class ReservationQueryPlansIT {
     }
 
     @Test
+    void theLifecycleJobsStatementsAreServedByAnExclusionConstraintIndexNeverByHistory() {
+        // The job needed no index of its own (V3 left the question to Step 15): its range conditions
+        // are written for the partial GiST indexes, which hold active reservations only.
+        Map<String, Object> parameters = Map.of("cutoff", NOW, "now", NOW, "excluded", new Long[] {1L, 2L}, "limit", 100);
+        for (ReservationLifecycle.Transition transition : ReservationLifecycle.Transition.values()) {
+            for (String sql : List.of(transition.settleBatch, transition.candidates, transition.countDue)) {
+                assertThat(explainNative(sql, parameters)).as("%s: %s", transition, sql)
+                        .containsPattern("(Index Scan using|Index Only Scan using|Bitmap Index Scan on) reservation_(seat|user)_no_overlap")
+                        .doesNotContain("Seq Scan on reservation", "reservation_seat_start_idx", "reservation_user_start_idx");
+            }
+            // One reservation, by its primary key: the fallback when a batch fails.
+            assertThat(explainNative(transition.settleOne, Map.of("id", 1L, "cutoff", NOW, "now", NOW)))
+                    .contains("reservation_pkey").doesNotContain("Seq Scan on reservation");
+        }
+    }
+
+    @Test
+    void theLifecycleJobFindsExactlyTheReservationsThatAreDue() {
+        // At 09:00 UTC on the first day of the horizon, only its 08:00 slots, one per seat, started more
+        // than 15 minutes ago; none is checked in, and the 2,000 completed ones are history.
+        Map<String, Object> noShows = Map.of("cutoff", NOW.minusMinutes(15), "excluded", new Long[0]);
+        Map<String, Object> completions = Map.of("cutoff", NOW, "excluded", new Long[0]);
+
+        assertThat(namedJdbc.queryForObject(ReservationLifecycle.Transition.NO_SHOW.countDue, noShows, Integer.class))
+                .isEqualTo(40);
+        assertThat(namedJdbc.queryForObject(ReservationLifecycle.Transition.COMPLETION.countDue, completions, Integer.class))
+                .isZero();
+        // At the 08:00 slots' closing instant itself they aren't due yet: the owner may still check in.
+        assertThat(namedJdbc.queryForObject(ReservationLifecycle.Transition.NO_SHOW.countDue,
+                Map.of("cutoff", NOW.minusMinutes(60), "excluded", new Long[0]), Integer.class)).isZero();
+    }
+
+    @Test
     void reservationsByStatusAloneHaveNoIndexOnPurpose() {
-        // See V3__create_reservation.sql: the lifecycle job (Step 15) gets an index shaped like its
-        // own query. Until then this reads the table, and the plan says so even with sequential
-        // scans switched off.
+        // See V3__create_reservation.sql: no index on the status alone. The lifecycle job (Step 15),
+        // whose index this was left to, is served by the GiST indexes instead (above). So this reads
+        // the table, and the plan says so even with sequential scans switched off.
         List<String> statements = SqlStatementRecorder.record(
                 () -> reservations.findAllWithStatus(ReservationStatus.CANCELLED, PageRequest.of(0, 20)));
 

@@ -85,8 +85,9 @@ class BookingRulesIT {
         assertThat(reply.headers().firstValue("Location")).hasValue("http://localhost:" + port + "/api/v1/reservations/" + id);
         Map<String, Object> json = reply.object();
         assertThat(json).containsOnlyKeys("id", "status", "startTime", "endTime", "room", "seat", "createdAt",
-                "checkedInAt", "cancelledAt", "cancelledBy", "cancellationReason");
+                "checkedInAt", "cancelledAt", "cancelledBy", "cancellationReason", "version");
         assertThat(json).containsEntry("status", "CONFIRMED")
+                .containsEntry("version", 0)
                 .containsEntry("startTime", start.toString())
                 .containsEntry("endTime", end.toString())
                 .containsEntry("room", Map.of("id", (int) catalog.room(MAIN), "code", MAIN, "name", "Room " + MAIN, "floor", 1))

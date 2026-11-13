@@ -16,9 +16,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * A user's own reservations: listing, reading and cancelling them. Every query is scoped to the
- * caller in SQL ({@code user_id = ?}), so another user's reservation is never loaded at all, and
- * asking for one by id answers exactly like an id that doesn't exist (404).
+ * A user's own reservations: listing, reading, cancelling and checking in to them. Every query is
+ * scoped to the caller in SQL ({@code user_id = ?}), so another user's reservation is never loaded
+ * at all, and asking for one by id answers exactly like an id that doesn't exist (404).
  *
  * <p>Reads are one read-only transaction each, with a fixed number of queries: a page is one
  * query, plus its total unless the page shows it; a reservation is one query. The seat and the room
@@ -99,6 +99,47 @@ class ReservationService {
         reservation.cancel(entityManager.getReference(User.class, caller.id()), null, now);
         reservations.flush();
         log.info("User {} cancelled their reservation {}", caller.id(), id);
+        return ReservationResponse.of(reservation);
+    }
+
+    /**
+     * Checks the caller in to their reservation: it becomes {@code CHECKED_IN}, with the time from the
+     * application's clock, and goes on blocking its seat and its owner's time until it ends, when the
+     * lifecycle job completes it. The owner, the seat and the interval stay as they were.
+     *
+     * <ul>
+     *   <li>Only a {@code CONFIRMED} reservation: one already checked in, cancelled, completed or a
+     *       no-show gets {@code INVALID_STATUS_TRANSITION}, so a repeated check-in changes nothing.
+     *       The trigger {@code reservation_status_transition_allowed} would refuse any other change
+     *       anyway.</li>
+     *   <li>Only within the check-in window ({@link BookingPolicy#checkCheckInTime}), both instants
+     *       included, and before the end.</li>
+     *   <li>A concurrent change of the same reservation, such as the lifecycle job recording a
+     *       no-show at the window's last instant, an administrator's cancellation, or a second
+     *       check-in, is caught by its version: the {@code UPDATE ... WHERE version = ?} of the one
+     *       that comes second matches no row, and it gets 409 {@code OPTIMISTIC_LOCK_CONFLICT}. Exactly
+     *       one of them is ever recorded.</li>
+     * </ul>
+     *
+     * <p>Logged at debug level only: a check-in is the normal course of a reservation, unlike a
+     * cancellation.
+     *
+     * @throws ResourceNotFoundException if the caller has no reservation with this id
+     * @throws ResourceConflictException {@code INVALID_STATUS_TRANSITION}, {@code CHECK_IN_TOO_EARLY} or
+     *         {@code CHECK_IN_TOO_LATE}, in this order of precedence
+     */
+    @Transactional
+    public ReservationResponse checkInOwn(long id, CurrentUser caller) {
+        Reservation reservation = findOwn(id, caller);
+        Instant now = clock.instant();
+        if (reservation.getStatus() != ReservationStatus.CONFIRMED) {
+            throw new ResourceConflictException(ErrorCode.INVALID_STATUS_TRANSITION, "Reservation " + id + " is "
+                    + reservation.getStatus() + ": only a confirmed reservation can be checked in to.");
+        }
+        policy.checkCheckInTime(reservation.getStartTime(), reservation.getEndTime(), now);
+        reservation.checkIn(now);
+        reservations.flush();
+        log.debug("User {} checked in to their reservation {}", caller.id(), id);
         return ReservationResponse.of(reservation);
     }
 
