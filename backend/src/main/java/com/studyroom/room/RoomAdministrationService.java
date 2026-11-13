@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Page;
@@ -51,6 +52,12 @@ import org.springframework.transaction.annotation.Transactional;
  *
  * <p><strong>Reservations block opening hours that would leave them out</strong> in the same way: 409
  * {@code OPENING_HOURS_CONFLICT}, after the same lock (docs/architecture.md, section 7.10).
+ *
+ * <p><strong>Every change to an existing room or its seats is announced</strong> with
+ * {@link RoomChanged}, inside its transaction, after its write: the availability cache invalidates
+ * the room once the transaction has committed, and a change that's refused or rolled back announces
+ * nothing. Even a request that turns out to change nothing announces it; invalidating once too often
+ * costs a cache miss, while missing a change would show stale seats.
  */
 @Service
 @Transactional
@@ -67,12 +74,15 @@ class RoomAdministrationService {
     private final SeatRepository seats;
     private final ActiveReservations reservations;
     private final Clock clock;
+    private final ApplicationEventPublisher events;
 
-    RoomAdministrationService(RoomRepository rooms, SeatRepository seats, ActiveReservations reservations, Clock clock) {
+    RoomAdministrationService(RoomRepository rooms, SeatRepository seats, ActiveReservations reservations, Clock clock,
+            ApplicationEventPublisher events) {
         this.rooms = rooms;
         this.seats = seats;
         this.reservations = reservations;
         this.clock = clock;
+        this.events = events;
     }
 
     // ---- Reading ----
@@ -189,6 +199,7 @@ class RoomAdministrationService {
             room.replaceAmenities(request.amenities());
         }
         rooms.flush();
+        events.publishEvent(new RoomChanged(id, RoomChanged.Scope.ROOM));
         logChange(admin, "updated room", id, request.version(), room.getVersion());
         return details(room);
     }
@@ -222,6 +233,7 @@ class RoomAdministrationService {
             room.deactivate();
         }
         rooms.flush();
+        events.publishEvent(new RoomChanged(id, RoomChanged.Scope.ROOM));
         logChange(admin, request.active() ? "activated room" : "deactivated room", id, request.version(),
                 room.getVersion());
         return details(room);
@@ -254,6 +266,7 @@ class RoomAdministrationService {
             created.add(seat.toSeat(room));
         }
         seats.saveAllAndFlush(created);
+        events.publishEvent(new RoomChanged(roomId, RoomChanged.Scope.SEATS));
         log.info("Admin {} added seats to room {}: {} new", admin.id(), roomId, created.size());
         return created.stream().map(AdminSeatResponse::of).toList();
     }
@@ -300,6 +313,7 @@ class RoomAdministrationService {
             }
         }
         seats.flush();
+        events.publishEvent(new RoomChanged(seat.getRoomId(), RoomChanged.Scope.SEATS));
         logChange(admin, "updated seat", id, request.version(), seat.getVersion());
         return AdminSeatResponse.of(seat);
     }

@@ -7,6 +7,8 @@
 #
 # Values come from .env (git-ignored). Every variable is required, so a missing
 # .env fails fast with a clear message instead of starting with hidden defaults.
+# An .env from before Step 16 needs the Redis lines of .env.example added (REDIS_PORT and
+# STUDYROOM_REDIS_PASSWORD), even to start PostgreSQL alone: Compose checks the whole file.
 # The superuser's password alone lives in infra/postgres/superuser.env (git-ignored too):
 # the backend's dev profile imports .env, and it must never hold superuser credentials.
 
@@ -61,6 +63,50 @@ services:
       driver: json-file
       options:
         max-size: "10m"      # cap container logs for a long-running development database
+        max-file: "3"
+
+  # The availability cache (Phase 3, Step 16). The backend uses it only with studyroom.cache.enabled=true
+  # (in its dev profile: STUDYROOM_CACHE_ENABLED=true); without Redis it answers from PostgreSQL alone.
+  # Start just this service with: docker compose up -d --wait redis
+  redis:
+    image: redis:8.10.3-alpine
+    container_name: studyroom-redis
+    restart: unless-stopped
+    environment:
+      # The password every client must give (AUTH). It's in .env, which the backend's dev profile reads too.
+      REDIS_PASSWORD: ${STUDYROOM_REDIS_PASSWORD:?STUDYROOM_REDIS_PASSWORD must be set in .env (see .env.example)}
+    entrypoint:
+      - sh
+      - -c
+      # The password reaches redis-server on its standard input (the "-" in the command), as a line of
+      # configuration: never on a command line, where the process list would show it. Then the image's
+      # own entrypoint starts the server, as its unprivileged redis user.
+      - printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" | exec docker-entrypoint.sh "$$@"
+      - redis-entrypoint
+    # A cache, not a store: no snapshots and no append-only file, so a restart starts empty and can
+    # never bring back answers older than the invalidations made since. Memory is capped, and when it's
+    # full the least recently used keys go first (every key expires anyway).
+    command: ["redis-server", "-", "--save", "", "--appendonly", "no",
+              "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      # Published on the loopback interface only: reachable from this machine, not from the network.
+      - "127.0.0.1:${REDIS_PORT:?REDIS_PORT must be set in .env (see .env.example)}:6379"
+    # Nothing is written to disk; this also keeps Docker from creating an anonymous volume for the
+    # image's /data.
+    tmpfs:
+      - /data
+    healthcheck:
+      # REDISCLI_AUTH keeps the password off redis-cli's command line too.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli -h 127.0.0.1 ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
         max-file: "3"
 
 volumes:

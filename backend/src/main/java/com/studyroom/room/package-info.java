@@ -17,5 +17,9 @@
  * {@link com.studyroom.room.ActiveReservations}, an interface it declares and the reservation module
  * implements, so it never depends on that module. {@link com.studyroom.room.BookableSeats} is its
  * side of bookings (the room and seat row locks) and of availability.
+ *
+ * <p>Step 16: every change to an existing room or its seats is announced as
+ * {@link com.studyroom.room.RoomChanged}, which the availability cache invalidates on once the change
+ * has committed. The module doesn't know who listens.
  */
 package com.studyroom.room;

@@ -13,6 +13,20 @@ spring:
     url: jdbc:postgresql://localhost:${POSTGRES_PORT:5432}/${POSTGRES_DB:studyroom}?ApplicationName=study-room-reservation
     username: ${STUDYROOM_DB_USERNAME}
     password: ${STUDYROOM_DB_PASSWORD}
+  # The Redis service of docker-compose.yml, used only while caching is on (below). The defaults let
+  # the profile start without the Redis settings in .env, as long as caching stays off.
+  data:
+    redis:
+      host: localhost
+      port: ${REDIS_PORT:6379}
+      password: ${STUDYROOM_REDIS_PASSWORD:}
+
+# The availability cache: off unless switched on, with STUDYROOM_CACHE_ENABLED=true (the environment
+# or .env) or --studyroom.cache.enabled=true. Then it needs Redis: docker compose up -d --wait redis.
+# Without Redis it still works, answering from PostgreSQL, and logs that Redis is unavailable.
+studyroom:
+  cache:
+    enabled: ${STUDYROOM_CACHE_ENABLED:false}
 
 # The JWT signing key comes from STUDYROOM_JWT_SECRET, in the environment or in .env like the
 # database credentials (see .env.example and README.md).

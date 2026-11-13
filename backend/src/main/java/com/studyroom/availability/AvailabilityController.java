@@ -39,6 +39,9 @@ class AvailabilityController {
             interval [startTime, endTime). A reservation that ends at startTime, or starts at endTime, \
             doesn't overlap. The interval must follow the booking rules, as a booking's does. \
             Informational: a seat listed here can be taken a moment later; only the booking decides. \
+            Where the optional Redis cache is on, the answer can come from it: every change the service \
+            commits invalidates it at once, and an answer that missed an invalidation (Redis unreachable \
+            when it was due) lives at most the cache's TTL, 15 seconds by default. \
             In a query string, encode a + offset as %2B.""")
     @ApiResponse(responseCode = "200", description = "The free seats, in natural label order", useReturnTypeSchema = true)
     @ApiResponse(responseCode = "400", description = "INVALID_PARAMETER: the id isn't an integer, or a time is missing or "

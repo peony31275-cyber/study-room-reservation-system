@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -44,13 +45,15 @@ class ReservationAdministrationService {
     private final UserService users;
     private final Clock clock;
     private final EntityManager entityManager;
+    private final ApplicationEventPublisher events;
 
     ReservationAdministrationService(ReservationRepository reservations, UserService users, Clock clock,
-            EntityManager entityManager) {
+            EntityManager entityManager, ApplicationEventPublisher events) {
         this.reservations = reservations;
         this.users = users;
         this.clock = clock;
         this.entityManager = entityManager;
+        this.events = events;
     }
 
     /**
@@ -75,7 +78,8 @@ class ReservationAdministrationService {
      * <p>Permitted for a {@code CONFIRMED} reservation that hasn't ended, even after its owner's
      * cancellation cutoff, or after its start (a seat nobody checked in to can be freed). Not for one
      * that's checked in (the lifecycle ends it by completing it), over, or already cancelled. A
-     * concurrent change is caught by the reservation's version, as for its owner's cancellation.
+     * concurrent change is caught by the reservation's version, as for its owner's cancellation. It
+     * announces {@link SeatOccupancyChanged}, acted on once the transaction has committed.
      *
      * @param reason optional; surrounding whitespace is removed, and blank text counts as none
      * @throws ResourceNotFoundException if no reservation has this id
@@ -97,6 +101,8 @@ class ReservationAdministrationService {
         }
         reservation.cancel(entityManager.getReference(User.class, admin.id()), reason, now);
         reservations.flush();
+        events.publishEvent(SeatOccupancyChanged.inRoom(reservation.getSeat().getRoomId(),
+                SeatOccupancyChanged.Cause.CANCELLATION));
         log.info("Admin {} cancelled reservation {} of user {}", admin.id(), id, reservation.getUserId());
         return AdminReservationResponse.of(reservation, users.findSummaries(Set.of(reservation.getUserId()))
                 .get(reservation.getUserId()));

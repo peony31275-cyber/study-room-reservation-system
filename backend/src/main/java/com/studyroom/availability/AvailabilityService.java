@@ -2,46 +2,46 @@ package com.studyroom.availability;
 
 import com.studyroom.common.error.ResourceNotFoundException;
 import com.studyroom.reservation.BookingPolicy;
-import com.studyroom.reservation.SeatOccupancy;
-import com.studyroom.room.BookableRoom;
-import com.studyroom.room.BookableSeats;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.List;
-import java.util.Set;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Which seats of a room are free for an interval: the room's active seats, minus those with an
- * active reservation that overlaps it. It composes the room module's view of the room
- * ({@link BookableSeats}) and the reservation module's ({@link SeatOccupancy}), and reads neither
- * module's tables itself.
- *
- * <p><strong>Three queries, however many seats or reservations:</strong> the room, its active seats,
- * and the ids of the seats that are taken (only ids, from the exclusion constraint's GiST index). The
- * subtraction happens in Java over one room's seats; no reservation is loaded.
+ * Which seats of a room are free for an interval: from PostgreSQL ({@link AvailabilityQuery}), or,
+ * when {@code studyroom.cache.enabled} is true, through the Redis cache ({@link AvailabilityCache}),
+ * which asks PostgreSQL on a miss.
  *
  * <p><strong>The interval must be bookable</strong>, by the same rules as a booking
  * ({@link BookingPolicy}): on the slot grid, not too long, not in the past, within the horizon, and
  * within the room's opening hours. So a seat listed as free is one the caller could book for exactly
- * that interval right now, quota permitting.
+ * that interval right now, quota permitting. <strong>Every request is checked, hit or miss:</strong>
+ * the interval's rules before the cache is asked (an interval that has passed, or gone beyond the
+ * horizon, is refused before any answer is looked up), and the opening hours on whatever answer comes
+ * back, the cache's included, against the hours it was computed with. A refused request caches
+ * nothing.
  *
- * <p><strong>Informational only.</strong> One read-only transaction at READ COMMITTED; by the time a
- * booking arrives, a listed seat may be taken. The booking's exclusion constraints decide.
+ * <p><strong>Not transactional itself:</strong> an answer from the cache needs no database
+ * connection at all. A miss, and every request while caching is off, runs the query's own read-only
+ * transaction.
+ *
+ * <p><strong>Informational only.</strong> By the time a booking arrives, a listed seat may be taken,
+ * or, for at most the cache's TTL after a lost invalidation, a seat listed as taken may be free. The
+ * booking's exclusion constraints decide; the cache is never asked.
  */
 @Service
-@Transactional(readOnly = true)
 class AvailabilityService {
 
-    private final BookableSeats rooms;
-    private final SeatOccupancy occupancy;
+    private final AvailabilityQuery database;
+    /** {@code null} while caching is off. */
+    private final AvailabilityCache cache;
     private final BookingPolicy policy;
     private final Clock clock;
 
-    AvailabilityService(BookableSeats rooms, SeatOccupancy occupancy, BookingPolicy policy, Clock clock) {
-        this.rooms = rooms;
-        this.occupancy = occupancy;
+    AvailabilityService(AvailabilityQuery database, ObjectProvider<AvailabilityCache> cache, BookingPolicy policy,
+            Clock clock) {
+        this.database = database;
+        this.cache = cache.getIfAvailable();
         this.policy = policy;
         this.clock = clock;
     }
@@ -56,13 +56,16 @@ class AvailabilityService {
      */
     public RoomAvailabilityResponse findAvailableSeats(long roomId, Instant start, Instant end) {
         policy.checkInterval(start, end, clock.instant());
-        BookableRoom room = rooms.findBookableRoom(roomId).orElseThrow(() -> ResourceNotFoundException.of("Room", roomId));
-        policy.checkOpeningHours(start, end, room.opensAt(), room.closesAt());
-        Set<Long> taken = room.seats().isEmpty() ? Set.of() : occupancy.occupiedSeatIds(roomId, start, end);
-        List<AvailableSeatResponse> free = room.seats().stream()
-                .filter(seat -> !taken.contains(seat.id()))
-                .map(AvailableSeatResponse::of)
-                .toList();
-        return new RoomAvailabilityResponse(room.id(), room.code(), room.name(), start, end, room.seats().size(), free);
+        if (cache == null) {
+            return database.find(roomId, start, end).response();
+        }
+        Availability availability = cache.find(roomId, start, end, () -> database.find(roomId, start, end));
+        policy.checkOpeningHours(start, end, availability.opensAt(), availability.closesAt());
+        return availability.response();
+    }
+
+    /** Whether answers go through the cache. */
+    boolean isCaching() {
+        return cache != null;
     }
 }

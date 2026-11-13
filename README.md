@@ -9,7 +9,8 @@ booking decision:** overlapping bookings are rejected by database exclusion cons
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: Phase 1 (foundation) is complete, and Phase 2 (the reservation engine) is under way.**
+> **Status: Phase 1 (foundation) and Phase 2 (the reservation engine) are complete, and Phase 3
+> (performance) has begun.**
 > Steps 1–11 (with the Step 6.1 security hardening) are done: the project skeleton, the local
 > PostgreSQL database, the persistence layer, the schema for user accounts, rooms, seats and
 > amenities, RFC 9457 error handling, stateless JWT security (login, `/users/me`, role-based access
@@ -23,9 +24,12 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 > it under load: bursts of up to 100 concurrent requests in the tests, opening-hours changes that
 > respect reservations, bounded lock waits, 503 instead of 500 for an exhausted connection pool, and
 > reproducible k6 benchmarks with recorded results (see
-> [Reservations under load](#reservations-under-load)). Step 15 adds check-in and the scheduled
+> [Reservations under load](#reservations-under-load)). Step 15 added check-in and the scheduled
 > lifecycle job, which records no-shows and completions (see
-> [Check-in and the lifecycle](#check-in-and-the-lifecycle)). Items marked *planned* below don't exist yet. See the [roadmap](#roadmap).
+> [Check-in and the lifecycle](#check-in-and-the-lifecycle)). Step 16 adds an optional Redis cache
+> of seat availability, off by default and never consulted for a booking (see
+> [Availability cache (Redis)](#availability-cache-redis)); Step 17 will measure it. Items marked
+> *planned* below don't exist yet. See the [roadmap](#roadmap).
 
 **Contents:** [Technology stack](#technology-stack) ·
 [System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
@@ -36,7 +40,7 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 [API documentation](#api-documentation-swagger-ui) · [Demo data](#demo-data-development-only) ·
 [Error responses](#error-responses) · [Security](#security) · [Browsing rooms](#browsing-rooms) ·
 [Managing rooms](#managing-rooms-administrators) · [Reservations](#reservations) ·
-[Migrations](#database-migrations-flyway) ·
+[Availability cache](#availability-cache-redis) · [Migrations](#database-migrations-flyway) ·
 [Data model](#data-model) · [Project layout](#project-layout) · [Roadmap](#roadmap)
 
 ## Technology stack
@@ -50,9 +54,9 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 | API documentation | springdoc-openapi 3 (OpenAPI 3.1, Swagger UI) |
 | Operations | Spring Boot Actuator (health, liveness and readiness probes) |
 | Build | Maven 3.10, via the Maven Wrapper (checksum-verified); the Maven Enforcer requires JDK 21+ |
-| Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test, Testcontainers (real PostgreSQL 18) |
+| Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test, Testcontainers (real PostgreSQL 18, and real Redis 8 for the cache tests) |
 | Security | Spring Security 7 (OAuth2 resource server): stateless HS256 JWTs, BCrypt, `STUDENT` and `ADMIN` roles |
-| Cache *(planned)* | Redis 8, cache-aside, never authoritative |
+| Cache | Redis 8.10 with Spring Data Redis (Lettuce): an optional cache-aside layer for seat availability, off by default, never authoritative |
 | Frontend *(planned)* | React, TypeScript, Vite |
 | CI | GitHub Actions: the full Maven build, integration tests included, on every push and pull request to `main` |
 
@@ -60,8 +64,8 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 
 The system is a **modular monolith**: one deployable Spring Boot application, organized into feature
 modules (`auth`, `user`, `room`, `reservation` and `availability`). Each is layered as
-controller → service → repository → entity, with shared building blocks in `security`, `common` and
-`config`.
+controller → service → repository → entity, with shared building blocks in `security`, `common`,
+`config` and `cache`.
 
 ```text
   Clients: Swagger UI, curl or PowerShell, later the React frontend (Phase 4)
@@ -82,12 +86,12 @@ controller → service → repository → entity, with shared building blocks in
   |                                                                         |
   |  Every error becomes an RFC 9457 problem document (one handler)         |
   +-----------------------------------+-------------------------------------+
-                                      |  JDBC (HikariCP); Flyway migrations
-                                      v
-           +-----------------------------------+      +------------------------+
-           |  PostgreSQL 18: the source of     |      |  Redis 8 (Phase 3):    |
-           |  truth; constraints enforce rules |      |  read cache only       |
-           +-----------------------------------+      +------------------------+
+                                      |  JDBC (HikariCP); Flyway   |  Lettuce, only with caching on
+                                      v                            v
+           +-----------------------------------+      +--------------------------+
+           |  PostgreSQL 18: the source of     |      |  Redis 8 (optional):     |
+           |  truth; constraints enforce rules |      |  availability cache only |
+           +-----------------------------------+      +--------------------------+
 ```
 
 - **No double bookings, even under concurrency.** PostgreSQL exclusion constraints reject
@@ -101,8 +105,10 @@ controller → service → repository → entity, with shared building blocks in
   already changed: row locks make the two see each other.
 - **Running out of resources is never mistaken for a decision.** A booking's lock waits are bounded,
   an exhausted connection pool answers 503 with `Retry-After`, and only a real conflict is a 409.
-- **Redis can't break correctness** (Phase 3). If the cache is stale or down, at worst a taken seat
-  looks free, and the booking attempt then gets a clean HTTP 409.
+- **Redis can't break correctness** (Step 16). No booking asks it; every committed change invalidates
+  its room's cached answers before the change's response; and if Redis is down, every request is
+  answered from PostgreSQL. At worst a stale answer shows a taken seat as free for a few seconds, and
+  the booking attempt then gets a clean HTTP 409.
 - **The database enforces its own rules.** For example, emails are stored lower-case and unique,
   and roles are limited to `STUDENT` and `ADMIN`, whatever code writes to the table.
 - **Stateless JWT security, consistent RFC 9457 error responses, and injectable time**, so
@@ -141,19 +147,35 @@ unchanged in other shells, except `Copy-Item` (use `cp`).
 ```powershell
 Copy-Item .env.example .env      # local settings; .env is git-ignored
 Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env   # git-ignored too
-docker compose up -d --wait      # start PostgreSQL and wait until it reports healthy
-docker compose ps                # STATUS should read "Up ... (healthy)"
+# A random Redis password, written into .env: Compose needs one, even to start PostgreSQL alone
+$r = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($r)
+(Get-Content .env) -replace '^STUDYROOM_REDIS_PASSWORD=.*', "STUDYROOM_REDIS_PASSWORD=$(($r | ForEach-Object { $_.ToString('x2') }) -join '')" | Set-Content .env
+docker compose up -d --wait      # start PostgreSQL and Redis, and wait until both report healthy
+docker compose ps                # STATUS should read "Up ... (healthy)" for both
 ```
+
+In bash, generate the Redis password with
+`sed -i "s|^STUDYROOM_REDIS_PASSWORD=.*|STUDYROOM_REDIS_PASSWORD=$(openssl rand -hex 24)|" .env`.
 
 `.env` holds local-development-only values. Docker Compose reads it automatically, and every
 variable is required: without it, Compose stops with `required variable ... is missing a value`.
 The backend also needs `STUDYROOM_JWT_SECRET`, which the template leaves empty on purpose. Generate
 your own key as shown in the [quick start](#quick-start-windows-powershell).
 
+The same `docker compose up` also starts **Redis**, the optional availability cache, which needs its
+own password in `.env`, also empty in the template (see
+[Availability cache (Redis)](#availability-cache-redis)). The backend uses Redis only with caching
+switched on; to start PostgreSQL alone, run `docker compose up -d --wait postgres`.
+
 `infra/postgres/superuser.env` holds only `POSTGRES_PASSWORD`, the bootstrap superuser's password.
 It's kept out of `.env` because the backend's `dev` profile imports `.env` in full, and the backend
 must never hold superuser credentials. Compose passes this file to the PostgreSQL container alone.
 PostgreSQL applies the password only when it first initializes the volume.
+
+**Upgrading a checkout from before Step 16:** add the Redis lines of `.env.example` to `.env`
+(`REDIS_PORT`, `STUDYROOM_REDIS_PASSWORD` with a password of your own, `STUDYROOM_CACHE_ENABLED`).
+Compose checks every service's variables, so it refuses even to start PostgreSQL until they're set.
+The database container and its data are unaffected.
 
 **Upgrading a checkout from before Step 6.1**, whose `.env` still has a `POSTGRES_PASSWORD` line:
 move that line into `infra/postgres/superuser.env` (create the file from its template), then delete
@@ -251,6 +273,8 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 | `required variable ... is missing a value` | `.env` is missing, or lacks a variable that `.env.example` has. Copy the template or add the variable. |
 | `env file ...\infra\postgres\superuser.env not found` | Create it: `Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env`. For a database initialized before Step 6.1, move the `POSTGRES_PASSWORD` line from `.env` into it instead (see [First start](#first-start)). |
 | Port 5432 is "already allocated" or "not available" | Another program is using it. Find it with `Get-NetTCPConnection -LocalPort 5432 -State Listen`, then stop that program or set `POSTGRES_PORT=5433` in `.env`. |
+| `STUDYROOM_REDIS_PASSWORD must be set in .env` or `REDIS_PORT must be set in .env` | `.env` is from before Step 16. Add the Redis lines of `.env.example`, with a password of your own (see [Availability cache (Redis)](#availability-cache-redis)). |
+| With caching on, the log warns `Redis is unavailable (...)` | The backend answers from PostgreSQL and keeps working. Start Redis (`docker compose up -d --wait redis`); caching resumes about a second after it answers. `NOAUTH` or `WRONGPASS` in the message: the password in `.env` isn't the one Redis was started with, for example after a change to `.env`; `docker compose up -d --wait redis` recreates the container with the current one. |
 | The container stays `starting` or turns `unhealthy` | Check `docker compose logs postgres` and `docker inspect --format '{{json .State.Health}}' studyroom-postgres`. |
 | The backend fails with `Could not resolve placeholder 'STUDYROOM_DB_USERNAME'` | `.env` lacks the application-role variables, or the backend wasn't started from `backend/`. |
 | The backend fails with `Binding to target ... JwtProperties failed ... studyroom.security.jwt.secret`, or `... must be a Base64-encoded key of at least 32 bytes` | `STUDYROOM_JWT_SECRET` is missing, empty, not Base64 or too short. Generate a key as in the [quick start](#quick-start-windows-powershell). |
@@ -286,6 +310,9 @@ it.
 | `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | `.env` | Compose (role script), `dev` profile | The non-superuser application role the backend connects as |
 | `STUDYROOM_JWT_SECRET` | `.env` | The backend, in every environment | The HS256 key that signs access tokens: Base64 of at least 32 random bytes. It has no default. Never commit it. |
 | `STUDYROOM_DEMO_PASSWORD` | `.env` | `dev` profile, only while seeding demo data | The password of every demo account: 8 to 72 bytes in UTF-8. Empty in the template. Never commit it. |
+| `REDIS_PORT` | `.env` | Compose, `dev` profile | Host port of Redis (`6379`), bound to `127.0.0.1` |
+| `STUDYROOM_REDIS_PASSWORD` | `.env` | Compose, `dev` profile | The password every Redis client must give: hex digits, generated by you. Empty in the template. Never commit it. |
+| `STUDYROOM_CACHE_ENABLED` | `.env` | `dev` profile | `true` switches the availability cache on (default `false`); `--studyroom.cache.enabled=true` does the same for one run |
 
 - **Without a profile the backend refuses to start:** it has no datasource. That's deliberate.
   Other environments supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
@@ -294,8 +321,11 @@ it.
   generate a key, and never prints the configured value.
 - **Passwords, keys and tokens are never logged.** Only the JDBC URL appears in the logs, and it
   holds no credentials.
+- **Other environments set Redis with Spring Boot's variables** (`SPRING_DATA_REDIS_HOST`,
+  `SPRING_DATA_REDIS_PORT`, `SPRING_DATA_REDIS_PASSWORD`, or `SPRING_DATA_REDIS_URL`), and
+  `STUDYROOM_CACHE_ENABLED=true`.
 - **Tests and CI need none of it.** They never read `.env`: each test context gets a throwaway
-  PostgreSQL container, and tokens are signed with a public test-only key
+  PostgreSQL container (and the cache tests a throwaway Redis), and tokens are signed with a public test-only key
   ([`src/test/resources/config/application.yml`](backend/src/test/resources/config/application.yml)).
 
 ## Starting the backend
@@ -303,9 +333,12 @@ it.
 ### Quick start (Windows PowerShell)
 
 ```powershell
-# From the repository root: local settings, the database superuser's password file, the database
+# From the repository root: local settings, the database superuser's password file, a Redis password,
+# then the database and Redis
 Copy-Item .env.example .env
 Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env
+$r = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($r)
+(Get-Content .env) -replace '^STUDYROOM_REDIS_PASSWORD=.*', "STUDYROOM_REDIS_PASSWORD=$(($r | ForEach-Object { $_.ToString('x2') }) -join '')" | Set-Content .env
 docker compose up -d --wait
 
 # A random JWT signing key, written into .env (the backend refuses to start without one)
@@ -380,6 +413,9 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 - **Nothing local is needed besides Docker.** The tests don't read `.env` and never connect to the
   development database, so they run the same on a fresh clone, on Linux and in
   [CI](#continuous-integration), which runs exactly `./mvnw -B -ntp clean verify`.
+- **No Redis server needed either.** Only the cache tests start one, a throwaway Redis 8.10.3
+  container (the same image as `docker-compose.yml`); every other context runs with caching off, and
+  never connects to Redis.
 
 | Test class | Verifies |
 |---|---|
@@ -401,7 +437,14 @@ Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 | `ReservationControllerTest`, `ReservationSortTest`, `ReservationSearchCriteriaTest` | The reservation endpoints' HTTP contract with the real security configuration: 401 and 403 first, the caller always from the token, bodies naming a user or a status refused, a check-in that's a `POST` only and never reads a body, timestamps without an offset or as numbers refused, every parameter bound and every bad one refused before a service runs; the sort allow-list; the filters |
 | `BookingRulesIT`, `BookingTimeZoneIT` | Booking over real HTTP and PostgreSQL: a valid booking, every rule with its boundary, any offset for the same instant, inactive and unknown seats, the quota (ended, cancelled and checked-in reservations counted right), seat and student conflicts decided by PostgreSQL, back-to-back slots, a refused booking leaving no trace and no lock; both daylight-saving nights, the horizon in calendar days, and opening hours in the library's zone, found from the clock and the zone's rules rather than fixed dates |
 | `CancellationIT`, `ReservationListsIT` | Cancellation by the owner (recorded, kept, the time freed, the cutoff on both sides, final statuses refused, others' reservations absent) and by administrators (with a reason the owner sees, after the cutoff, not once ended); a student's own list and details only, paging, sorting and filters, and the administrators' search across every user |
-| `AvailabilityIT` | The free seats of a room for an interval: overlap at either end, adjacency, cancelled and checked-in reservations, retired seats, inactive and unknown rooms, the interval's rules, availability being only informational, and three statements however many seats |
+| `AvailabilityIT`, `CachedAvailabilityIT` | The free seats of a room for an interval: overlap at either end, adjacency, cancelled and checked-in reservations, retired seats, inactive and unknown rooms, the interval's rules, availability being only informational, and three statements however many seats. The same scenarios (`AvailabilityScenarios`) run twice: with caching off, and through the Redis cache, where each must come out exactly the same |
+| `AvailabilityCacheIT` | The cache against real Redis and PostgreSQL: a miss reads PostgreSQL and is stored with the configured TTL, which Redis enforces; a hit reads no SQL; equal instants share an answer whatever their offsets, different intervals never do; a booking, both cancellations, a no-show, a completion, a room's deactivation and reactivation, its new name and hours, a seat retired and back, new and changed seats each invalidate their room at once, and no other; a refused or rolled-back change invalidates nothing; a lost generation or an unreadable entry costs a miss, never an old answer; PostgreSQL decides every booking whatever the cache says; anonymous, invalid and disabled callers never reach it; only room and seat details are stored, under keys of rooms and instants |
+| `AvailabilityCacheRaceIT` | The cache's races, staged with latches and a held table lock: a miss whose answer predates a booking and is written after its invalidation (the late write lands, and is never served), the booking between a miss's generation and its query, 8 concurrent misses sharing one query (seen waiting in `pg_stat_activity`), and readers racing bookings in eight rounds |
+| `MultiInstanceCacheIT` | A second, complete application on the same PostgreSQL and Redis: an answer one caches is a hit on the other; a booking, a cancellation, an administrator's change or the lifecycle job on one invalidates the room for both; a late write is harmless when the booking came from the other |
+| `RedisOutageIT` | Redis cut, stalled and restored under the running application through a TCP proxy: every request answered from PostgreSQL with the right seats, bookings, cancellations, check-ins and lifecycle changes as without a cache, a hung Redis costing one request the 250 ms timeout; the invalidations missed applied before any cached answer is served again; caching resuming; the outage logged once, no token in the log |
+| `CacheDisabledIT` | Caching off, with Redis's address on a socket that counts connections: availability, bookings, cancellations, administrators' changes, the lifecycle job and health all as before, no cache bean, and not one connection to Redis |
+| `AvailabilityCacheFormatTest`, `AvailabilityServiceTest` | The keys (offsets, intervals, rooms, nanoseconds, length) and the stored JSON, pinned to its version and read strictly; the interval's rules checked before the cache, and the opening hours on a cached answer too |
+| `RedisCircuitBreakerTest`, `CacheConfigTest` | The breaker on a clock the test moves: no Redis call for a backoff after a failure, then exactly one, logged once per outage; the settings and their bounds; the Redis client failing fast while disconnected, reconnecting at most a backoff apart, with Boot's timeouts kept; the defaults in `application.yml`, the Redis health indicator off |
 | `ReservationAccessIT` | Who may do what: 401 everywhere without a token, 403 for students on the administration, administrators booking for themselves, disabled accounts and demotions taking effect at once, the service's own role check, and an account disabled while its booking waits for the account's lock |
 | `HighConcurrencyBookingIT` | Bursts over real HTTP with the application's own resources: 20, 50 and 100 students for one seat (exactly one 201, every other a 409); one student's 20 bookings of 20 seats, of 20 separate slots (the quota stops them at three) and of 20 overlapping slots (no two winners overlap); 50 students on 50 seats of one room (all 201) and 8 bookings holding the room's lock at once; ten rounds of a cancellation racing 11 bookings of its slot (exactly one gets it); ten rounds each of a room deactivation and a seat retirement racing 10 bookings (either it comes first and alone, or it's refused); a shuffled burst of 100 mixed requests; a deadlock victim's retry written by a new transaction while the aborted one left nothing. After every race the table is checked independently (`ReservationInvariants`), and the application counted no deadlock |
 | `ConstrainedResourcesIT` | A pool of 3 with a 500 ms wait, on purpose: while blocked bookings hold every connection, the account lookup, a login and a booking get 503 `SERVER_BUSY` (never 409 or 500), liveness stays UP, and the pool recovers; a burst of 20 tallies exactly 1 × 201, 2 × 409, 17 × 503; bookings waiting for a lock held too long give up at the lock timeout and hand their connections back while it's still held; a deadlock victim with no attempt left gets 503 and leaves nothing |
@@ -1613,6 +1656,96 @@ numbers compare configurations on one machine; they aren't production capacity. 
 - **The benchmarks ran on one laptop** that also ran k6 and the database's VM: they compare
   configurations, they don't measure production capacity.
 
+## Availability cache (Redis)
+
+`GET /api/v1/rooms/{id}/availability` can be answered from Redis (Step 16). It's **off by default**:
+then nothing connects to Redis, and every request reads PostgreSQL exactly as before. **On**, Redis
+spares PostgreSQL repeated identical looks; it never takes part in a booking, which PostgreSQL's
+exclusion constraints decide as always. The design in full, with its guarantees and limits, is in
+[docs/architecture.md, §9.2](docs/architecture.md#92-the-redis-cache-implemented-in-step-16).
+
+### Switching it on locally
+
+```powershell
+docker compose up -d --wait redis        # from the repository root; needs STUDYROOM_REDIS_PASSWORD in .env
+cd backend
+.\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=dev" "-Dspring-boot.run.arguments=--studyroom.cache.enabled=true"
+```
+
+Or set `STUDYROOM_CACHE_ENABLED=true` in `.env`. The dev profile reads Redis's port and password from
+`.env` too. Elsewhere, use Spring Boot's `SPRING_DATA_REDIS_*` variables (see
+[Environment configuration](#environment-configuration)).
+
+| Redis service | |
+|---|---|
+| Container | `studyroom-redis`, image `redis:8.10.3-alpine`, published on `127.0.0.1:6379` only (`REDIS_PORT`) |
+| Password | `STUDYROOM_REDIS_PASSWORD` from `.env`, required of every client; passed to the server on its standard input, never on a command line |
+| Persistence | None, on purpose: no snapshots, no append-only file, `/data` in memory. A restart starts empty. |
+| Memory | Capped at 128 MB, least recently used keys evicted first; every key expires anyway |
+| Health check | `redis-cli ping` with the password (`docker compose ps` shows `healthy`) |
+| Inspect it | `docker compose exec redis sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --scan --pattern "studyroom:*"'` |
+| Logs | `docker compose logs redis` |
+
+The PostgreSQL container and its `studyroom_postgres-data` volume are separate, and unaffected by
+anything done to Redis.
+
+### How it works
+
+- **Cache-aside.** The request is authenticated and authorized, and its interval checked against the
+  booking rules, before the cache is asked. A hit is answered from Redis, after its opening hours
+  are checked again; a miss runs the usual three PostgreSQL queries and stores the answer. A refused
+  request (400, 404) caches nothing.
+- **Keys** name the room and the two instants, in epoch seconds:
+  `studyroom:availability:v1:{room:42}:1795197600:1795204800`. The same instants written with
+  different offsets share an answer; different intervals never do. No key holds anything about a
+  user, and no value either: only the room's and its free seats' public details.
+- **A 15-second TTL** (`studyroom.cache.availability-ttl`), which Redis enforces. It isn't what keeps
+  answers current; invalidation is. It bounds how stale an answer can get when an invalidation is
+  lost.
+- **Invalidation after every committed change**: a booking, a cancellation, a no-show or completion
+  recorded by the lifecycle job, and any change to a room or its seats. The room's answers are
+  invalidated once the transaction has committed (never for one that rolls back), before the change's
+  response, on every instance. Each room has a random *generation*, recorded in every entry; replacing
+  it hides all of the room's cached intervals with one `SET`, without scanning keys, and an answer
+  computed before a change can't be written back over its invalidation.
+- **Concurrent misses of one interval share one query** on each instance.
+- **Several instances** share PostgreSQL and Redis, and nothing else: what one caches, the others hit,
+  and what one invalidates, none serves.
+- **When Redis fails**, every request is answered from PostgreSQL: commands time out after 250 ms, a
+  circuit breaker then leaves Redis alone for a second at a time, and the invalidations that failed are
+  applied as soon as Redis answers again. Bookings, cancellations, check-ins and the lifecycle job
+  never need Redis, and `/actuator/health` stays `UP`.
+
+### Consistency, honestly
+
+- **What's guaranteed:** PostgreSQL decides every booking; every request is validated, hit or miss;
+  once a change's response is sent and its invalidation has reached Redis, every lookup on every
+  instance reflects it.
+- **What isn't:** a lookup at the very moment of a change can return the answer from just before it,
+  as a database read a moment earlier would. If an invalidation is lost (Redis unreachable from one
+  instance while others still use it, an instance dying right after its commit, a change made with
+  `psql`), the room's cached answers can be stale for up to the TTL, 15 seconds. A stale answer at
+  worst lists a taken seat as free, and booking it then gets 409 `SEAT_ALREADY_RESERVED`.
+
+### Observability
+
+| Metric | Tags |
+|---|---|
+| `studyroom.cache.availability.lookups` | `result`: `hit`, `miss`, `coalesced` (waited for another request's query), `fallback` (answered without Redis) |
+| `studyroom.cache.availability.invalidations` | `cause`: `booking`, `cancellation`, `no-show`, `completion`, `room`, `seat`; `outcome`: `done`, `deferred`, `retried` |
+| `studyroom.cache.availability.deferred` | (gauge) rooms whose invalidation is still due |
+| `studyroom.cache.errors` | `operation`: `lookup`, `store`, `invalidation`, `decode` |
+
+No tag holds a room, a seat, a user or a time. The log says once that Redis is unavailable, and once
+that it's back; hits and misses aren't logged.
+
+### Performance
+
+**Not measured yet.** A hit skips the three availability queries; every authenticated request still
+reads its account from PostgreSQL (see [Security](#security)). Whether, and by how much, the cache
+lowers latency or raises throughput is Step 17's to measure, with the cache on and off; no figure is
+claimed here.
+
 ## Database migrations (Flyway)
 
 Flyway owns the schema. Hibernate runs with `ddl-auto=validate`: it checks its mappings against
@@ -1702,14 +1835,15 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 │       │   ├── reservation/     Reservation entity, ReservationStatus (the lifecycle), repository; booking with its rules,
 │       │   │                    locks and retries; cancellation; check-in; the scheduled lifecycle job (no-shows,
 │       │   │                    completions); the owner's and administrators' APIs
-│       │   ├── availability/    free seats of a room for an interval; caching (planned, Phase 3)
+│       │   ├── availability/    free seats of a room for an interval, and its optional Redis cache-aside layer
+│       │   ├── cache/           the Redis cache's settings, client adjustments and circuit breaker
 │       │   ├── security/        Spring Security: JWT issuing and validation, access rules, CurrentUser
 │       │   ├── common/          shared building blocks: error/ (RFC 9457 errors), persistence/ (auditing base class), web/ (page DTO)
 │       │   ├── config/          clock, JPA auditing, OpenAPI
 │       │   └── demo/            development demo data: the dataset and its opt-in seeder (dev profile only)
 │       ├── main/resources/
 │       │   ├── application.yml       shared settings (no credentials)
-│       │   ├── application-dev.yml   local development database
+│       │   ├── application-dev.yml   local development database and Redis
 │       │   └── db/migration/         Flyway migrations
 │       ├── test/java/com/studyroom/  unit (*Test) and integration (*IT) tests; support/ helpers
 │       └── test/resources/config/    test-only settings, such as the test signing key
@@ -1719,7 +1853,7 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 ├── frontend/                    React + TypeScript app (Phase 4)
 ├── benchmarks/                  k6 load tests, their runner, recorded results (Step 14)
 ├── docs/                        architecture and decision records
-├── docker-compose.yml           local PostgreSQL 18
+├── docker-compose.yml           local PostgreSQL 18, and Redis 8 for the optional cache
 └── .env.example                 template for the git-ignored .env
 ```
 
@@ -1741,7 +1875,7 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
     ever deleted)
   - [x] Step 11: GitHub Actions CI, API documentation (Swagger UI with JWT, documented errors),
     strict request bodies, and the final Phase 1 review
-- [ ] **Phase 2, the reservation engine:** exclusion constraints, booking workflows, concurrency
+- [x] **Phase 2, the reservation engine:** exclusion constraints, booking workflows, concurrency
   tests, scheduled status changes
   - [x] Step 12: reservation schema and persistence foundation (exclusion constraints over half-open
     ranges, the lifecycle enforced by PostgreSQL, entity, repository, error codes, database-level
@@ -1756,8 +1890,12 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
     (no-shows and completions in batched `SKIP LOCKED` statements on the existing indexes, safe on any
     number of instances, catching up after downtime), with every race tested
 - [ ] **Phase 3, performance:** Redis caching, and benchmarks comparing it
+  - [x] Step 16: the optional Redis cache of seat availability (cache-aside, invalidation after every
+    committed change by room generations, several instances, fallback to PostgreSQL when Redis fails),
+    see [Availability cache (Redis)](#availability-cache-redis)
+  - [ ] Step 17: benchmarks of availability with the cache on and off
 - [ ] **Phase 4, product:** React frontend, admin dashboard, Docker, CI/CD, documentation
 
 Performance figures are published only once measured, with their script, environment and raw
 output: the booking engine's are in [`benchmarks/`](benchmarks/README.md) (Step 14), the cache's will
-follow in Phase 3.
+follow in Step 17.

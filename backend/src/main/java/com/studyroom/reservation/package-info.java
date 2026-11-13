@@ -22,8 +22,15 @@
  *       cancellation ({@link com.studyroom.reservation.ReservationAdministrationService}); the room
  *       module's deactivation check ({@link com.studyroom.reservation.ActiveReservationsQuery}); and
  *       the availability module's view of taken seats ({@link com.studyroom.reservation.SeatOccupancy}).</li>
- *   <li><strong>Later:</strong> the booking API's larger concurrency suite (Step 14), check-in and the
- *       scheduled status changes (Step 15). See {@code docs/architecture.md}.</li>
+ *   <li><strong>Load hardening (Step 14):</strong> bounded lock waits, transient-failure retries, and
+ *       the larger concurrency suite.</li>
+ *   <li><strong>Check-in and the lifecycle (Step 15):</strong> the owner's check-in, and
+ *       {@link com.studyroom.reservation.ReservationLifecycle}, the scheduled job that records no-shows
+ *       and completions.</li>
+ *   <li><strong>Announcements (Step 16):</strong> every committed change of what's taken is announced
+ *       as {@link com.studyroom.reservation.SeatOccupancyChanged}, which the availability cache
+ *       invalidates on; this module doesn't know the cache exists.</li>
  * </ul>
+ * See {@code docs/architecture.md}.
  */
 package com.studyroom.reservation;

@@ -43,6 +43,22 @@ spring:
     locations: classpath:db/migration
     clean-disabled: true         # never allow 'flyway clean', which drops every database object
 
+  # Redis, for the optional availability cache (studyroom.cache). While caching is off, the default,
+  # nothing connects to it. Where it is comes from a profile (application-dev.yml) or from
+  # SPRING_DATA_REDIS_HOST / SPRING_DATA_REDIS_PORT / SPRING_DATA_REDIS_PASSWORD.
+  data:
+    redis:
+      client-name: study-room-reservation   # shown by CLIENT LIST, to tell this application's connections apart
+      # A cache must never hold a request up. A command that hasn't been answered within the timeout
+      # fails, and the request is answered from PostgreSQL; locally Redis answers well within a
+      # millisecond. A connection that can't be opened within connect-timeout fails the same way.
+      timeout: 250ms
+      connect-timeout: 500ms
+      # The application has no Redis repositories (it uses Redis through StringRedisTemplate only), so
+      # Spring Data doesn't look for any.
+      repositories:
+        enabled: false
+
   # Request bodies are read strictly, and anything ambiguous is refused with 400 MALFORMED_REQUEST
   # instead of being guessed at:
   # - A member the request doesn't have, such as a misspelled "nam" for "name", would otherwise be
@@ -106,6 +122,12 @@ management:
       show-details: never        # public callers see only UP/DOWN
       probes:
         enabled: true            # adds /actuator/health/liveness and /actuator/health/readiness
+  health:
+    # A cache outage isn't an application outage: meanwhile every request is answered from PostgreSQL.
+    # So Redis must never turn /actuator/health DOWN, which would take a healthy instance out of a load
+    # balancer. Its state shows in the studyroom.cache.* metrics and in the log instead.
+    redis:
+      enabled: false
 
 # API docs are off unless a profile turns them on: application-dev.yml does, and a demo deployment
 # can set SPRINGDOC_API_DOCS_ENABLED and SPRINGDOC_SWAGGER_UI_ENABLED. SecurityConfig makes the
@@ -179,6 +201,23 @@ studyroom:
     # The most reservations one transaction changes. Each batch commits on its own, so a long backlog
     # never becomes one long transaction holding many row locks.
     batch-size: 100
+  # The optional Redis cache of seat availability, GET /api/v1/rooms/{id}/availability
+  # (com.studyroom.availability.AvailabilityCache, com.studyroom.cache). PostgreSQL still decides every
+  # booking: the cache only answers repeated availability reads.
+  cache:
+    # Off by default: then nothing connects to Redis, and every request reads PostgreSQL as before.
+    enabled: false
+    # How long Redis keeps an answer. Every change the application commits (a booking, a cancellation,
+    # a no-show or completion, any change to a room or its seats) invalidates the room's answers at
+    # once, on every instance, so this bounds staleness only when an invalidation is lost: Redis
+    # unreachable when it was due, a change made outside the application, an instance that died between
+    # its commit and its invalidation. 15 seconds keeps that bound short for a view whose purpose is to
+    # show what can be booked now, and still lets Redis answer a burst of identical looks (a popular
+    # room, people refreshing). Whether it pays off is measured in Step 17, not assumed here.
+    availability-ttl: 15s
+    # After a Redis error or timeout, how long the cache leaves Redis alone, answering from PostgreSQL,
+    # before one request tries again; also the longest pause between the client's reconnection attempts.
+    failure-backoff: 1s
   security:
     jwt:
       issuer: study-room-reservation

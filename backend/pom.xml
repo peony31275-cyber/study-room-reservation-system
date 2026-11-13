@@ -85,6 +85,14 @@
             <artifactId>postgresql</artifactId>
         </dependency>
 
+        <!-- Caching (Phase 3): Spring Data Redis with the Lettuce client, for the optional availability
+             cache (studyroom.cache.enabled, off by default). With caching off, nothing connects to
+             Redis. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
         <!-- Security: Spring Security and its OAuth2 resource server, which validates the HS256 JWT
              access tokens this service issues. Encoding and decoding use Spring Security's own JWT
              support (spring-security-oauth2-jose); there's no separate JWT library. Method security
@@ -150,6 +158,13 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- The cache tests run against real Redis in Docker too (a plain Testcontainers
+             GenericContainer, so no extra module); only they start it. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis-test</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

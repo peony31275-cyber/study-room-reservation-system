@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -38,15 +39,17 @@ class BookingAttempt {
     private final BookingPolicy policy;
     private final Clock clock;
     private final EntityManager entityManager;
+    private final ApplicationEventPublisher events;
 
     BookingAttempt(UserService users, BookableSeats seats, ReservationRepository reservations, BookingPolicy policy,
-            Clock clock, EntityManager entityManager) {
+            Clock clock, EntityManager entityManager, ApplicationEventPublisher events) {
         this.users = users;
         this.seats = seats;
         this.reservations = reservations;
         this.policy = policy;
         this.clock = clock;
         this.entityManager = entityManager;
+        this.events = events;
     }
 
     /**
@@ -79,8 +82,12 @@ class BookingAttempt {
      *   <li><strong>The insert, flushed.</strong> The exclusion constraints decide, here, whether the
      *       seat and the user are free: an overlap fails with SQLSTATE {@code 23P01}, answered with
      *       409 {@code SEAT_ALREADY_RESERVED} or {@code OVERLAPPING_RESERVATION}. Nothing in Java
-     *       checks for overlaps first. Thanks to the locks, a conflicting booking that came first has
-     *       committed by now, so the constraint refuses at once instead of waiting.</li>
+     *       checks for overlaps first, and nothing asks the availability cache. Thanks to the locks, a
+     *       conflicting booking that came first has committed by now, so the constraint refuses at
+     *       once instead of waiting.</li>
+     *   <li><strong>The announcement</strong>, {@link SeatOccupancyChanged}, which listeners act on only
+     *       once the transaction has committed: the availability cache invalidates the room then. A
+     *       booking that fails, or rolls back, announces nothing.</li>
      * </ol>
      *
      * <p>Every lock is the same kind for every booking and taken in the same order: user, room, seat.
@@ -113,6 +120,7 @@ class BookingAttempt {
 
         Reservation reservation = reservations.saveAndFlush(new Reservation(entityManager.getReference(User.class, userId),
                 entityManager.getReference(Seat.class, seatId), start, end));
+        events.publishEvent(SeatOccupancyChanged.inRoom(seat.roomId(), SeatOccupancyChanged.Cause.BOOKING));
         log.info("User {} reserved seat {} from {} to {} (reservation {})", userId, seatId, start, end, reservation.getId());
         return ReservationResponse.of(reservation, seat);
     }

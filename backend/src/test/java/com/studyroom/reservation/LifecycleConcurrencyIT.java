@@ -46,6 +46,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -97,6 +98,9 @@ class LifecycleConcurrencyIT {
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private ApplicationEventPublisher events;
 
     @Autowired
     private PostgreSQLContainer postgres;
@@ -413,7 +417,7 @@ class LifecycleConcurrencyIT {
 
     private ReservationLifecycle withBatchSize(int batchSize) {
         return new ReservationLifecycle(namedJdbc, transactionManager, fixture.policy(),
-                new LifecycleSettings(false, Duration.ofMinutes(1), batchSize), new SimpleMeterRegistry());
+                new LifecycleSettings(false, Duration.ofMinutes(1), batchSize), new SimpleMeterRegistry(), events);
     }
 
     private CompletableFuture<Reply> async(Supplier<Reply> request) {

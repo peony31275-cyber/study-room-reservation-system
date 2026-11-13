@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -47,12 +48,18 @@ import org.springframework.transaction.support.TransactionTemplate;
  *     FOR UPDATE SKIP LOCKED)
  * UPDATE reservation AS r SET status = 'NO_SHOW', updated_at = :now, version = r.version + 1
  * FROM due WHERE r.id = due.id AND r.status = 'CONFIRMED'
+ * RETURNING (SELECT seat.room_id FROM seat WHERE seat.id = r.seat_id) AS room_id
  * </pre>
  *
  * <ul>
  *   <li><strong>Nothing is loaded into memory,</strong> and no entity is involved: PostgreSQL
- *       selects, locks and changes the rows, and returns how many. Another batch follows while one
- *       comes back full. No connection is held between batches, nor between runs.</li>
+ *       selects, locks and changes the rows, and returns the room of each one it changed (a seat
+ *       never changes rooms), so the batch's size is how many rows come back. Another batch follows
+ *       while one comes back full. No connection is held between batches, nor between runs.</li>
+ *   <li><strong>Each batch announces the rooms it touched,</strong> once, with
+ *       {@link SeatOccupancyChanged}, inside its transaction: the availability cache invalidates
+ *       them after that batch has committed, and a batch that rolls back announces nothing. The
+ *       cache is never needed for a change: with Redis down, the batch commits all the same.</li>
  *   <li><strong>Never twice, never a wrong change.</strong> {@code FOR UPDATE SKIP LOCKED} locks a
  *       batch's rows and passes over every row another transaction holds: another instance's batch,
  *       a check-in or a cancellation in progress. It never waits, so instances share the work and
@@ -104,10 +111,11 @@ class ReservationLifecycle {
     private final BookingPolicy policy;
     private final int batchSize;
     private final MeterRegistry meters;
+    private final ApplicationEventPublisher events;
     private final DatabaseErrorTranslator databaseErrors = new DatabaseErrorTranslator();
 
     ReservationLifecycle(NamedParameterJdbcTemplate jdbc, PlatformTransactionManager transactionManager, BookingPolicy policy,
-            LifecycleSettings settings, MeterRegistry meters) {
+            LifecycleSettings settings, MeterRegistry meters, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(transactionManager);
         this.transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -115,6 +123,7 @@ class ReservationLifecycle {
         this.policy = policy;
         this.batchSize = settings.batchSize();
         this.meters = meters;
+        this.events = events;
     }
 
     /**
@@ -173,7 +182,7 @@ class ReservationLifecycle {
     private Batch settleBatch(Transition transition, Instant cutoff, Instant now, Set<Long> refused) {
         Map<String, Object> parameters = parameters(cutoff, now, refused);
         try {
-            Integer settled = inTransaction(() -> jdbc.update(transition.settleBatch, parameters));
+            int settled = inTransaction(() -> change(transition, transition.settleBatch, parameters));
             return new Batch(settled, settled < batchSize);
         } catch (DataAccessException failure) {
             DatabaseErrorTranslator.Translation error = databaseErrors.translate(failure);
@@ -184,7 +193,7 @@ class ReservationLifecycle {
             int failed = 0;
             for (Long id : candidates) {
                 try {
-                    settled += inTransaction(() -> jdbc.update(transition.settleOne,
+                    settled += inTransaction(() -> change(transition, transition.settleOne,
                             Map.of("id", id, "cutoff", utc(cutoff), "now", utc(now))));
                 } catch (DataAccessException rowFailure) {
                     DatabaseErrorTranslator.Translation rowError = databaseErrors.translate(rowFailure);
@@ -201,6 +210,20 @@ class ReservationLifecycle {
             boolean last = candidates.size() < batchSize || settled + failed == 0;
             return new Batch(settled, last);
         }
+    }
+
+    /**
+     * Runs one of the transition's changing statements, in the caller's transaction, and announces the
+     * rooms it touched: acted on once that transaction has committed, never if it rolls back.
+     *
+     * @return how many reservations it changed: one row comes back for each, with its room
+     */
+    private int change(Transition transition, String sql, Map<String, Object> parameters) {
+        List<Long> rooms = jdbc.queryForList(sql, parameters, Long.class);
+        if (!rooms.isEmpty()) {
+            events.publishEvent(new SeatOccupancyChanged(Set.copyOf(rooms), transition.announced));
+        }
+        return rooms.size();
     }
 
     private <T> T inTransaction(Supplier<T> work) {
@@ -251,35 +274,44 @@ class ReservationLifecycle {
     enum Transition {
 
         /** {@code CONFIRMED} to {@code NO_SHOW}: started before the cutoff, now minus {@code check-in.closes-after}. */
-        NO_SHOW("no-show", ReservationStatus.CONFIRMED, ReservationStatus.NO_SHOW,
+        NO_SHOW("no-show", ReservationStatus.CONFIRMED, ReservationStatus.NO_SHOW, SeatOccupancyChanged.Cause.NO_SHOW,
                 "tstzrange(start_time, end_time, '[)') && tstzrange(NULL, :cutoff, '[)')"),
 
         /** {@code CHECKED_IN} to {@code COMPLETED}: ended at or before the cutoff, now. */
         COMPLETION("completion", ReservationStatus.CHECKED_IN, ReservationStatus.COMPLETED,
+                SeatOccupancyChanged.Cause.COMPLETION,
                 "tstzrange(start_time, end_time, '[)') << tstzrange(:cutoff, NULL, '[)')");
 
         final String label;
         final ReservationStatus from;
         final ReservationStatus to;
-        /** Changes up to {@code :limit} due rows other than {@code :excluded}, skipping locked ones; the update count. */
+        /** What a batch of this transition announces for the rooms it touched. */
+        final SeatOccupancyChanged.Cause announced;
+        /**
+         * Changes up to {@code :limit} due rows other than {@code :excluded}, skipping locked ones; one
+         * row back per change, with the reservation's room.
+         */
         final String settleBatch;
-        /** Changes the row {@code :id} if it's due and not locked; the update count, 0 or 1. */
+        /** Changes the row {@code :id} if it's due and not locked; one row back, with its room, if it did. */
         final String settleOne;
         /** The ids of up to {@code :limit} due rows other than {@code :excluded}, without locking them. */
         final String candidates;
         /** How many rows other than {@code :excluded} are due. */
         final String countDue;
 
-        Transition(String label, ReservationStatus from, ReservationStatus to, String rangeCondition) {
+        Transition(String label, ReservationStatus from, ReservationStatus to, SeatOccupancyChanged.Cause announced,
+                String rangeCondition) {
             this.label = label;
             this.from = from;
             this.to = to;
+            this.announced = announced;
             String due = "status = '" + from.name() + "'\n  AND " + rangeCondition;
             String change = """
                     UPDATE reservation AS r
                     SET status = '%s', updated_at = :now, version = r.version + 1
                     FROM due
                     WHERE r.id = due.id AND r.status = '%s'
+                    RETURNING (SELECT seat.room_id FROM seat WHERE seat.id = r.seat_id) AS room_id
                     """.formatted(to.name(), from.name());
             this.settleBatch = """
                     WITH due AS MATERIALIZED (

@@ -37,6 +37,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -82,6 +83,9 @@ class ReservationLifecycleIT {
 
     @Autowired
     private MeterRegistry meters;
+
+    @Autowired
+    private ApplicationEventPublisher events;
 
     private BookingApi api;
     private Catalog catalog;
@@ -463,7 +467,7 @@ class ReservationLifecycleIT {
     /** The job as configured, but with batches of this size. */
     private ReservationLifecycle withBatchSize(int batchSize) {
         return new ReservationLifecycle(namedJdbc, transactionManager, fixture.policy(),
-                new LifecycleSettings(false, Duration.ofMinutes(1), batchSize), new SimpleMeterRegistry());
+                new LifecycleSettings(false, Duration.ofMinutes(1), batchSize), new SimpleMeterRegistry(), events);
     }
 
     private Map<Long, Map<String, Object>> rows(Iterable<Long> ids) {

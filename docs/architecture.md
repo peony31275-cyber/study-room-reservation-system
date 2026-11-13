@@ -17,7 +17,10 @@ availability for an interval (§9); and deactivation that respects reservations 
 hardened it under load: bursts of up to 100 concurrent requests in the test suite, opening-hours
 changes that respect reservations (§7.10), a bound on every booking's lock waits, and 503 for an
 exhausted connection pool (§7.11), with reproducible k6 benchmarks and their measured results (§7.12).
-Step 15 added check-in and the scheduled lifecycle job, which records no-shows and completions (§8).
+Step 15 added check-in and the scheduled lifecycle job, which records no-shows and completions (§8),
+completing Phase 2. Phase 3 has begun: Step 16 added the optional Redis cache of seat availability,
+off by default, with invalidation after every committed change, safe on any number of instances, and
+answering from PostgreSQL whenever Redis can't (§9.2). Its performance is measured in Step 17.
 Anything described here as planned doesn't exist yet.
 
 ## Contents
@@ -85,8 +88,8 @@ made through the booking API.
 +-------------+------------------------------------------+-----------------+
               | JDBC (HikariCP)                          | Lettuce
               v                                          v
-  PostgreSQL 18: source of truth              Redis 8: read cache only
-  Flyway schema, exclusion constraints        cache-aside, TTL, evict after commit
+  PostgreSQL 18: source of truth              Redis 8: availability cache only, optional
+  Flyway schema, exclusion constraints        cache-aside, TTL, invalidated after commit
 ```
 
 ## 4. Modules and layering
@@ -97,7 +100,8 @@ made through the booking API.
 | `user` | Student and administrator accounts: `User` entity, `Role`, package-private `UserRepository` (Step 3); `UserService` for other modules and `GET /api/v1/users/me` (Step 6); `AccountStatus`, the per-request authorization lookup (Step 6.1); `registerStudent`, the only method that creates accounts (Step 7; the development-only demo seeder inserts its own with SQL, §6.3); `lockAccount`, a booking's account row lock, and `findSummaries`, accounts' id, name and email for listings (Step 13) | 1–2 |
 | `room` | Rooms, seats and amenities: `Room`, `Seat`, `RoomType`, `Amenity` and their repositories (Step 4); browsing for every signed-in user: `RoomController`, `RoomBrowsingService`, `RoomSpecifications` (Step 9, §11.7); management for administrators: `AdminRoomController`, `AdminSeatController`, `RoomAdministrationService`, with the request DTOs and their constraints (Step 10, §11.8); `BookableSeats`, the room and seat row locks of a booking and availability's view of a room, and `ActiveReservations`, the interface through which deactivation asks about reservations (Step 13, §7.8) | 1–2 |
 | `reservation` | The persistence foundation (Step 12, §6.4): the `Reservation` entity, `ReservationStatus` with the lifecycle, the package-private `ReservationRepository`. The workflow (Step 13): `BookingPolicy` (the rules, `studyroom.booking.*`), `BookingService` and `TransientFailureRetry` around `BookingAttempt` (§7.3–§7.4), `ReservationService` (the owner's list, details and cancellation), `ReservationAdministrationService`, the two controllers, `ActiveReservationsQuery` (implements the room module's interface), `SeatOccupancy` (for availability). The lifecycle (Step 15, §8): check-in (`ReservationService.checkInOwn`), and the job that records no-shows and completions (`ReservationLifecycle`, run by `ReservationLifecycleScheduler`; `LifecycleSettings`, `LifecycleConfig`) | 2 |
-| `availability` | Free seats of a room for an interval: `AvailabilityController`, `AvailabilityService`, composing the room and reservation modules' views (Step 13, §9). Cache-aside caching in Phase 3 | 2–3 |
+| `availability` | Free seats of a room for an interval: `AvailabilityController`, `AvailabilityService`, and `AvailabilityQuery`, composing the room and reservation modules' views (Step 13, §9.1). The optional Redis cache-aside layer (Step 16, §9.2): `AvailabilityCache` (keys, generations, shared misses, fallback, deferred invalidations) and `AvailabilityInvalidation` (the after-commit listener), both created by `AvailabilityCacheConfig` only with `studyroom.cache.enabled=true` | 2–3 |
+| `cache` | The cache's infrastructure (Step 16, §9.2): `CacheSettings` (`studyroom.cache.*`), `CacheConfig` (the Redis client's adjustments), `RedisCircuitBreaker` | 3 |
 | `security` | Spring Security configuration, token issuing (`TokenService`) and validation, access rules, `CurrentUser` (Step 6); each request's account loaded from the database (`AccountPrincipalConverter`, Step 6.1) | 1 |
 | `common` | Shared building blocks: `AuditableEntity` (Step 3), error handling (RFC 9457), web types: `PageResponse`, the page DTO, and `ProblemSchema`, the OpenAPI reference for error responses (Step 9) | 1 |
 | `config` | Application-wide configuration: `Clock`, JPA auditing, OpenAPI metadata | 1 |
@@ -117,6 +121,10 @@ made through the booking API.
   `room` never depends on `reservation`. Where it needs to know about reservations (before a
   deactivation), it declares an interface, `ActiveReservations`, which the reservation module
   implements (§7.8).
+- **Changes are announced, not pushed (Step 16).** The modules that own the data publish what changed,
+  as Spring application events inside the change's transaction: `room.RoomChanged` and
+  `reservation.SeatOccupancyChanged`. The availability cache listens, after the commit; the
+  publishers don't know it exists, and with caching off nobody listens (§9.2).
 - **A service method that takes a row lock for its caller** (`UserService.lockAccount`,
   `BookableSeats.lockForBooking`, and `ActiveReservations`, whose answer counts only under the
   caller's lock) is `@Transactional(propagation = MANDATORY)`: called outside a transaction, where the
@@ -142,8 +150,8 @@ made through the booking API.
 | Database | PostgreSQL 18.6 (`postgres:18.6-alpine`) | Local instance via Docker Compose (Step 2). Testcontainers uses the same image tag, locally and in CI. |
 | Persistence | Spring Data JPA 4.1, Hibernate 7.4, Flyway 12.4, HikariCP 7, PostgreSQL JDBC 42.7 | All versions from Spring Boot's dependency management (Step 3) |
 | Security | Spring Security 7.1: OAuth2 resource server with HS256 JWTs (`spring-security-oauth2-jose`, built on Nimbus JOSE+JWT), BCrypt password hashes | No hand-written token filter and no separate JWT library (Step 6) |
-| Integration tests | Testcontainers 2.0.5 | Real PostgreSQL 18.6 (Step 3); Redis joins in Phase 3. No H2. |
-| Cache *(Phase 3)* | Redis 8, Spring Data Redis (Lettuce) | |
+| Integration tests | Testcontainers 2.0.5 | Real PostgreSQL 18.6 (Step 3), and real Redis 8.10.3 for the cache tests (Step 16), each a plain `GenericContainer`. No H2, no embedded Redis. |
+| Cache *(Step 16, optional)* | Redis 8.10.3 (`redis:8.10.3-alpine`), Spring Data Redis 4.1 with Lettuce 7.5, through `spring-boot-starter-data-redis` | Off by default (`studyroom.cache.enabled`). Redis Open Source, self-hosted: no paid service. 8.10.3 is the latest 8.x release, a security fix (2026-10-26). |
 | Load testing *(Phase 3)* | k6 | |
 | Frontend *(Phase 4)* | React, TypeScript, Vite | |
 | CI | GitHub Actions | `.github/workflows/backend-ci.yml` (Step 11): the Maven build with every test, Testcontainers on GitHub's `ubuntu-24.04` runner (§13.1) |
@@ -197,6 +205,26 @@ runs a single PostgreSQL service:
     A runtime role gets only `CONNECT`, schema `USAGE`, `SELECT`/`INSERT`/`UPDATE`/`DELETE` and
     sequence `USAGE` (via `ALTER DEFAULT PRIVILEGES`), so the running application can't change the
     schema.
+
+**Local Redis (Phase 3, Step 16).** The same file runs a second service, `redis`, for the optional
+availability cache (§9.2). The backend needs it only with caching on; everything else works without it.
+
+- **Container and access.** `studyroom-redis`, image `redis:8.10.3-alpine`, restart policy
+  `unless-stopped`, published on `127.0.0.1:${REDIS_PORT}` only.
+- **A password from `.env`.** Every client must authenticate with `STUDYROOM_REDIS_PASSWORD`, which
+  `.env` holds (deliberately empty in `.env.example`: each developer generates one) and the backend's
+  dev profile reads too. It reaches `redis-server` on its standard input, as a line of configuration,
+  never on a command line where the process list would show it; the health check passes it to
+  `redis-cli` through `REDISCLI_AUTH`, for the same reason.
+- **A cache, not a store.** No snapshots, no append-only file, and `/data` on a `tmpfs`: a restart
+  starts empty, so it can never bring back answers older than the invalidations made since (§9.2), and
+  nothing reaches the disk. Memory is capped at 128 MB with `allkeys-lru` eviction; every key expires
+  anyway.
+- **Health check.** `redis-cli ping`, answered `PONG` only after authentication.
+- **The PostgreSQL service and its volume are unchanged.** Starting Redis alone
+  (`docker compose up -d --wait redis`) leaves the database container as it is. Since Compose checks
+  the whole file, an `.env` from before Step 16 needs the two new variables (`REDIS_PORT`,
+  `STUDYROOM_REDIS_PASSWORD`) even to start PostgreSQL.
 
 ## 6. Data model
 
@@ -1398,6 +1426,7 @@ UPDATE reservation AS r
 SET status = 'NO_SHOW', updated_at = :now, version = r.version + 1
 FROM due
 WHERE r.id = due.id AND r.status = 'CONFIRMED'
+RETURNING (SELECT seat.room_id FROM seat WHERE seat.id = r.seat_id) AS room_id   -- Step 16
 ```
 
 The completions' batch is the same with `CHECKED_IN`, `COMPLETED`, and
@@ -1406,7 +1435,11 @@ before now, so its end is at or before now. A run records the no-shows, then the
 after batch while one comes back full.
 
 - **Nothing in memory, nothing held between batches.** PostgreSQL selects, locks and changes the rows,
-  and returns how many; no entity is loaded. Each batch commits on its own (`REQUIRES_NEW`, with a
+  and returns one row per change, with the room of its seat (Step 16; a seat never changes rooms); no
+  entity is loaded. The batch announces those rooms once, as `SeatOccupancyChanged`, inside its
+  transaction, and the availability cache invalidates them after the batch has committed (§9.2); a
+  batch that rolls back announces nothing, and Redis is never needed for a change to commit. Each batch
+  commits on its own (`REQUIRES_NEW`, with a
   30-second timeout no batch comes near), so a backlog of thousands is many short transactions, each
   holding at most 100 row locks for a few milliseconds, and no connection is held between batches or
   between runs. In `ReservationLifecycleIT`, a backlog of 250 of each kind is committed by three
@@ -1512,34 +1545,231 @@ every time; the staged races are what prove the other orders.
 
 ## 9. Availability and caching
 
-- **Free seats for an interval (implemented in Step 13):** `GET /api/v1/rooms/{id}/availability`
-  with `startTime` and `endTime`. The `availability` module composes the room module's view of the
-  room (`BookableSeats.findBookableRoom`: the active room, then its active seats) with the
-  reservation module's (`SeatOccupancy`: the ids of the room's seats with an active reservation
-  overlapping `[startTime, endTime)`). Three queries however many seats or reservations; the last
-  probes the seat GiST index once per seat of the room, and only ids leave the database. The
-  subtraction happens in Java, over one room's seats.
+### 9.1 Free seats for an interval (implemented in Step 13)
+
+- **The query:** `GET /api/v1/rooms/{id}/availability` with `startTime` and `endTime`. The
+  `availability` module composes the room module's view of the room (`BookableSeats.findBookableRoom`:
+  the active room, then its active seats) with the reservation module's (`SeatOccupancy`: the ids of
+  the room's seats with an active reservation overlapping `[startTime, endTime)`). Three queries
+  however many seats or reservations, in `AvailabilityQuery`'s read-only transaction; the last probes
+  the seat GiST index once per seat of the room, and only ids leave the database. The subtraction
+  happens in Java, over one room's seats.
   - **The interval must be bookable:** the same rules as a booking (grid, duration, past, horizon,
     opening hours), so a seat listed is one the caller could book for exactly that interval, quota
     permitting. An inactive room is 404, like an unknown one; retired seats never appear.
-  - **Informational only.** It's one read-only transaction at READ COMMITTED, and a listed seat can be
-    taken a moment later; the booking's exclusion constraints decide (`AvailabilityIT` shows a stale
-    view answered with 409).
+  - **Informational only.** A listed seat can be taken a moment later; the booking's exclusion
+    constraints decide (`AvailabilityScenarios` shows a stale view answered with 409).
 - **Planned:** a room-day timeline (each seat with its booked intervals), served from the same GiST
   index.
-- **Phase 3 cache-aside in Redis:**
-  - Keys are per room and local date.
-  - Each key includes a generation number that writers increment after commit. A slow reader that
-    loaded data before a change therefore can't re-cache stale data under the current key.
-  - Entries have a short TTL, are evicted after commit, and Redis errors fall back to the database.
-- **"Real-time" means reads reflect committed state.** Cache entries are evicted after commit, before
-  the API responds, so a student sees their own booking on the next read. The UI refetches; push
-  updates aren't needed at this scale.
-- **The cache never decides a booking.** A stale entry can at worst show a taken seat as free. The
-  booking attempt then returns 409, and the next eviction corrects the view.
-- **Benchmarks** compare availability latency and throughput with the cache on and off. The data is a
-  realistic, larger synthetic reservation history, with warm-up and repeated runs. Results are
-  published with their methodology and raw output.
+
+### 9.2 The Redis cache (implemented in Step 16)
+
+An optional cache-aside layer over 9.1, in Redis 8, for repeated looks at the same interval. **Off by
+default** (`studyroom.cache.enabled=false`): then no cache bean exists, nothing connects to Redis
+(`CacheDisabledIT` points Redis's address at a socket that counts connections, and runs the whole
+application through it without one), and every request reads PostgreSQL exactly as before. **On**,
+PostgreSQL still decides every booking: no write path reads the cache.
+
+| | Where |
+|---|---|
+| Lookups, keys, generations, shared misses, fallback, deferred invalidations | `availability.AvailabilityCache` |
+| Invalidation after commit | `availability.AvailabilityInvalidation` (`@TransactionalEventListener`) |
+| The PostgreSQL query a miss runs | `availability.AvailabilityQuery` |
+| What changed, announced inside the change's transaction | `reservation.SeatOccupancyChanged`, `room.RoomChanged` |
+| Settings, the Redis client's adjustments, the circuit breaker | `cache.CacheSettings`, `cache.CacheConfig`, `cache.RedisCircuitBreaker` |
+
+**A request, in order:**
+
+1. **Authentication and authorization**, by the security filter chain, before any of this: an
+   anonymous request, an invalid token or a disabled account gets 401 and never reaches the cache
+   (§10.6).
+2. **The interval's rules** (grid, duration, past, horizon), checked with the clock's current time. A
+   refused interval never reaches the cache, and an interval that has passed since it was cached is
+   refused like any other.
+3. **One `MGET`**: the room's generation and the interval's entry. A room without a generation (the
+   first lookup ever, or one after its key expired or was evicted) gets one, with `SET ... NX GET`, so
+   two instances starting one at once agree on it.
+4. **A hit**: the entry exists, belongs to the current generation, and names this room and interval.
+   Its opening hours are checked against the request, as a fresh answer's are, and it's answered.
+5. **A miss**: `AvailabilityQuery` answers, and the answer is stored for the TTL (one `SET` with its
+   expiry) under the generation read in step 3.
+6. **Nothing invalid is cached:** an unknown or inactive room (404) and an interval outside the room's
+   hours (400) are thrown before any store.
+
+**Keys and values.**
+
+```text
+studyroom:availability:v1:{room:42}:generation             the room's generation: 16 random hex digits
+studyroom:availability:v1:{room:42}:1795197600:1795204800  one interval's answer, as JSON
+```
+
+- **An interval is named by its instants** as epoch seconds (with nine digits of nanoseconds after a
+  dot, should an instant ever have any; on the slot grid it never does). Equal instants share an
+  entry whatever offsets the request wrote them with (`10:00-08:00`, `18:00Z` and `23:30+05:30`
+  alike); different intervals never do. A key holds the room's id and the two instants, nothing a
+  client could vary to reach anything else, and stays under 120 characters.
+- **The braces are a Redis Cluster hash tag:** all of a room's keys share a slot, so one `MGET` reads
+  two of them on a cluster too. Every other command touches one key.
+- **`v1` is the stored format's version.** A value is JSON, `{"generation", "availability":
+  {"response", "opensAt", "closesAt"}}`, read strictly: an unknown or missing member makes it
+  unreadable, which is a miss, counted and replaced. `AvailabilityCacheFormatTest` pins the format, so
+  a change to it (to `RoomAvailabilityResponse`, say) fails the build until `v1` is raised with it,
+  and instances of different versions never read each other's entries.
+- **Only public room and seat details:** the room's id, code and name, the interval, the number of
+  active seats, the free seats' id, label and features, and the opening hours. What every signed-in
+  user is shown anyway: no user, no reservation, no token, nothing personal (`AvailabilityCacheIT`
+  reads what's stored).
+
+**The TTL: 15 seconds** (`studyroom.cache.availability-ttl`, 1 s to 5 min). Redis enforces it: every
+entry is written together with its expiry, in one `SET`. Invalidation, not expiry, is what keeps
+answers current; the TTL bounds
+only how stale an answer can get when an invalidation is lost (below). 15 seconds keeps that bound
+short for a view whose only purpose is to show what can be booked now, and still lets Redis answer a
+burst of identical looks (a popular room, people refreshing). Generations live a day after they were
+last set, far longer than any entry: nothing in Redis lives without an expiry.
+
+**Concurrent misses share one query, per instance.** A miss registers its query, keyed by the entry
+and the generation; concurrent misses of the same entry wait for its answer instead of each taking a
+database connection (`AvailabilityCacheRaceIT`: 8 at once, one query, seen waiting through
+`pg_stat_activity`). Worth it here because a booking invalidates every interval of its room at once,
+and a popular interval would otherwise send a burst of identical queries to a pool whose exhaustion
+answers 503 (§7.11). Nothing is shared across instances (no distributed lock): at most one query per
+instance. A failed query isn't shared: each waiting request then queries on its own, as without a
+cache.
+
+#### Invalidation
+
+**Who announces what.** The modules that own the data publish an event inside the change's
+transaction, after its write; neither knows who listens:
+
+| Change | Published by | Event |
+|---|---|---|
+| A booking | `BookingAttempt.book` | `SeatOccupancyChanged(BOOKING)` |
+| A cancellation, by its owner or an administrator | `ReservationService.cancelOwn`, `ReservationAdministrationService.cancel` | `SeatOccupancyChanged(CANCELLATION)` |
+| A no-show, a completion | each lifecycle batch, once, with every room it touched (§8.2) | `SeatOccupancyChanged(NO_SHOW)`, `(COMPLETION)` |
+| Any change to a room (its details, opening hours, activation, deactivation) | `RoomAdministrationService` | `RoomChanged(ROOM)` |
+| New seats, a seat's label, features or status | `RoomAdministrationService` | `RoomChanged(SEATS)` |
+| A check-in | (nothing) | A checked-in reservation takes its seat as the confirmed one did |
+| A new room, demo seeding | (nothing) | Nothing can have been cached for an id that didn't exist |
+
+A completion can't change any answer that's still valid (an interval that can be asked about starts at
+or after now, so after the completed reservation ended), but it's announced like the rest: one rule,
+and one `SET` per batch, is simpler than an argument. A request that turns out to change nothing still announces it: invalidating once too often
+costs a miss, missing a change would show stale seats.
+
+**After the commit, never before, never instead.** `AvailabilityInvalidation` listens in the
+transaction's `AFTER_COMMIT` phase: a change that's refused or rolled back invalidates nothing
+(`AvailabilityCacheIT` checks a refused booking, a stale version, a blocked deactivation, and events
+in a rolled-back transaction), and one that commits invalidates on the thread that committed it,
+before the request is answered. So the client that made a change, and anyone it tells, then reads the
+new state, on any instance. The phase runs while the transaction's connection is still checked out,
+so it's kept short: one `SET` per room, bounded by the command timeout, and skipped at once while the
+circuit breaker is open.
+
+**Generations: one `SET` hides every interval of a room.** A room's entries record the generation
+they were computed in, and count only while it's current. Invalidating a room replaces its generation
+with a new random value; the old entries are never read again, and are overwritten or expire. No
+`KEYS`, no `SCAN`, no list of a room's intervals to maintain, however many are cached, and no other
+room is touched.
+
+**The late write can't bring stale data back.** A miss queries PostgreSQL and then writes. If a
+booking commits after the query read the database, and its invalidation reaches Redis before the
+write, a cache keyed by the interval alone would keep the stale answer as current. Here the reader
+read the generation before it queried, and its entry carries that generation, which the invalidation
+has replaced: the entry never counts. Conversely, a current entry was computed by a query that started
+after every invalidation applied so far. Generations are random, so none ever comes back, not even
+after its key was evicted or expired. `AvailabilityCacheRaceIT` stages both orders (the commit between
+the query and the write: the late write lands, and is never served; the commit between the generation
+and the query: the answer is fresh, its entry wasted), and `MultiInstanceCacheIT` the first with the
+booking on another instance.
+
+#### Several instances
+
+Every instance shares PostgreSQL and Redis, and nothing else: the generations and the entries are in
+Redis, so no instance needs to know the others exist. An answer one instance cached is a hit on
+another; a booking, a cancellation, an administrator's change or a lifecycle batch on one invalidates
+the room for all, before its response (`MultiInstanceCacheIT` runs a second, complete application on
+the same containers). What each instance keeps to itself: its shared misses, its circuit breaker, its
+deferred invalidations. The lifecycle job is unchanged under several instances: its batches still lock
+with `SKIP LOCKED`, the announcement adds no lock and no transaction, and the invalidation happens
+after the batch's commit, once its locks are gone.
+
+#### When Redis fails
+
+- **Bounded waits.** A command fails after 250 ms (`spring.data.redis.timeout`), a connection attempt
+  after 500 ms (`connect-timeout`). Locally Redis answers well within a millisecond.
+- **Fail fast while disconnected.** Lettuce rejects a command at once while its connection is down,
+  instead of queueing it until a reconnection or the timeout (`REJECT_COMMANDS`). It reconnects in the
+  background, at most `failure-backoff` apart (instead of up to 30 s).
+- **The circuit breaker.** After a failed call, the cache leaves Redis alone for
+  `studyroom.cache.failure-backoff` (1 s) and answers from PostgreSQL; then one request tries again,
+  and its outcome decides. A hung Redis therefore costs one request per backoff the command timeout,
+  not every request.
+- **Reads fall back to PostgreSQL**, with nothing stored. Never a failed request because of Redis:
+  its errors are caught in the cache and never reach a client, so no 500 and no false conflict.
+  Bookings, cancellations, check-ins and the lifecycle job never need Redis.
+- **Invalidations are deferred, not dropped.** A room whose invalidation fails is kept (one entry per
+  room, so the list is bounded by the number of rooms), and invalidated as soon as Redis answers this
+  instance again: before its next read from Redis, or with its next invalidation. A room deferred
+  again meanwhile keeps its newer deferral.
+- **Health stays UP.** A cache outage isn't an application outage, so the Redis health indicator is
+  off: a load balancer never takes a healthy instance out because of Redis.
+- **Verified** in `RedisOutageIT`, through a TCP proxy the test cuts (Redis gone), stalls (Redis
+  hanging) and restores: every request answered with the right seats, bookings, cancellations,
+  check-ins and lifecycle changes as without a cache, PostgreSQL refusing a taken seat and nothing
+  else; the deferred invalidations applied before any cached answer is served again, then caching
+  resumed.
+
+#### Guarantees and limits
+
+**Guaranteed:** PostgreSQL decides every booking; every request is authenticated, authorized and
+validated, hit or miss; nothing personal is cached; an answer is never served from a generation older
+than the last invalidation Redis received; once a change's response has been sent and its invalidation
+reached Redis, every later lookup on every instance reflects it.
+
+**Not guaranteed, and bounded:**
+
+| What | How stale, at most |
+|---|---|
+| A lookup that runs while a change is between its commit and its invalidation (normally a millisecond) | The answer from just before the change, as a database read that started a moment earlier would return |
+| A lost invalidation: Redis unreachable from this instance when it was due while other instances still reach it, an instance that dies between its commit and its invalidation, a change made outside the application (`psql`, a restore) | The TTL (15 s) after the stale entry was written, which is at most a request's duration after the change. A deferred invalidation, applied when Redis answers again, ends it sooner if the instance lives on. |
+| A Redis restored from a snapshot, which could bring back an old generation with its entries | Not possible with the development configuration, which persists nothing. A production Redis for this cache shouldn't persist either. |
+
+Availability is informational in every case: a stale answer can at worst show a taken seat as free,
+and the booking then gets 409 (`AvailabilityCacheIT` stales the cache on purpose and books), or show a
+freed seat as taken for at most the bounds above. "Real-time" means reads reflect committed changes as
+soon as they're invalidated; clients refetch, and nothing is pushed.
+
+#### Observability
+
+| Metric | Tags | Counts |
+|---|---|---|
+| `studyroom.cache.availability.lookups` | `result`: `hit`, `miss`, `coalesced` (a miss that waited for another's query), `fallback` (PostgreSQL without Redis) | Every lookup that reached the cache |
+| `studyroom.cache.availability.invalidations` | `cause` (`booking`, `cancellation`, `no-show`, `completion`, `room`, `seat`), `outcome` (`done`, `deferred`, `retried`) | Rooms invalidated |
+| `studyroom.cache.availability.deferred` (gauge) | | Rooms whose invalidation is still due |
+| `studyroom.cache.errors` | `operation`: `lookup`, `store`, `invalidation`, `decode` | Failed Redis calls, unreadable entries |
+
+No tag holds a room, a seat, a user or a time. The log says once per outage that Redis is unavailable
+(WARN, with the failure's type and first line, never a stack trace or a value), and once that it's
+back (INFO), with the deferred invalidations it then applied; Lettuce reports its reconnection attempts
+itself, at most once every 5 seconds. Hits and misses aren't logged.
+
+#### Switching it on
+
+- **Settings:** `studyroom.cache.enabled` (false), `availability-ttl` (15s), `failure-backoff` (1s);
+  where Redis is: Spring Boot's `spring.data.redis.*` (`SPRING_DATA_REDIS_HOST`, `..._PORT`,
+  `..._PASSWORD`, or `SPRING_DATA_REDIS_URL`; `spring.data.redis.ssl.enabled` for TLS).
+- **Locally:** `docker compose up -d --wait redis`, then the dev profile with
+  `STUDYROOM_CACHE_ENABLED=true` in `.env` or `--studyroom.cache.enabled=true`. The dev profile reads
+  the Redis port and password from `.env`, with defaults that let it start without them while caching
+  is off.
+- **Tests and CI:** no Redis is needed but for the cache tests, which start their own container.
+
+**Performance: expected, not yet measured.** A hit costs one Redis round trip and skips the three
+availability queries and their transaction; the account lookup that authorizes every request (§10.6)
+still reads PostgreSQL. A miss costs that round trip, the query and one more round trip to store. No
+latency or throughput figure is claimed: Step 17 measures availability with the cache on and off
+(§7.12's method: warm-up, repeated runs, raw output committed).
 
 ## 10. Security
 
@@ -2610,6 +2840,7 @@ each.
 | Booking API (Step 13) | `@BookingApiTest`: `@SpringBootTest(RANDOM_PORT)` + Testcontainers, a context of its own with a `MutableClock` in place of the system clock everywhere, fixture accounts, the booking catalog (`BookingFixture`) and the SQL recorder; real HTTP (`ApiClient`, `BookingApi`); held transactions on connections of their own (`HeldTransaction`) and `pg_stat_activity` (`LockWaits`) for staged races | Failsafe (`*IT`) | `BookingRulesIT`, `BookingTimeZoneIT`: every rule and boundary, daylight saving. `CancellationIT`, `ReservationListsIT`, `AvailabilityIT`, `ReservationAccessIT`, `ReservationAwareDeactivationIT`. `BookingConcurrencyIT`: free and staged races (§7.7). `ReservationStatementsIT`: the booking's lock order in SQL, no N+1 **(implemented)** |
 | Concurrency | Thread pool + start latch against real PostgreSQL | Failsafe (`*IT`) | Many simultaneous bookings for one seat: exactly one succeeds. Applied to registration (12 at once), demo seeding (3 seeders at once), room updates (8 at once), seat batches (6 at once), reservations at the database level (8 transactions at once, Step 12) and through the booking API (8 requests at once, Step 13; up to 100 at once, Step 14) **(implemented)** |
 | Check-in and the lifecycle (Step 15) | `@BookingApiTest` with the job called directly at chosen instants (its schedule is off in every test context); held transactions running the job's own statements as another instance's batch in progress; log capture; an `ApplicationContextRunner` for the schedule | Surefire (`*Test`), Failsafe (`*IT`) | `CheckInIT`: the window to the microsecond on both sides, the end, every status, others' reservations, a disabled account, daylight saving. `ReservationLifecycleIT`: both changes at their boundaries, repeated runs, downtime, batches and their transactions, a refused row, the trigger, the quota, availability, history, deactivation, logs and metrics. `LifecycleConcurrencyIT`: the races of §8.4. `LifecycleConfigTest`: the schedule and its settings. `ReservationQueryPlansIT`: the job's plans **(implemented)** |
+| The availability cache (Step 16) | Unit tests with a clock the test moves and an `ApplicationContextRunner` with Boot's Redis auto-configuration (no Redis); `@CachedBookingApiTest`, the booking tests' context with caching on and a Redis 8.10.3 container of its own (`RedisContainerConfiguration`); a second, complete application on the same containers; a TCP proxy the test cuts, stalls and restores (`TcpProxy`); a listening socket that counts connections | Surefire (`*Test`), Failsafe (`*IT`) | `RedisCircuitBreakerTest`, `CacheConfigTest`: the breaker, the settings, the Redis client's adjustments. `AvailabilityCacheFormatTest`: keys and the pinned format. `AvailabilityServiceTest`: where each rule is checked. `AvailabilityCacheIT`: hits without SQL, the TTL, offsets, every invalidation, rollback, PostgreSQL deciding, security, what's stored. `AvailabilityCacheRaceIT`: the late write in both orders, 8 concurrent misses on one query, readers racing bookings. `MultiInstanceCacheIT`, `RedisOutageIT`, `CacheDisabledIT`. And every `AvailabilityScenarios` test twice, as `AvailabilityIT` (caching off) and `CachedAvailabilityIT` (on) (§9.2) **(implemented)** |
 | Load and resource limits (Step 14) | `@BookingApiTest` with `Race` (dedicated threads, one start latch, tallies and durations) and `ReservationInvariants` (the table checked on its own terms after each race); a constrained context of its own (a pool of 3, a 500 ms wait); real HikariCP pools in a unit test; k6 outside the build | Surefire (`*Test`), Failsafe (`*IT`); benchmarks by hand | `HighConcurrencyBookingIT`, `ConstrainedResourcesIT`, `OpeningHoursChangeIT` (§7.7, §7.10, §7.11). `ConnectionPoolExhaustionTest`, `ProblemAuthenticationFailureHandlerTest`. The k6 benchmarks (`benchmarks/`, §7.12) aren't in the build: a load test on a shared CI runner measures the runner. **(implemented)** |
 | Smoke | `@SpringBootTest(RANDOM_PORT)` + `RestTestClient` + Testcontainers, API docs enabled as in the dev profile | Failsafe (`*IT`) | Health, probes, Swagger UI, protected actuator paths, and the OpenAPI document as a contract (§11.9): operations and their parameters, documented errors, schemas, the `Problem` schema against real problems, Bearer authentication **(implemented)** |
 | Strict request bodies | Web slices; real HTTP and PostgreSQL | Surefire (`*Test`), Failsafe (`*IT`) | `GlobalExceptionHandlerTest`, `AuthControllerTest`, `AdminRoomControllerTest`: unknown members named with their path, unusual names not quoted, values never echoed, explicit nulls still "keep". `AdminRoomManagementIT`, `AdminSeatManagementIT`, `RegistrationIT`, `AuthenticationIT`: a refused request changes nothing in the database **(implemented)** |
@@ -2657,6 +2888,12 @@ each.
   `@Primary` over the system clock by `TestClockConfiguration`, so tokens, auditing, error timestamps
   and the booking rules all read the same controlled time; tokens are issued per request, after the
   clock is set. Times are built from the clock and the configured zone, never fixed.
+- **And the cache tests** (Step 16). Every class annotated `@CachedBookingApiTest` shares one context,
+  with its own PostgreSQL and Redis containers; `BookingFixture.reset()` creates each test's rooms with
+  new ids, so whatever earlier tests cached never belongs to a later test's rooms. `RedisOutageIT`
+  (Redis behind a proxy) and `CacheDisabledIT` (Redis's address on a counting socket) have contexts of
+  their own. Only these tests start Redis: the rest of the suite, CI included, needs none, and a
+  context with caching off never connects to it.
 - **Races are staged, not hoped for.** Where a test needs two transactions interleaved in one exact
   order, it holds the database lock itself, over a separate JDBC connection. That lock is an
   uncommitted insert of a seat label, a reservation or a cancellation, or a `SELECT ... FOR UPDATE`
@@ -2716,7 +2953,7 @@ troubleshooting table covers other machines.
 ```text
 .
 ├── README.md
-├── docker-compose.yml                  local PostgreSQL 18 (Step 2); Redis joins in Phase 3
+├── docker-compose.yml                  local PostgreSQL 18 (Step 2) and Redis 8, the optional cache (Step 16)
 ├── .env.example                        template for the git-ignored .env
 ├── .github/workflows/backend-ci.yml    CI: build and every test on GitHub Actions (Step 11)
 ├── docs/
@@ -2732,6 +2969,7 @@ troubleshooting table covers other machines.
 │       │   ├── StudyRoomApplication.java
 │       │   ├── auth/                    login (Step 6), registration and password rules (Step 7)
 │       │   ├── user/  room/  reservation/  availability/
+│       │   ├── cache/                   the Redis cache's settings, client adjustments, circuit breaker (Step 16)
 │       │   ├── security/                Spring Security, JWT issuing and validation, CurrentUser
 │       │   ├── config/                  Clock, JPA auditing, OpenAPI
 │       │   ├── common/                  persistence base class; error handling, shared web types
@@ -2744,11 +2982,12 @@ troubleshooting table covers other machines.
 │       │                                support/ = Testcontainers config, test clock, token helpers,
 │       │                                HTTP client, the booking tests' context and fixture, held
 │       │                                transactions and lock waits for staged races, the race runner
-│       │                                and the reservation invariants (Step 14)
+│       │                                and the reservation invariants (Step 14), the Redis container,
+│       │                                the cache tests' context and the TCP proxy (Step 16)
 │       └── test/resources/config/       test-only settings, such as the test signing key
 ├── frontend/                            (Phase 4) Vite + React + TypeScript
 └── benchmarks/                          k6 workloads, their runner and recorded results (Step 14);
-                                         cache comparisons in Phase 3
+                                         cache comparisons in Step 17
 ```
 
 ## 15. Roadmap
@@ -2786,6 +3025,13 @@ troubleshooting table covers other machines.
 | 14 | Concurrency at scale and reliability: bursts of 20 to 100 requests and mixed races with independent invariant checks (§7.7); opening-hours changes that respect reservations (§7.10); bounded lock waits, 503 for an exhausted pool, retries counted (§7.11); reproducible k6 benchmarks with measured results, the pool size and the lock bound's cost decided by them (§7.12) | Done |
 | 15 | Check-in with a configurable window in elapsed time (§8.1); the scheduled lifecycle job: no-shows and completions in batched, `SKIP LOCKED` statements served by the existing GiST indexes, safe on any number of instances, catching up after downtime, a refused row isolated, counts logged and measured (§8.2); the version in reservation responses; the races of §8.4 | Done |
 
+**Phase 3 steps**
+
+| Step | Scope | Status |
+|---|---|---|
+| 16 | The optional Redis cache of seat availability (§9.2): Redis 8 in Docker Compose, off by default; cache-aside with every rule checked on every request; keys by room and instants; a 15-second TTL; invalidation after every committed change by room generations, so a late write can't bring stale data back and no key is ever scanned; concurrent misses sharing one query; several instances; fallback to PostgreSQL, bounded timeouts, a circuit breaker and deferred invalidations when Redis fails; metrics | Done |
+| 17 | Benchmarks of availability with the cache on and off | Planned |
+
 ## 16. Risks and trade-offs
 
 | Risk | Mitigation |
@@ -2793,7 +3039,7 @@ troubleshooting table covers other machines.
 | Simultaneous conflicting inserts deadlock (`40P01`), and the resulting `CannotAcquireLockException` would become HTTP 500 | Measured in Step 12 (§7.3): in a simultaneous race of 8 transactions for one seat, all 7 losers were aborted by the deadlock detector, about a second apart, and none got `23P01`. Resolved in Step 13: bookings lock the student, the room and the seat in that order first, so they queue and get a `23P01` at once (8 requests at once through the API: no deadlock, no 5xx); a booking that's aborted anyway, by a writer outside the lock order, is retried in a new transaction, at most 3 attempts, then answered 503 (`BookingConcurrencyIT` stages a real deadlock); and any `PessimisticLockingFailureException` nothing retried is a 503, not a 500. |
 | A booking request's retries add latency, and its 503 when they run out isn't a decision | Retries happen only for `40P01` and `40001`, which the lock order makes rare: none occurred in the API races. The waits are short (at most 500 ms each, jittered) and bounded (3 attempts). A 503 says nothing was saved; the client sends the request again. |
 | Concurrency tests that end up measuring the connection pool instead of the database | Assert outcomes, never timings. The suite on the application's own resources keeps every burst within them (100 requests drain in well under the pool's 5-second wait), and the pool's limits are tested on purpose, in a context of their own with a pool of 3 (`ConstrainedResourcesIT`, §7.7) |
-| Benchmark noise on a developer laptop, where k6, the application and the database's VM share one CPU; small datasets understate cache benefits | Step 14: warm-up runs, three measured runs per configuration with medians and ranges, comparisons made back to back in one session, the hardware and settings recorded, raw output committed (§7.12). Effects smaller than a workload's run-to-run spread aren't claimed. The cache benchmarks of Phase 3 add synthetic history at realistic volume. |
+| Benchmark noise on a developer laptop, where k6, the application and the database's VM share one CPU; small datasets understate cache benefits | Step 14: warm-up runs, three measured runs per configuration with medians and ranges, comparisons made back to back in one session, the hardware and settings recorded, raw output committed (§7.12). Effects smaller than a workload's run-to-run spread aren't claimed. The cache benchmarks (Step 17) add synthetic history at realistic volume; until they run, no cache speed-up is claimed (§9.2). |
 | A token issued before a role change or a disabled account kept its old rights for up to 60 minutes | Resolved in Step 6.1: every authenticated request reads the account's role and enabled flag from PostgreSQL, so changes apply to the very next request (§10.6) |
 | A single token can't be revoked before it expires, for example after a logout or when one device's token is stolen. Disabling the account stops all its tokens, but nothing narrower exists. | Short lifetime (60 minutes). Logout, refresh tokens and per-token revocation (a `jti` deny list, or a per-account token version checked in the same lookup) are decided in Phase 4. |
 | Every authenticated request costs one database query, and while PostgreSQL is unavailable every authenticated request fails (500) and logs an error with its stack trace | A single primary-key lookup in a short read-only transaction; anonymous and invalid tokens cost none. Failing closed is the intent. No cache, because a cache would reintroduce staleness; the cost is measured in Phase 3. The health check reports the outage (503). A lookup that only found the pool exhausted answers 503 `SERVER_BUSY` instead (Step 14, §7.11). |
@@ -2848,6 +3094,12 @@ troubleshooting table covers other machines.
 | The administrators' search without a user or seat filter reads the whole `reservation` table, and paging deep into it costs `OFFSET` | Bounded pages (at most 50, page 10,000), and administrators normally filter. An index on `start_time` (a new migration) can follow if `EXPLAIN` on real volumes asks for it; no figure is claimed. |
 | A burst of requests larger than the connection pool (10 at the time) waits for connections, up to 5 seconds, and a request that got none failed with a 500 | Resolved in Step 14 (§7.11): it gets 503 `SERVER_BUSY` with `Retry-After`, never a 409 or a 500, and the pool recovers by itself (`ConstrainedResourcesIT`). Bookings hold a connection for milliseconds (§7.12), so the benchmarks' bursts of 100 queued for connections without one timeout; a burst that outlasts the 5-second wait gets the 503 by design. |
 | The pool's size (20) was chosen from measurements on one laptop, where k6, the application and the database's VM share the CPU and every round trip crosses into the VM | It's a setting (`spring.datasource.hikari.maximum-pool-size`, or `SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE`), per instance, and `run-benchmarks.ps1 -Plan pool` repeats the comparison on other hardware. What the measurements show holds beyond this machine: past the point where connections mostly wait for each other's locks (one contended seat), more connections only lengthen the queue (§7.12). |
+| A cached availability answer can be stale when its invalidation is lost: Redis unreachable from one instance while others still read it, an instance dying between its commit and its invalidation, a change made outside the application | Bounded by the TTL (15 s) after the entry was written; a deferred invalidation ends it sooner when the instance lives on (§9.2). Availability is informational: PostgreSQL decides every booking, so the worst case is a 409, or a freed seat shown as taken for those seconds. |
+| Invalidation runs in the transaction's after-commit phase, while its database connection is still checked out | One `SET` per room, bounded by the 250 ms command timeout, and skipped at once while the circuit breaker is open, so a hung Redis holds a connection that long once per backoff, not on every change. Deferring the invalidation to another thread would return the connection sooner, but would answer the request before its change is visible. |
+| Concurrent misses are shared per instance only, so N instances can still send N identical queries when a room's answers are invalidated | No distributed lock, on purpose: it would add a failure mode for a few queries. Each instance sends at most one per interval and generation. |
+| Every booking in a room invalidates every cached interval of that room, so a busy room's answers are often misses | Generations make the invalidation one `SET` whatever the number of intervals, which correctness needs more than precision. Finer invalidation (by interval or day) would need to know which entries a change touches; Step 17 measures whether it's worth it. |
+| A Redis that persists snapshots and is restored could bring back an old generation with its entries | The development Redis persists nothing; a Redis for this cache shouldn't either. Generations are random, so a lost or expired generation key never revives old entries. |
+| During an outage, Lettuce logs its reconnection attempts itself: an INFO line, and a WARN with a stack trace when an attempt fails, at most once every 5 seconds (the rest at DEBUG) | Left as is: it's the client's own view of the outage, next to the cache's single WARN line, and bounded. |
 | Administrators can book seats for themselves | Deliberate: they book under the same rules and quota as students, for their own account only; acting on someone else's reservation needs `/api/v1/admin/reservations`. |
 | The `OVERLAPPING_RESERVATION` detail says "You already have ...", wrong if an administrator ever books on a student's behalf | No such operation exists: every booking is the caller's own. A booking on behalf would need its own wording. |
 | Who changed a room is recorded only in the application log (`Admin 1 updated room 11 (version 1 -> 2)`), not in the database | Enough while one team runs the system. An audit table, written in the same transaction, would make it queryable and tamper-evident. A reservation's cancellation records who and when on the row itself (Step 12). |

@@ -10,6 +10,7 @@ import java.time.Clock;
 import java.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
@@ -34,12 +35,15 @@ class ReservationService {
     private final BookingPolicy policy;
     private final Clock clock;
     private final EntityManager entityManager;
+    private final ApplicationEventPublisher events;
 
-    ReservationService(ReservationRepository reservations, BookingPolicy policy, Clock clock, EntityManager entityManager) {
+    ReservationService(ReservationRepository reservations, BookingPolicy policy, Clock clock, EntityManager entityManager,
+            ApplicationEventPublisher events) {
         this.reservations = reservations;
         this.policy = policy;
         this.clock = clock;
         this.entityManager = entityManager;
+        this.events = events;
     }
 
     /**
@@ -76,6 +80,8 @@ class ReservationService {
      *       is caught by its version: the {@code UPDATE ... WHERE version = ?} of the one that comes
      *       second matches no row, and it gets 409 {@code OPTIMISTIC_LOCK_CONFLICT}. Exactly one
      *       cancellation is ever recorded.</li>
+     *   <li>It announces {@link SeatOccupancyChanged}, acted on once the transaction has committed: the
+     *       availability cache invalidates the room then.</li>
      * </ul>
      *
      * @throws ResourceNotFoundException if the caller has no reservation with this id
@@ -98,6 +104,8 @@ class ReservationService {
         }
         reservation.cancel(entityManager.getReference(User.class, caller.id()), null, now);
         reservations.flush();
+        events.publishEvent(SeatOccupancyChanged.inRoom(reservation.getSeat().getRoomId(),
+                SeatOccupancyChanged.Cause.CANCELLATION));
         log.info("User {} cancelled their reservation {}", caller.id(), id);
         return ReservationResponse.of(reservation);
     }
@@ -122,7 +130,8 @@ class ReservationService {
      * </ul>
      *
      * <p>Logged at debug level only: a check-in is the normal course of a reservation, unlike a
-     * cancellation.
+     * cancellation. It announces nothing either: a checked-in reservation takes its seat exactly as
+     * the confirmed one did, so what's free doesn't change.
      *
      * @throws ResourceNotFoundException if the caller has no reservation with this id
      * @throws ResourceConflictException {@code INVALID_STATUS_TRANSITION}, {@code CHECK_IN_TOO_EARLY} or
