@@ -1,0 +1,97 @@
+/*
+ * Design tokens: one palette, one type scale, one spacing scale for the whole app.
+ * Text colours meet WCAG AA contrast (4.5:1) on the surfaces they're used on.
+ */
+:root {
+  /* Navy: the library's identity, headers and primary actions */
+  --navy-950: #081a33;
+  --navy-900: #0d2140;
+  --navy-800: #13294b;
+  --navy-700: #1d3a66;
+  --navy-600: #2a4d80;
+  --navy-100: #e3eaf4;
+  --navy-50: #f2f5fa;
+
+  /* Teal: the accent, for selection and positive emphasis */
+  --teal-800: #115e59;
+  --teal-700: #0f766e;
+  --teal-600: #0d9488;
+  --teal-300: #5eead4;
+  --teal-100: #ccfbf1;
+  --teal-50: #f0fdfa;
+
+  /* Neutrals */
+  --gray-900: #142033;
+  --gray-700: #3b4757;
+  --gray-600: #556274;
+  --gray-500: #6b7787;
+  --gray-300: #c9d2de;
+  --gray-200: #dde3ec;
+  --gray-100: #edf1f6;
+  --gray-50: #f6f8fb;
+
+  /* Status */
+  --green-800: #166534;
+  --green-700: #15803d;
+  --green-100: #dcfce7;
+  --green-50: #f0fdf4;
+  --amber-800: #92400e;
+  --amber-700: #b45309;
+  --amber-100: #fef3c7;
+  --amber-50: #fffbeb;
+  --red-800: #991b1b;
+  --red-700: #b91c1c;
+  --red-600: #dc2626;
+  --red-100: #fee2e2;
+  --red-50: #fef2f2;
+  --blue-800: #1e40af;
+  --blue-700: #1d4ed8;
+  --blue-100: #dbeafe;
+  --blue-50: #eff6ff;
+
+  /* Roles */
+  --color-background: var(--gray-50);
+  --color-surface: #ffffff;
+  --color-border: var(--gray-200);
+  --color-border-strong: var(--gray-300);
+  --color-text: var(--gray-900);
+  --color-text-muted: var(--gray-600);
+  --color-link: var(--teal-700);
+  --color-primary: var(--navy-800);
+  --color-primary-hover: var(--navy-700);
+  --color-accent: var(--teal-700);
+  --color-accent-hover: var(--teal-800);
+
+  /* Type */
+  --font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.875rem;
+  --font-size-md: 1rem;
+  --font-size-lg: 1.125rem;
+  --font-size-xl: 1.375rem;
+  --font-size-2xl: 1.75rem;
+  --line-height: 1.55;
+
+  /* Space */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 2.5rem;
+  --space-8: 3rem;
+
+  /* Shape */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 999px;
+  --shadow-sm: 0 1px 2px rgb(16 24 40 / 6%), 0 1px 3px rgb(16 24 40 / 8%);
+  --shadow-md: 0 6px 16px rgb(16 24 40 / 8%), 0 2px 4px rgb(16 24 40 / 6%);
+  --shadow-lg: 0 20px 40px rgb(8 26 51 / 18%);
+  --focus-ring: 0 0 0 3px rgb(13 148 136 / 45%);
+
+  --content-width: 1180px;
+  --header-height: 64px;
+}

@@ -18,12 +18,15 @@ hardened it under load: bursts of up to 100 concurrent requests in the test suit
 changes that respect reservations (§7.10), a bound on every booking's lock waits, and 503 for an
 exhausted connection pool (§7.11), with reproducible k6 benchmarks and their measured results (§7.12).
 Step 15 added check-in and the scheduled lifecycle job, which records no-shows and completions (§8),
-completing Phase 2. Phase 3 has begun: Step 16 added the optional Redis cache of seat availability,
+completing Phase 2. In Phase 3, Step 16 added the optional Redis cache of seat availability,
 off by default, with invalidation after every committed change, safe on any number of instances, and
 answering from PostgreSQL whenever Redis can't (§9.2). Step 17 measured it, caching off against
 caching on, and moved its invalidation after the transaction's connection is back in the pool, which
 the measurements called for (§9.2, and `docs/performance/redis-benchmark.md`); Redis became optional
-in Docker Compose (§5). Anything described here as planned doesn't exist yet.
+in Docker Compose (§5), completing Phase 3. Phase 4 has begun: Step 18 added the student web app, a
+React and TypeScript client of the API on the API's own origin, which keeps its token in memory and
+works in the library's time zone; the backend didn't change for it (§14). Anything described here as
+planned doesn't exist yet.
 
 ## Contents
 
@@ -40,9 +43,10 @@ in Docker Compose (§5). Anything described here as planned doesn't exist yet.
 11. [API conventions and errors](#11-api-conventions-and-errors)
 12. [Time handling](#12-time-handling)
 13. [Testing strategy](#13-testing-strategy)
-14. [Repository layout](#14-repository-layout)
-15. [Roadmap](#15-roadmap)
-16. [Risks and trade-offs](#16-risks-and-trade-offs)
+14. [Frontend](#14-frontend)
+15. [Repository layout](#15-repository-layout)
+16. [Roadmap](#16-roadmap)
+17. [Risks and trade-offs](#17-risks-and-trade-offs)
 
 ## 1. Goals and scope
 
@@ -79,8 +83,9 @@ made through the booking API.
 ## 3. System overview
 
 ```text
-  React + TypeScript SPA (Vite): student booking UI, admin dashboard
-          |  JSON over HTTP, "Authorization: Bearer <JWT>", errors as problem+json
+  React + TypeScript SPA (Vite): student booking UI (Step 18); admin dashboard (planned)
+          |  JSON over HTTP on the app's own origin (/api proxied to the backend),
+          |  "Authorization: Bearer <JWT>", errors as problem+json
           v
 +--------------- Spring Boot 4.1 modular monolith (Java 21) ---------------+
 | Security filter chain: JWT validation, account lookup, role rules        |
@@ -155,7 +160,7 @@ made through the booking API.
 | Integration tests | Testcontainers 2.0.5 | Real PostgreSQL 18.6 (Step 3), and real Redis 8.10.3 for the cache tests (Step 16), each a plain `GenericContainer`. No H2, no embedded Redis. |
 | Cache *(Step 16, optional)* | Redis 8.10.3 (`redis:8.10.3-alpine`), Spring Data Redis 4.1 with Lettuce 7.5, through `spring-boot-starter-data-redis` | Off by default (`studyroom.cache.enabled`). Redis Open Source, self-hosted: no paid service. 8.10.3 is the latest 8.x release, a security fix (2026-10-26). |
 | Load testing *(Phase 3)* | k6 | |
-| Frontend *(Phase 4)* | React, TypeScript, Vite | |
+| Frontend *(Step 18)* | React 19.3, TypeScript 5.9 (strict), Vite 7.3, React Router 7, TanStack Query 5, `temporal-polyfill` 1.0 (the `Temporal` API); CSS Modules with design tokens | No UI framework. Tests: Vitest 4, React Testing Library, MSW 2, Playwright 1.64 (§14.8). Every version pinned exactly, with `package-lock.json`. |
 | CI | GitHub Actions | `.github/workflows/backend-ci.yml` (Step 11): the Maven build with every test, Testcontainers on GitHub's `ubuntu-24.04` runner (§13.1) |
 
 **Why not H2 for tests?** H2 doesn't support PostgreSQL exclusion constraints or range types. Tests
@@ -665,7 +670,7 @@ Reservation * ── 0..1 User   cancelledBy: @ManyToOne(LAZY), cancelled_by
 | `existsNotEndedOnSeat(seatId, now)`, `existsNotEndedInRoom(roomId, now)` (Step 13) | Whether an active reservation that hasn't ended blocks a deactivation | The index of `reservation_seat_no_overlap`; for a room, once per seat of the room |
 | `findOccupiedSeatIdsOfRoom(roomId, from, to)` (Step 13) | The ids of the room's seats with an active reservation overlapping `[from, to)`: availability | The same, once per seat of the room |
 | `findOwnedById(id, userId)`, `findWithSeatAndRoomById(id)` (Step 13) | One reservation with its seat and room, scoped to its owner or not | `reservation_pkey` |
-| `findAll(specification, page)` (Step 13) | Filtered, sorted, paged lists, with seats and rooms fetched (`ReservationSpecifications`) | Filtered, sorted and paged in SQL; the plans aren't checked (an administrators' list without a user or seat filter reads the table, §16) |
+| `findAll(specification, page)` (Step 13) | Filtered, sorted, paged lists, with seats and rooms fetched (`ReservationSpecifications`) | Filtered, sorted and paged in SQL; the plans aren't checked (an administrators' list without a user or seat filter reads the table, §17) |
 
 - **No query decides a conflict.** A query sees committed rows only, so between a query and an
   insert another transaction can commit (§7.1). The overlap queries exist to show and explain
@@ -1155,7 +1160,7 @@ exactly; a fixed offset of -08:00 would read its end as 02:00, one of -07:00 its
 night they go back, a reservation from the second 01:00 (-08:00) starts at local 01:00, so an opening at
 01:30 leaves it out, which a comparison of instants (01:30 at -07:00 is earlier) would miss.
 `OpeningHoursChangeIT` covers both nights, found from the zone's rules. The JVM and PostgreSQL apply
-the zone from their own time-zone databases, which must agree (§16).
+the zone from their own time-zone databases, which must agree (§17).
 
 ### 7.11 Resource limits: the connection pool, lock waits, and 409 versus 503 (Step 14)
 
@@ -2113,7 +2118,7 @@ valid token reads the account from PostgreSQL before any rule is checked.
     goes back to the pool before the controller runs.
   - Anonymous requests and invalid tokens never reach the database, so a forged token costs a
     signature check and nothing more.
-  - There's deliberately no cache: any cache would bring back the staleness this removes (§16).
+  - There's deliberately no cache: any cache would bring back the staleness this removes (§17).
 - **Consistency.** The lookup commits before the controller starts its own transaction. A change
   committed in between, a window of milliseconds, applies from the next request, with one exception
   where it matters most: a booking reads the account again under its row lock (Step 13, §7.3), so it
@@ -2147,8 +2152,10 @@ valid token reads the account from PostgreSQL before any rule is checked.
     return for those endpoints.
 - **Spring Security's default headers are kept:** `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY`, `Cache-Control: no-cache, no-store`, and HSTS over HTTPS.
-- **CORS isn't configured,** so browsers refuse cross-origin calls. The frontend (Phase 4) will
-  allow exactly its own origin.
+- **CORS isn't configured,** so browsers refuse cross-origin calls, and the frontend needs none: it
+  calls the API on its own origin, through Vite's proxy in development and a reverse proxy in a
+  deployment (§14.1). A CORS rule would only be needed for an app served from another origin, and
+  then for exactly that origin.
 
 ### 10.8 Security errors
 
@@ -2716,7 +2723,7 @@ leading column of `seat_room_label_unique`, and the list's predicates run on the
 
 **Audit trail.** Every change is logged at INFO with the administrator's account id and the version
 transition, such as `Admin 1 updated room 11 (version 1 -> 2)`, or "nothing to change". The log is
-the only record of who changed what (§16).
+the only record of who changed what (§17).
 
 **OpenAPI.** Both controllers declare 401 and 403 for every operation, and each operation its 400,
 404 and 409 as `application/problem+json`. `CurrentUser` arguments are left out of the document
@@ -2982,6 +2989,8 @@ each.
 - **The suite is self-contained.** It reads no `.env`, needs no running database and no IDE, and
   embeds no machine-specific path; Docker is the only prerequisite. CI runs it on Linux unchanged
   (§13.1).
+- **The frontend has tests of its own** (Step 18): component tests against a fake of the API's
+  contract, and browser smoke tests against the real backend (§14.8).
 
 ### 13.1 Continuous integration (Step 11)
 
@@ -3008,7 +3017,187 @@ showed that the wrapper needs `unzip` on Linux: without it, it downloads Maven's
 SHA-256 isn't the configured one, and stops. GitHub's runner image has `unzip`; the README's
 troubleshooting table covers other machines.
 
-## 14. Repository layout
+## 14. Frontend
+
+Step 18 added the student-facing web app in `frontend/`: React 19 and TypeScript (strict) on Vite.
+Students sign in or register, browse rooms, choose a time, see the free seats, book, check in, cancel
+and read their history. It's a client of the API in §11 and nothing more. **The backend decides**
+every booking, cancellation and check-in; the app offers the choices the rules allow and explains the
+server's answers. It has no administrators' screens (Step 19), and Step 18 changed nothing in the
+backend.
+
+### 14.1 One origin
+
+```text
+  browser ── http://localhost:5173 ──> Vite dev server ──┬─ /            the app (index.html, modules)
+                                                          └─ /api/...    proxied to http://localhost:8080
+```
+
+- The app calls `/api/v1/...` on its own origin. In development, Vite's proxy forwards `/api` to
+  Spring Boot (`STUDYROOM_API_PROXY_TARGET`, read by Vite's configuration only, never shipped to the
+  browser); `vite preview` does the same for the production build.
+- So the backend needs no CORS rule (§10.7), and the bearer token is only ever sent to the origin that
+  served the app. Requests carry no cookies (`credentials: 'omit'`) and bypass the HTTP cache.
+- A deployment must keep this shape: a reverse proxy serving the built files, forwarding `/api` to the
+  backend, and answering every other path with `index.html`. Nothing is deployed yet.
+
+### 14.2 Structure
+
+| Directory | Contents |
+|---|---|
+| `src/api/` | The typed client (`client.ts`), the DTOs as the Java records define them (`types.ts`), `ApiError` and the messages for each error code, one function per endpoint, and the TanStack Query hooks and keys (`queries.ts`) |
+| `src/auth/` | The in-memory session store, its React provider, the route guards, the client's session hooks |
+| `src/time/` | Library time with `Temporal`: the slot grid, intervals, the booking rules in the server's order, the check-in and cancellation windows, formatting |
+| `src/components/` | `ui/`: buttons, fields, alerts and empty states, the confirmation dialog, pagination, icons. `layout/`: the signed-in layout and the sign-in layout |
+| `src/features/` | `rooms/` (labels, cards, the search in the URL), `booking/` (the time choice, the seat map, the booking panel), `reservations/` (status, summaries, check-in and cancellation), `auth/` (form validation) |
+| `src/pages/` | One component per route, and the component tests |
+| `src/test/` | The fake API (MSW handlers), the test setup, render helpers |
+| `e2e/` | Playwright's browser tests against the real backend |
+
+- **Server state lives in TanStack Query**, nowhere else. Keys are hierarchical, `['rooms', 'list',
+  search]`, `['rooms', 'availability', roomId, start, end]`, `['reservations', 'detail', id]`, so a change
+  invalidates exactly what it affects. After a booking, cancellation or check-in, the reservation
+  returned replaces its cached copy (its `version` is the newer one), and the reservation lists and that
+  room's availability are fetched again. A 409 or 404 from a change refetches the reservation and the
+  lists. Lists keep the previous page on screen while the next loads. Queries are retried once, only for
+  a network error or a 503; changes are never retried automatically, since a retried booking could
+  succeed twice in the student's eyes.
+- **The session** is a small external store read with `useSyncExternalStore`; everything else is local
+  component state or the URL. The rooms search (filters, sort, page, size), the reservation views and
+  the chosen date, start and length are URL parameters, validated when read: values the backend would
+  refuse are dropped, not sent.
+
+### 14.3 Authentication
+
+- Signing in posts to `POST /api/v1/auth/login`, then reads the account from `GET /api/v1/users/me`
+  with the new token. Registration (`POST /api/v1/auth/register`, exactly its three members) creates
+  the account, then signs in with it. There's no other authentication: no refresh endpoint, no cookie.
+- **The token is kept in memory only.** Not in `localStorage` or `sessionStorage`, where any script
+  running in the page could read it, and not in a cookie, which the backend doesn't use and which would
+  need CSRF protection (§10.7). The cost is that a reload or a new tab needs a new sign-in; the sign-in
+  page says so.
+- **The session ends** at the token's expiry (`expiresIn` from the login, 60 minutes by default) by a
+  timer, and at the first 401 the API gives for that token. The client calls back with the token it
+  sent, so a late 401 for an older token can't end a newer session. Ending a session clears every cached
+  response, and the sign-in page says why it's shown.
+- **The guards** send a visitor without a session to `/login`, remembering the page, and a signed-in
+  student away from the sign-in pages, back to that page. Only paths of this app are accepted as a
+  return address (a `/` followed by neither `/` nor a backslash, which browsers read as `//`), so a
+  crafted link can't redirect elsewhere.
+- **Nothing here authorizes.** The guards are for navigation; the API checks every request. A student's
+  token on an administrators' endpoint gets 403 `ACCESS_DENIED`, which the verification of Step 18
+  checked through the proxy.
+- **Alternatives considered.** Web storage survives reloads but exposes the token to any injected
+  script. A refresh token in an `HttpOnly`, `SameSite=Strict` cookie scoped to a refresh endpoint would
+  restore sessions safely, but it's a backend change with CSRF protection for that endpoint, left for
+  later in Phase 4 (§17).
+
+### 14.4 Errors
+
+- `apiRequest` turns every failed response into an `ApiError`: its HTTP status, the problem document's
+  `code`, `detail` and `fieldErrors`, and `Retry-After`. A response without a problem body falls back on
+  its status; a failed connection is `NETWORK_ERROR` (status 0); an aborted request (a page left) is
+  not an error.
+- Pages show a message written for each code (`errorMessages.ts`): `SEAT_ALREADY_RESERVED`,
+  `RESERVATION_LIMIT_REACHED`, `OVERLAPPING_RESERVATION`, the five time rules, the cancellation and
+  check-in refusals, `OPTIMISTIC_LOCK_CONFLICT`, `TEMPORARILY_UNAVAILABLE` and `SERVER_BUSY` (with the
+  wait from `Retry-After`), 401, 403, 404. The server's `detail` is shown only where it names exact
+  times (`BEYOND_BOOKING_HORIZON`, `CHECK_IN_TOO_EARLY`, `CHECK_IN_TOO_LATE`); a 5xx never shows any
+  detail. Field errors are shown next to their fields.
+- Loading, empty and failed states are explicit on every page, each failure with a way to try again.
+
+### 14.5 Booking, check-in and cancellation
+
+- **The time choice** (`chooseInterval`) offers today and the horizon's days; on the chosen day, the
+  grid times within the opening hours that haven't passed, aren't beyond the horizon and exist on that
+  day (a grid time skipped by the spring change isn't offered); and the lengths that pass the rules,
+  checked in the server's order (§7.3): `INVALID_TIME_RANGE`, `RESERVATION_TOO_LONG`,
+  `START_TIME_IN_PAST`, `BEYOND_BOOKING_HORIZON`, `OUTSIDE_OPENING_HOURS`. A date without times left is
+  shown and disabled.
+- **Availability** is fetched for the chosen interval, cached for 10 seconds under the room and the two
+  instants, and said to be a snapshot: only the booking decides (§9).
+- **Booking** takes a confirmation in a dialog. The confirm button is disabled while the request runs,
+  and a guard set at the first click ignores a second one before React re-renders, so a double click
+  books once (tested, and the test fails without the guard). A refusal is explained in place; a seat
+  taken in the meantime clears the choice and reloads the seat map.
+- **Check-in and cancellation** are offered only when the mirrored rules say they could succeed:
+  cancellation while the reservation is `CONFIRMED` and the start is more than the cutoff away;
+  check-in from `opens-before` before the start to `closes-after` after it, both included, and never
+  once it has ended (§8.1). Otherwise the page says when the window opens or when it closed. Cancelling
+  asks first, with the safe button focused. **Nothing happens on its own:** the app never checks in
+  automatically. The page's clock ticks every 15 to 30 seconds, so windows open and close on screen;
+  the lower bound of "upcoming" lists is fixed when a page opens, so the ticking doesn't refetch them.
+- **Stale state.** If the reservation changed elsewhere (the library cancelled it, the lifecycle job
+  recorded a no-show), the server's 409 is shown together with the reservation as it now is. The
+  actions panel stays mounted across that reload, so neither an outcome nor a refusal disappears with
+  the old status (a bug the component tests found during Step 18).
+- **The rules are mirrored, not fetched.** No endpoint publishes them, so the app is configured with the
+  same values (`VITE_LIBRARY_TIME_ZONE`, `VITE_BOOKING_*`, `VITE_CHECK_IN_*`, defaults equal to
+  `studyroom.booking.*`), validated when it starts. They guide only; the server's checks decide (§17).
+
+### 14.6 Time
+
+- Times are chosen and shown in the library's time zone, whatever the browser's: a reservation happens
+  at the library. The display adds the zone's abbreviation (PST, PDT).
+- The app uses the `Temporal` API through `temporal-polyfill`. JavaScript's `Date` has no arithmetic in
+  a named time zone. `Temporal` has, and its semantics match `java.time`: a date and wall-clock time
+  become a `ZonedDateTime` with the "compatible" disambiguation, which moves a time skipped in spring
+  forward by the gap and gives a repeated autumn time its earlier offset, as Java's
+  `ZonedDateTime.of` does; lengths are elapsed time; the horizon adds calendar days.
+- Requests carry instants with explicit offsets (`2026-11-20T10:00:00-08:00`), encoded in query strings
+  (`+` as `%2B`); responses (UTC) are converted back to library time.
+- The browser's time-zone data decides library time in the app, the JVM's on the server. Both follow
+  the IANA database; since every request names its instants, a disagreement around a rule change could
+  only make the server refuse a time, never book a wrong one (§17).
+
+### 14.7 Accessibility and design
+
+- Semantic structure: landmarks, one `h1` per page and headings in order, real links and buttons,
+  labelled fields with their hints and errors announced (`aria-describedby`, `aria-invalid`), groups
+  with legends, the seat map as labelled groups of toggle buttons (`aria-pressed`) whose names say free,
+  taken or unknown, and power outlet or window, not only as colours.
+- Focus: a skip link; after navigating, the new page starts at its top with the focus on its content,
+  without scrolling it under the sticky header (found in the browser while taking the screenshots);
+  the dialog takes the focus, traps Tab, closes on Escape unless a request is running, and gives the
+  focus back.
+- Results, counts and outcomes are announced (`role="status"`, `role="alert"`); visible focus rings;
+  `prefers-reduced-motion` respected. `eslint-plugin-jsx-a11y` runs with the lint.
+- A light theme in navy and teal from design tokens (`styles/tokens.css`) through CSS Modules, no UI
+  framework. Layouts adapt from phone width up: the navigation folds into a menu, and the browser test
+  checks at 390 pixels that the dashboard, the rooms, a room and the reservations don't scroll sideways.
+
+### 14.8 Testing
+
+| Level | Tooling | Runs with | What it covers |
+|---|---|---|---|
+| Unit | Vitest | `npm test` | Library time across both daylight-saving changes and the horizon's edges; the check-in and cancellation windows at their boundaries; seat rows; form validation as the backend's rules; the API client (bearer token, `%2B` encoding, problem parsing, `Retry-After`, network errors, a 401 ending only the session whose token it refused) |
+| Component | Vitest, React Testing Library, user-event, MSW | `npm test` | Every page, rendered with its routes, guards and layout against a fake of the API (`src/test/fakeApi.ts`): the backend's paths, parameters, status codes and problem documents, bearer tokens checked. The tests assert what the app sent (exact query strings, exact booking bodies with offsets) and what the student sees: sign-in and registration, expired and refused tokens, filters, sorting and paging in the URL, availability and the seat map, every booking refusal, a double click, cancellation and check-in at their edges with stale 409s, the history views, empty, loading and error states, focus and keyboard behaviour |
+| Browser smoke | Playwright, Microsoft Edge | `npm run e2e` | The real stack, nothing mocked: sign-in, rooms filtered by the server, a booking for tomorrow, the dashboard, the reservation, its cancellation, the history, sign-out, a reload asking to sign in again; the pages at phone width; a check-in when given a reservation inside its window |
+
+- 122 unit and component tests in 12 files. Time is frozen (`Date`, which `Temporal.Now` reads) while
+  timers run, so the network and user events work, and the process runs in Asia/Tokyo so nothing passes
+  because the machine shares the library's zone.
+- The fake API is a test double, not a second backend: business rules stay the server's, and a test that
+  needs a specific refusal sets it up explicitly.
+- The browser tests read the account from `E2E_EMAIL` and `E2E_PASSWORD`, never from the code, and
+  record no traces or videos, which would contain the password and the token. They book and cancel a
+  real reservation, so they run against a development database only.
+- **Verified in Step 18** against the development backend and its PostgreSQL, caching off. The browser
+  booked and cancelled a seat, and the pages fit a phone-sized screen. No room was open at the time of
+  the run, so check-in was verified on a fixture row: a `CONFIRMED` reservation inside its window,
+  inserted for the test student and checked in through the app. The run then deleted exactly the
+  reservations it had created, and the demo data's fingerprint was unchanged. The password and tokens
+  appeared in none of the logs.
+
+### 14.9 Limitations
+
+- The session doesn't survive a reload and ends after 60 minutes (§14.3).
+- The booking rules are configured twice (§14.5).
+- Availability isn't pushed: the seat map is a snapshot until the time changes or the page reloads it.
+- English only; times only in the library's zone.
+- The frontend's checks aren't in CI yet (Phase 4's CI/CD step); they run with npm.
+
+## 15. Repository layout
 
 ```text
 .
@@ -3019,7 +3208,8 @@ troubleshooting table covers other machines.
 ├── docs/
 │   ├── architecture.md                 this document
 │   ├── adr/                            architecture decision records
-│   └── performance/                    the cache benchmarks' analysis (Step 17)
+│   ├── performance/                    the cache benchmarks' analysis (Step 17)
+│   └── screenshots/                    the web app, from the running development stack (Step 18)
 ├── infra/postgres/
 │   ├── initdb/                         database init scripts: 10-create-app-role.sql (Step 3)
 │   └── superuser.env.example           template for the git-ignored superuser password file (Step 6.1)
@@ -3047,12 +3237,15 @@ troubleshooting table covers other machines.
 │       │                                and the reservation invariants (Step 14), the Redis container,
 │       │                                the cache tests' context and the TCP proxy (Step 16)
 │       └── test/resources/config/       test-only settings, such as the test signing key
-├── frontend/                            (Phase 4) Vite + React + TypeScript
+├── frontend/                            the student web app (Step 18, §14): Vite + React + TypeScript
+│   ├── src/                             api/ auth/ time/ components/ features/ pages/ hooks/ styles/ test/
+│   ├── e2e/                             Playwright smoke tests against the running backend
+│   └── package.json  vite.config.ts  playwright.config.ts  .env.example
 └── benchmarks/                          k6 workloads, their runners and recorded results (Step 14;
                                          the cache comparisons, run-cache-benchmarks.ps1, Step 17)
 ```
 
-## 15. Roadmap
+## 16. Roadmap
 
 | Phase | Scope |
 |---|---|
@@ -3094,7 +3287,14 @@ troubleshooting table covers other machines.
 | 16 | The optional Redis cache of seat availability (§9.2): Redis 8 in Docker Compose, off by default; cache-aside with every rule checked on every request; keys by room and instants; a 15-second TTL; invalidation after every committed change by room generations, so a late write can't bring stale data back and no key is ever scanned; concurrent misses sharing one query; several instances; fallback to PostgreSQL, bounded timeouts, a circuit breaker and deferred invalidations when Redis fails; metrics | Done |
 | 17 | Benchmarks of the cache, caching off against on (`docs/performance/redis-benchmark.md`): repeated, diverse and mixed reads, contended and independent bookings, two instances, Redis slow, stopped and hung, cold and warm passes, with PostgreSQL's load per request; the invalidation moved after the connection's release, which they called for (§9.2); Redis optional in Docker Compose, and stopped cleanly (§5) | Done |
 
-## 16. Risks and trade-offs
+**Phase 4 steps**
+
+| Step | Scope | Status |
+|---|---|---|
+| 18 | The student web app (§14): sign-in and registration; rooms with filters, sorting and paging in the URL; availability and the seat map in library time; booking with a confirmation; check-in and cancellation within their windows; the dashboard and the history. One origin through a proxy, the token in memory, every error code explained. Component tests against a fake of the API's contract; browser smoke tests against the real backend | Done |
+| 19 | The administrators' dashboard | Planned |
+
+## 17. Risks and trade-offs
 
 | Risk | Mitigation |
 |---|---|
@@ -3119,7 +3319,10 @@ troubleshooting table covers other machines.
 | Spring MVC's debug logging would print rejected field values, passwords included | Resolved in Step 7: `ExceptionHandlerExceptionResolver` is pinned to INFO and request DTOs redact `toString()`; `AuthControllerTest` checks this with `org.springframework.web` at DEBUG. The servlet container's own debug logging still prints raw requests. |
 | One shared HS256 secret: whoever holds it can mint tokens for any role | Never in source or logs, at least 256 bits, checked at startup. Rotating it logs everyone out. Switch to an asymmetric key if another service must verify tokens. |
 | A rejected login's 401 carries no `WWW-Authenticate` challenge, which RFC 9110 asks of every 401 | The login doesn't use HTTP authentication, so no challenge applies; clients switch on `INVALID_CREDENTIALS`. Protected endpoints send RFC 6750 challenges. |
-| CORS isn't configured, so browsers refuse cross-origin calls | Deliberate until the frontend (Phase 4) settles its origin; then exactly that origin is allowed |
+| CORS isn't configured, so browsers refuse cross-origin calls | Resolved in Step 18 without a CORS rule: the frontend calls the API on its own origin, through a proxy (§14.1). A deployment must keep one origin, or allow exactly the app's. |
+| The web app's session is lost on a reload and ends after 60 minutes, because the token is kept in memory and the API has no refresh token | Deliberate (§14.3): storage that survives a reload is readable by any script injected into the page. The sign-in page says so, and the next sign-in returns to the page. A refresh token in an `HttpOnly`, `SameSite=Strict` cookie, with CSRF protection for its endpoint (§10.7), would restore sessions safely; it's a backend change for later in Phase 4. |
+| The booking rules are configured twice, the backend's settings and the web app's `VITE_*` copies, and could drift apart | The copies only guide which choices are offered; the server checks every request, and the app shows its refusal (tested for every code). The defaults are equal, and the app validates its copies when it starts. An endpoint publishing the rules would remove the copy. |
+| The browser's time-zone data decides library time in the web app, the JVM's on the server; around a rule change they could disagree | Both follow the IANA database. Every request names its instants with offsets, so a disagreement can only make the server refuse a time, never book a wrong one. |
 | Daylight-saving transitions break slot arithmetic | UTC storage, rules in the library's `ZoneId` (Step 13): durations in elapsed time, the horizon in calendar days, the grid and opening hours on the wall clock. Tests on both transition nights, found from the zone's rules, in a JVM running in another zone (§12). |
 | A client sends local times without an offset, or epoch numbers, and the server guesses | Refused: booking bodies need an ISO-8601 string with an offset (`IsoOffsetDateTimeDeserializer`), query parameters too; 400 names the member |
 | Line endings: CRLF breaks shell scripts in Linux containers and CI | `.gitattributes` enforces LF (CRLF only for `*.cmd`), and `mvnw` is stored executable. Checked in Step 11 on a Linux export of the commit: `mvnw` has LF endings and mode 755, `mvnw.cmd` CRLF. |

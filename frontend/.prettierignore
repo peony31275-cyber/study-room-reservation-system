@@ -1,0 +1,8 @@
+dist
+coverage
+node_modules
+package-lock.json
+playwright-report
+test-results
+# Markdown is written by hand, in the repository's style (compact tables), like the docs outside frontend/
+*.md

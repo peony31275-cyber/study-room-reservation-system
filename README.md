@@ -1,16 +1,16 @@
 # Study Room Reservation System
 
-A university library study room and seat reservation platform, built as a production-style Java
-backend. Students browse rooms, check seat availability and reserve seats for specific time slots.
-Administrators manage rooms, seats and reservations.
+A university library study room and seat reservation platform: a production-style Java backend, and
+a React web app for students. Students browse rooms, check seat availability and reserve seats for
+specific time slots. Administrators manage rooms, seats and reservations (through the API for now).
 
 The engineering focus is backend correctness. **PostgreSQL is the single source of truth for every
 booking decision:** overlapping bookings are rejected by database exclusion constraints, not by
 application checks. Redis is only a read cache and is never consulted when deciding whether a booking
 is allowed. Concurrency behavior is proven with integration tests against a real PostgreSQL database.
 
-> **Status: Phase 1 (foundation) and Phase 2 (the reservation engine) are complete, and Phase 3
-> (performance) has begun.**
+> **Status: Phase 1 (foundation), Phase 2 (the reservation engine) and Phase 3 (performance) are
+> complete, and Phase 4 (the product) has begun.**
 > Steps 1–11 (with the Step 6.1 security hardening) are done: the project skeleton, the local
 > PostgreSQL database, the persistence layer, the schema for user accounts, rooms, seats and
 > amenities, RFC 9457 error handling, stateless JWT security (login, `/users/me`, role-based access
@@ -31,14 +31,17 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 > [Availability cache (Redis)](#availability-cache-redis)). Step 17 measured it, caching off against
 > caching on, moved its invalidation after the database connection's release because the
 > measurements called for it, and made Redis optional in Docker Compose (see
-> [Performance](#performance)). Items marked *planned* below don't exist yet. See the
+> [Performance](#performance)). Step 18 added the web app for students: React, TypeScript and
+> Vite against the real API, in library time, with the token kept in memory (see
+> [Frontend](#frontend-the-student-web-app)). Items marked *planned* below don't exist yet. See the
 > [roadmap](#roadmap).
 
 **Contents:** [Technology stack](#technology-stack) ·
 [System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
 [PostgreSQL Docker setup](#postgresql-docker-setup) ·
 [Environment configuration](#environment-configuration) ·
-[Starting the backend](#starting-the-backend) · [Running the tests](#running-the-tests) ·
+[Starting the backend](#starting-the-backend) · [Frontend](#frontend-the-student-web-app) ·
+[Running the tests](#running-the-tests) ·
 [Continuous integration](#continuous-integration) ·
 [API documentation](#api-documentation-swagger-ui) · [Demo data](#demo-data-development-only) ·
 [Error responses](#error-responses) · [Security](#security) · [Browsing rooms](#browsing-rooms) ·
@@ -60,7 +63,7 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 | Testing | JUnit Jupiter 6, AssertJ, Mockito, Spring Boot Test, Testcontainers (real PostgreSQL 18, and real Redis 8 for the cache tests) |
 | Security | Spring Security 7 (OAuth2 resource server): stateless HS256 JWTs, BCrypt, `STUDENT` and `ADMIN` roles |
 | Cache | Redis 8.10 with Spring Data Redis (Lettuce): an optional cache-aside layer for seat availability, off by default, never authoritative |
-| Frontend *(planned)* | React, TypeScript, Vite |
+| Frontend | React 19 and TypeScript 5.9 (strict) on Vite 7; React Router 7, TanStack Query 5, the `Temporal` API (polyfill) for library time, CSS Modules; Vitest, React Testing Library, MSW and Playwright for its tests |
 | CI | GitHub Actions: the full Maven build, integration tests included, on every push and pull request to `main` |
 
 ## System architecture
@@ -71,7 +74,8 @@ controller → service → repository → entity, with shared building blocks in
 `config` and `cache`.
 
 ```text
-  Clients: Swagger UI, curl or PowerShell, later the React frontend (Phase 4)
+  Clients: the React web app for students (through its server's /api proxy, one origin),
+           Swagger UI, curl or PowerShell
                   |
                   |  JSON over HTTP, with "Authorization: Bearer <JWT>" (all but login and registration)
                   v
@@ -400,7 +404,53 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 
 The API docs exist only in the `dev` profile; see [API documentation](#api-documentation-swagger-ui).
 
+## Frontend: the student web app
+
+A React + TypeScript app for students (Step 18): sign in or register, browse and filter rooms, pick a
+time and see which seats are free, book with a confirmation, check in, cancel, and look back at every
+reservation. It's a client of the API above and nothing more: the backend decides every booking,
+cancellation and check-in, and the app explains its answers. Administrators' screens come in Step 19.
+
+| A room: time, seats, booking | At phone width |
+|---|---|
+| ![A room's page: the time picker, the seat map with a seat chosen, and the booking panel](docs/screenshots/room-details.png) | ![The same page on a phone-sized screen](docs/screenshots/mobile-room-details.png) |
+
+More screenshots (sign-in, the dashboard, rooms, the confirmation, a reservation, the history) are in
+[`docs/screenshots/`](docs/screenshots/), all taken from the app running against the development
+backend. There's no public demo.
+
+Run it next to the backend (port 8080; Redis isn't needed), with Node.js 20.19 or later:
+
+```powershell
+cd frontend
+npm ci
+npm run dev        # http://localhost:5173, with /api proxied to http://localhost:8080
+```
+
+- **One origin, no CORS.** The browser calls `/api/v1` on the app's own origin, and Vite's proxy
+  forwards it to Spring Boot. The backend needs no CORS rule, and the token is sent nowhere else. A
+  deployment needs the same shape: a reverse proxy in front of the built files and the API.
+- **The token stays in memory,** never in web storage or a cookie, so reloading the page signs you
+  out. The session also ends at the token's expiry (60 minutes) or at the API's first 401 for it, with
+  a notice, and the next sign-in returns to the page.
+- **Library time everywhere.** Dates and times are chosen and shown in the library's zone, whatever
+  the browser's, and sent with explicit offsets (`-08:00` in winter, `-07:00` in summer), correctly
+  across daylight-saving changes.
+- **The booking rules are mirrored, for guidance only.** The API has no endpoint for its rules, so the
+  app is configured with the same values (`VITE_*` settings, by default the backend's defaults) to offer
+  only valid times and to explain the check-in and cancellation windows. The server still checks every
+  request, and its refusals (a seat just taken, the reservation limit, a busy server) are explained.
+- **Tested at two levels:** 122 unit and component tests (Vitest, React Testing Library, MSW), the
+  pages against a fake of the API's contract, with time frozen at exact boundaries; and browser smoke
+  tests (Playwright, in Edge) against the real backend and database, with nothing mocked.
+
+Pages, configuration, design, tests and limitations: [frontend/README.md](frontend/README.md). The
+architecture: [docs/architecture.md §14](docs/architecture.md#14-frontend).
+
 ## Running the tests
+
+This section is the backend's. The frontend's tests run with npm in `frontend/`: `npm test`, and
+`npm run e2e` against a running backend (see [frontend/README.md](frontend/README.md#tests)).
 
 Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 
@@ -1882,9 +1932,11 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 ├── infra/postgres/
 │   ├── initdb/                  database init scripts (application role)
 │   └── superuser.env.example    template for the git-ignored superuser password file (container only)
-├── frontend/                    React + TypeScript app (Phase 4)
+├── frontend/                    the student web app (Step 18): React, TypeScript, Vite
+│   ├── src/                     api/ (client, errors, queries), auth/, time/, components/, features/, pages/; tests next to the code
+│   └── e2e/                     Playwright smoke tests against the running backend
 ├── benchmarks/                  k6 load tests, their runner, recorded results (Step 14)
-├── docs/                        architecture and decision records
+├── docs/                        architecture, decision records, performance analysis, screenshots of the web app
 ├── docker-compose.yml           local PostgreSQL 18, and Redis 8 for the optional cache
 └── .env.example                 template for the git-ignored .env
 ```
@@ -1921,7 +1973,7 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
   - [x] Step 15: check-in with a configurable window in elapsed time, and the scheduled lifecycle job
     (no-shows and completions in batched `SKIP LOCKED` statements on the existing indexes, safe on any
     number of instances, catching up after downtime), with every race tested
-- [ ] **Phase 3, performance:** Redis caching, and benchmarks comparing it
+- [x] **Phase 3, performance:** Redis caching, and benchmarks comparing it
   - [x] Step 16: the optional Redis cache of seat availability (cache-aside, invalidation after every
     committed change by room generations, several instances, fallback to PostgreSQL when Redis fails),
     see [Availability cache (Redis)](#availability-cache-redis)
@@ -1930,6 +1982,11 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
     connection's release because they called for it, Redis optional in Docker Compose, see
     [docs/performance/redis-benchmark.md](docs/performance/redis-benchmark.md)
 - [ ] **Phase 4, product:** React frontend, admin dashboard, Docker, CI/CD, documentation
+  - [x] Step 18: the student web app (React, TypeScript, Vite): sign-in and registration, rooms with
+    filters, availability in library time, booking with a confirmation, check-in, cancellation and the
+    history, against the real API through a same-origin proxy, with the token in memory; component
+    tests with a fake of the API's contract, and browser smoke tests against the real backend, see
+    [Frontend](#frontend-the-student-web-app)
 
 Performance figures are published only once measured, with their script, environment and raw
 output: the booking engine's are in [`benchmarks/`](benchmarks/README.md) (Step 14), the cache's in

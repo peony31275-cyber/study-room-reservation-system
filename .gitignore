@@ -32,6 +32,12 @@ node_modules/
 dist/
 .vite/
 *.tsbuildinfo
+# Test output: coverage, and Playwright's reports, traces and screenshots of failed runs
+coverage/
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
 
 # ---- Environment files and secrets ----
 .env
