@@ -1,0 +1,200 @@
+{
+    "variant":  "on",
+    "label":  "overhead-independent-on-latency-run2",
+    "vus":  50,
+    "durationSeconds":  30,
+    "poolSize":  20,
+    "measuredFrom":  "2026-11-14T04:15:44.864Z",
+    "testRunDurationMs":  30133.342,
+    "requests":  17388,
+    "throughputPerSecond":  579.6,
+    "outcomes":  {
+                     "ok":  17388,
+                     "conflict":  0,
+                     "busy":  0,
+                     "unavailable":  0,
+                     "server_error":  0,
+                     "client_error":  0,
+                     "network_error":  0
+                 },
+    "conflictsByCode":  {
+                            "SEAT_ALREADY_RESERVED":  0,
+                            "OVERLAPPING_RESERVATION":  0,
+                            "RESERVATION_LIMIT_REACHED":  0,
+                            "OTHER":  0
+                        },
+    "businessConflictRate":  0,
+    "systemFailureRate":  0,
+    "unexpectedClientErrorRate":  0,
+    "latencyMs":  {
+                      "avg":  86.20378990108114,
+                      "p50":  84.58125,
+                      "p90":  99.27797000000004,
+                      "p95":  106.99816,
+                      "p99":  124.07223200000035,
+                      "max":  181.9929
+                  },
+    "endpoints":  {
+                      "book":  {
+                                   "requests":  8694,
+                                   "throughputPerSecond":  289.8,
+                                   "outcomes":  {
+                                                    "ok":  8694,
+                                                    "conflict":  0,
+                                                    "busy":  0,
+                                                    "unavailable":  0,
+                                                    "server_error":  0,
+                                                    "client_error":  0,
+                                                    "network_error":  0
+                                                },
+                                   "latencyMs":  {
+                                                     "avg":  88.52911178974031,
+                                                     "p50":  86.99865,
+                                                     "p90":  101.79431,
+                                                     "p95":  109.40596500000002,
+                                                     "p99":  126.002568,
+                                                     "max":  163.8756
+                                                 }
+                               },
+                      "cancel":  {
+                                     "requests":  8694,
+                                     "throughputPerSecond":  289.8,
+                                     "outcomes":  {
+                                                      "ok":  8694,
+                                                      "conflict":  0,
+                                                      "busy":  0,
+                                                      "unavailable":  0,
+                                                      "server_error":  0,
+                                                      "client_error":  0,
+                                                      "network_error":  0
+                                                  },
+                                     "latencyMs":  {
+                                                       "avg":  83.87846801242236,
+                                                       "p50":  82.0055,
+                                                       "p90":  95.99794,
+                                                       "p95":  104.00284,
+                                                       "p99":  121.501172,
+                                                       "max":  181.9929
+                                                   }
+                                 }
+                  },
+    "consistency":  {
+                        "checks":  0,
+                        "stale":  0
+                    },
+    "repeat":  2,
+    "condition":  "on-latency",
+    "workload":  "independent",
+    "mode":  "on",
+    "experiment":  "overhead",
+    "app":  {
+                "connectionAcquisitions":  34924,
+                "meanAcquireWaitMs":  25.26151681078915,
+                "meanConnectionHoldMs":  16.728009391822241,
+                "poolTimeouts":  0,
+                "transientFailures":  0,
+                "availabilityQueries":  0,
+                "availabilityQueryMeanMs":  0,
+                "availabilityQueriesPerRequest":  0,
+                "hits":  0,
+                "misses":  0,
+                "coalesced":  0,
+                "fallbacks":  0,
+                "hitRate":  0,
+                "missRate":  0,
+                "invalidationsDone":  17388,
+                "invalidationsDeferred":  0,
+                "invalidationsRetried":  0,
+                "cacheErrors":  0,
+                "afterCommitRuns":  17388,
+                "afterCommitMeanMs":  21.310606101909364,
+                "redisMgets":  0,
+                "redisMgetMeanMs":  0,
+                "redisSets":  17388,
+                "redisSetMeanMs":  21.17986486082356,
+                "serverAvailabilityMeanMs":  0,
+                "gcPauses":  20,
+                "gcPauseMs":  42.000000000000036
+            },
+    "perInstance":  [
+                        {
+                            "connectionAcquisitions":  34924,
+                            "meanAcquireWaitMs":  25.26151681078915,
+                            "meanConnectionHoldMs":  16.728009391822241,
+                            "poolTimeouts":  0,
+                            "transientFailures":  0,
+                            "availabilityQueries":  0,
+                            "availabilityQueryMeanMs":  0,
+                            "availabilityQueriesPerRequest":  0,
+                            "hits":  0,
+                            "misses":  0,
+                            "coalesced":  0,
+                            "fallbacks":  0,
+                            "hitRate":  0,
+                            "missRate":  0,
+                            "invalidationsDone":  17388,
+                            "invalidationsDeferred":  0,
+                            "invalidationsRetried":  0,
+                            "cacheErrors":  0,
+                            "afterCommitRuns":  17388,
+                            "afterCommitMeanMs":  21.310606101909364,
+                            "redisMgets":  0,
+                            "redisMgetMeanMs":  0,
+                            "redisSets":  17388,
+                            "redisSetMeanMs":  21.17986486082356,
+                            "serverAvailabilityMeanMs":  0,
+                            "gcPauses":  20,
+                            "gcPauseMs":  42.000000000000036
+                        }
+                    ],
+    "pool":  {
+                 "samples":  61,
+                 "activeMean":  19.311475409836067,
+                 "activeMax":  20,
+                 "pendingMean":  28.21311475409836,
+                 "pendingMax":  30
+             },
+    "postgres":  {
+                     "commits":  35571,
+                     "rollbacks":  0,
+                     "deadlocks":  0,
+                     "returned":  7207035,
+                     "fetched":  90714,
+                     "inserted":  8694,
+                     "updated":  8694,
+                     "deleted":  0
+                 },
+    "redis":  {
+                  "commands":  17404,
+                  "keyspaceHits":  0,
+                  "keyspaceMisses":  0,
+                  "netInBytes":  1878612,
+                  "netOutBytes":  91936,
+                  "evicted":  0,
+                  "expired":  0,
+                  "mgetCalls":  0,
+                  "mgetServerUsecPerCall":  0,
+                  "setCalls":  17388,
+                  "setServerUsecPerCall":  10.09144237405107,
+                  "usedMemoryMB":  1.57354736328125,
+                  "keysAfter":  1
+              },
+    "cpu":  {
+                "postgresCores":  1.3978759333333339,
+                "redisCores":  0.06045653333333334,
+                "jvmCores":  1.6375,
+                "k6Cores":  0.37552083333333336
+            },
+    "postgresConnections":  {
+                                "samples":  300,
+                                "active: Client ClientRead":  0.35,
+                                "active: CPU -":  0.493,
+                                "active: IO WalSync":  0.627,
+                                "active: IO WalWrite":  0.003,
+                                "active: LWLock WALWrite":  0.807,
+                                "idle":  14.033,
+                                "idle in transaction":  3.687
+                            },
+    "availableMemoryMB":  1335,
+    "timerResolutionMs":  1
+}

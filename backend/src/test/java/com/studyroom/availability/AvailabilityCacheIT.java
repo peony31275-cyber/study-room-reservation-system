@@ -21,6 +21,7 @@ import com.studyroom.user.TestUsers;
 import com.studyroom.user.TestUsers.TestUser;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -40,6 +41,8 @@ import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -115,6 +118,7 @@ class AvailabilityCacheIT {
     @Test
     void aFirstLookupReadsPostgresAndIsStoredTheSameLookupThenReadsNoSqlAtAll() {
         Lookups before = lookups();
+        long queries = timed(AvailabilityQuery.QUERIES_METRIC);
 
         List<String> missed = SqlStatementRecorder.record(() -> service.findAvailableSeats(main, ten, noon));
         List<String> hit = SqlStatementRecorder.record(() -> service.findAvailableSeats(main, ten, noon));
@@ -122,6 +126,8 @@ class AvailabilityCacheIT {
         assertThat(missed).as("the miss: the room, its seats, the taken seats").hasSize(3);
         assertThat(hit).as("the hit").isEmpty();
         assertThat(lookups().minus(before)).isEqualTo(new Lookups(1, 1, 0, 0));
+        assertThat(timed(AvailabilityQuery.QUERIES_METRIC) - queries).as("availability queries that reached PostgreSQL")
+                .isEqualTo(1);
         assertThat(service.findAvailableSeats(main, ten, noon)).isEqualTo(service.findAvailableSeats(main, ten, noon));
 
         String entry = AvailabilityCache.entryKey(main, ten, noon);
@@ -187,8 +193,11 @@ class AvailabilityCacheIT {
         assertThat(free(spare, ten, noon)).contains("S1");
         String spareGeneration = generation(spare);
         double bookings = invalidations("booking", "done");
+        long afterCommit = timed(AvailabilityInvalidation.AFTER_COMMIT_METRIC);
 
         api.booked(testUsers.student(), seat("M1"), ten, noon);
+        assertThat(timed(AvailabilityInvalidation.AFTER_COMMIT_METRIC) - afterCommit)
+                .as("one after-commit invalidation, timed, before the booking's response").isEqualTo(1);
         Lookups before = lookups();
 
         assertThat(free(main, ten, noon)).doesNotContain("M1");
@@ -347,6 +356,27 @@ class AvailabilityCacheIT {
     }
 
     @Test
+    void theInvalidationWaitsForTheCommitsConnectionToBeReleasedYetIsDoneWhenTheCommitReturns() {
+        free(main, ten, noon);
+        String generation = generation(main);
+        List<String> seen = new ArrayList<>();
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            events.publishEvent(new RoomChanged(main, RoomChanged.Scope.ROOM));
+            // A completion callback that runs after the listener's, while the transaction still holds its connection.
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int completion) {
+                    seen.add(generation.equals(generation(main)) ? "not invalidated yet" : "invalidated");
+                }
+            });
+        });
+
+        assertThat(seen).as("during the commit's completion callbacks").containsExactly("not invalidated yet");
+        assertThat(generation(main)).as("once the commit has returned").isNotEqualTo(generation);
+    }
+
+    @Test
     void aLostGenerationNeverBringsAnOldAnswerBackItCostsAMiss() {
         assertThat(free(main, ten, noon)).contains("M1");
         // A booking made outside the application, so nothing invalidates it, then the generation key is
@@ -477,6 +507,11 @@ class AvailabilityCacheIT {
     private double count(String name, String... tags) {
         Counter counter = meters.find(name).tags(tags).counter();
         return counter == null ? 0 : counter.count();
+    }
+
+    private long timed(String name) {
+        Timer timer = meters.find(name).timer();
+        return timer == null ? 0 : timer.count();
     }
 
     private double invalidations(String cause, String outcome) {

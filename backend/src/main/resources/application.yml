@@ -213,7 +213,8 @@ studyroom:
     # unreachable when it was due, a change made outside the application, an instance that died between
     # its commit and its invalidation. 15 seconds keeps that bound short for a view whose purpose is to
     # show what can be booked now, and still lets Redis answer a burst of identical looks (a popular
-    # room, people refreshing). Whether it pays off is measured in Step 17, not assumed here.
+    # room, people refreshing). Measured in Step 17 (docs/performance/redis-benchmark.md): one miss per
+    # TTL for a repeated look, 77 to 86 % hits for diverse ones at 1,400 to 2,300 requests a second.
     availability-ttl: 15s
     # After a Redis error or timeout, how long the cache leaves Redis alone, answering from PostgreSQL,
     # before one request tries again; also the longest pause between the client's reconnection attempts.

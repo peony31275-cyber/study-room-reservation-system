@@ -1,0 +1,1245 @@
+{
+    "workload":  "outage-timeline",
+    "variant":  "on",
+    "label":  "outage-stop-run2",
+    "vus":  20,
+    "durationSeconds":  100,
+    "poolSize":  20,
+    "measuredFrom":  "2026-11-14T05:01:10.021Z",
+    "testRunDurationMs":  100022.453,
+    "requests":  110648,
+    "throughputPerSecond":  1106.48,
+    "outcomes":  {
+                     "ok":  110648,
+                     "conflict":  0,
+                     "busy":  0,
+                     "unavailable":  0,
+                     "server_error":  0,
+                     "client_error":  0,
+                     "network_error":  0
+                 },
+    "conflictsByCode":  {
+                            "SEAT_ALREADY_RESERVED":  0,
+                            "OVERLAPPING_RESERVATION":  0,
+                            "RESERVATION_LIMIT_REACHED":  0,
+                            "OTHER":  0
+                        },
+    "businessConflictRate":  0,
+    "systemFailureRate":  0,
+    "unexpectedClientErrorRate":  0,
+    "latencyMs":  {
+                      "avg":  17.630437878678105,
+                      "p50":  18.004,
+                      "p90":  28.9935,
+                      "p95":  31.005865,
+                      "p99":  37.002253,
+                      "max":  103.815
+                  },
+    "endpoints":  {
+                      "book":  {
+                                   "requests":  15806,
+                                   "throughputPerSecond":  158.06,
+                                   "outcomes":  {
+                                                    "ok":  15806,
+                                                    "conflict":  0,
+                                                    "busy":  0,
+                                                    "unavailable":  0,
+                                                    "server_error":  0,
+                                                    "client_error":  0,
+                                                    "network_error":  0
+                                                },
+                                   "latencyMs":  {
+                                                     "avg":  29.72942003669478,
+                                                     "p50":  29.0006,
+                                                     "p90":  35.0032,
+                                                     "p95":  37.8939,
+                                                     "p99":  45.00047,
+                                                     "max":  103.815
+                                                 }
+                               },
+                      "cancel":  {
+                                     "requests":  15806,
+                                     "throughputPerSecond":  158.06,
+                                     "outcomes":  {
+                                                      "ok":  15806,
+                                                      "conflict":  0,
+                                                      "busy":  0,
+                                                      "unavailable":  0,
+                                                      "server_error":  0,
+                                                      "client_error":  0,
+                                                      "network_error":  0
+                                                  },
+                                     "latencyMs":  {
+                                                       "avg":  23.98393993420201,
+                                                       "p50":  23.7928,
+                                                       "p90":  28.996650000000002,
+                                                       "p95":  30.9965,
+                                                       "p99":  36.97957000000015,
+                                                       "max":  86.48
+                                                   }
+                                 },
+                      "availability":  {
+                                           "requests":  79036,
+                                           "throughputPerSecond":  790.36,
+                                           "outcomes":  {
+                                                            "ok":  79036,
+                                                            "conflict":  0,
+                                                            "busy":  0,
+                                                            "unavailable":  0,
+                                                            "server_error":  0,
+                                                            "client_error":  0,
+                                                            "network_error":  0
+                                                        },
+                                           "latencyMs":  {
+                                                             "avg":  13.940221199200218,
+                                                             "p50":  11.0025,
+                                                             "p90":  22.003,
+                                                             "p95":  24.0012,
+                                                             "p99":  28.106779999999958,
+                                                             "max":  53.3967
+                                                         }
+                                       }
+                  },
+    "consistency":  {
+                        "checks":  0,
+                        "stale":  0
+                    },
+    "bucketSeconds":  5,
+    "buckets":  [
+                    {
+                        "bucket":  0,
+                        "fromSecond":  0,
+                        "ok":  5500,
+                        "failed":  0,
+                        "p50":  7.004099999999999,
+                        "p95":  17.005309999999998,
+                        "p99":  20.305064000000154,
+                        "max":  27.2954
+                    },
+                    {
+                        "bucket":  1,
+                        "fromSecond":  5,
+                        "ok":  4800,
+                        "failed":  0,
+                        "p50":  8.9987,
+                        "p95":  20.0004,
+                        "p99":  24.0003,
+                        "max":  37.0018
+                    },
+                    {
+                        "bucket":  2,
+                        "fromSecond":  10,
+                        "ok":  4600,
+                        "failed":  0,
+                        "p50":  9.0015,
+                        "p95":  20.55775500000001,
+                        "p99":  24.75904600000005,
+                        "max":  35.0002
+                    },
+                    {
+                        "bucket":  3,
+                        "fromSecond":  15,
+                        "ok":  4420,
+                        "failed":  0,
+                        "p50":  9.0025,
+                        "p95":  21.005005,
+                        "p99":  25.90531800000018,
+                        "max":  37.0106
+                    },
+                    {
+                        "bucket":  4,
+                        "fromSecond":  20,
+                        "ok":  4580,
+                        "failed":  0,
+                        "p50":  9.0015,
+                        "p95":  20.994305,
+                        "p99":  23.997942000000002,
+                        "max":  30.0022
+                    },
+                    {
+                        "bucket":  5,
+                        "fromSecond":  25,
+                        "ok":  4324,
+                        "failed":  0,
+                        "p50":  9.9978,
+                        "p95":  22.30186499999985,
+                        "p99":  26.938818999999988,
+                        "max":  34.9696
+                    },
+                    {
+                        "bucket":  6,
+                        "fromSecond":  30,
+                        "ok":  3673,
+                        "failed":  0,
+                        "p50":  17.9949,
+                        "p95":  23.99854,
+                        "p99":  28.998364000000002,
+                        "max":  53.3967
+                    },
+                    {
+                        "bucket":  7,
+                        "fromSecond":  35,
+                        "ok":  3212,
+                        "failed":  0,
+                        "p50":  19.015749999999997,
+                        "p95":  24.999745,
+                        "p99":  29.072346999999997,
+                        "max":  37.0007
+                    },
+                    {
+                        "bucket":  8,
+                        "fromSecond":  40,
+                        "ok":  3207,
+                        "failed":  0,
+                        "p50":  19.8458,
+                        "p95":  24.99382,
+                        "p99":  29.525328000000027,
+                        "max":  41.0024
+                    },
+                    {
+                        "bucket":  9,
+                        "fromSecond":  45,
+                        "ok":  3070,
+                        "failed":  0,
+                        "p50":  20.006,
+                        "p95":  26.008035,
+                        "p99":  30.999048,
+                        "max":  50.2182
+                    },
+                    {
+                        "bucket":  10,
+                        "fromSecond":  50,
+                        "ok":  2923,
+                        "failed":  0,
+                        "p50":  21.0045,
+                        "p95":  27.395710000000005,
+                        "p99":  34.897190000000016,
+                        "max":  53.3894
+                    },
+                    {
+                        "bucket":  11,
+                        "fromSecond":  55,
+                        "ok":  3104,
+                        "failed":  0,
+                        "p50":  20.0015,
+                        "p95":  25.9988,
+                        "p99":  29.997391999999998,
+                        "max":  40.6145
+                    },
+                    {
+                        "bucket":  12,
+                        "fromSecond":  60,
+                        "ok":  3083,
+                        "failed":  0,
+                        "p50":  20.9979,
+                        "p95":  27.00139,
+                        "p99":  30.998688,
+                        "max":  36.0911
+                    },
+                    {
+                        "bucket":  13,
+                        "fromSecond":  65,
+                        "ok":  4134,
+                        "failed":  0,
+                        "p50":  10.0006,
+                        "p95":  23.716944999999992,
+                        "p99":  27.508436,
+                        "max":  36.6814
+                    },
+                    {
+                        "bucket":  14,
+                        "fromSecond":  70,
+                        "ok":  4211,
+                        "failed":  0,
+                        "p50":  9.9995,
+                        "p95":  22.99295,
+                        "p99":  26.00408,
+                        "max":  30.9947
+                    },
+                    {
+                        "bucket":  15,
+                        "fromSecond":  75,
+                        "ok":  4190,
+                        "failed":  0,
+                        "p50":  9.9991,
+                        "p95":  23.0025,
+                        "p99":  27.002,
+                        "max":  33.6296
+                    },
+                    {
+                        "bucket":  16,
+                        "fromSecond":  80,
+                        "ok":  4264,
+                        "failed":  0,
+                        "p50":  9.99805,
+                        "p95":  22.992639999999998,
+                        "p99":  26.999196,
+                        "max":  35.7837
+                    },
+                    {
+                        "bucket":  17,
+                        "fromSecond":  85,
+                        "ok":  3827,
+                        "failed":  0,
+                        "p50":  11.0009,
+                        "p95":  24.99917,
+                        "p99":  30.33846999999998,
+                        "max":  41.3598
+                    },
+                    {
+                        "bucket":  18,
+                        "fromSecond":  90,
+                        "ok":  3765,
+                        "failed":  0,
+                        "p50":  10.9994,
+                        "p95":  25.12822,
+                        "p99":  30.825616000000032,
+                        "max":  36.9997
+                    },
+                    {
+                        "bucket":  19,
+                        "fromSecond":  95,
+                        "ok":  4149,
+                        "failed":  0,
+                        "p50":  9.9995,
+                        "p95":  23.00252,
+                        "p99":  28.0022,
+                        "max":  37.0007
+                    },
+                    {
+                        "bucket":  20,
+                        "fromSecond":  100,
+                        "ok":  0,
+                        "failed":  0,
+                        "p50":  0,
+                        "p95":  0,
+                        "p99":  0,
+                        "max":  0
+                    },
+                    {
+                        "bucket":  21,
+                        "fromSecond":  105,
+                        "ok":  0,
+                        "failed":  0,
+                        "p50":  0,
+                        "p95":  0,
+                        "p99":  0,
+                        "max":  0
+                    }
+                ],
+    "repeat":  2,
+    "condition":  "stop",
+    "mode":  "on",
+    "experiment":  "outage",
+    "app":  {
+                "connectionAcquisitions":  170580,
+                "meanAcquireWaitMs":  0.005055991909953198,
+                "meanConnectionHoldMs":  8.19040332981592,
+                "poolTimeouts":  0,
+                "transientFailures":  0,
+                "availabilityQueries":  27407,
+                "availabilityQueryMeanMs":  10.30009630751268,
+                "availabilityQueriesPerRequest":  0.24769539440387536,
+                "hits":  41286,
+                "misses":  8068,
+                "coalesced":  10343,
+                "fallbacks":  19339,
+                "hitRate":  0.691592542338811,
+                "missRate":  0.308407457661189,
+                "invalidationsDone":  23887,
+                "invalidationsDeferred":  7725,
+                "invalidationsRetried":  1,
+                "cacheErrors":  39,
+                "afterCommitRuns":  31612,
+                "afterCommitMeanMs":  1.636016860685815,
+                "redisMgets":  59697,
+                "redisMgetMeanMs":  2.3738813893495485,
+                "redisSets":  31981,
+                "redisSetMeanMs":  2.0366522622807293,
+                "serverAvailabilityMeanMs":  13.328984603218782,
+                "gcPauses":  162,
+                "gcPauseMs":  384
+            },
+    "perInstance":  [
+                        {
+                            "connectionAcquisitions":  170580,
+                            "meanAcquireWaitMs":  0.005055991909953198,
+                            "meanConnectionHoldMs":  8.19040332981592,
+                            "poolTimeouts":  0,
+                            "transientFailures":  0,
+                            "availabilityQueries":  27407,
+                            "availabilityQueryMeanMs":  10.30009630751268,
+                            "availabilityQueriesPerRequest":  0,
+                            "hits":  41286,
+                            "misses":  8068,
+                            "coalesced":  10343,
+                            "fallbacks":  19339,
+                            "hitRate":  0.691592542338811,
+                            "missRate":  0.308407457661189,
+                            "invalidationsDone":  23887,
+                            "invalidationsDeferred":  7725,
+                            "invalidationsRetried":  1,
+                            "cacheErrors":  39,
+                            "afterCommitRuns":  31612,
+                            "afterCommitMeanMs":  1.636016860685815,
+                            "redisMgets":  59697,
+                            "redisMgetMeanMs":  2.3738813893495485,
+                            "redisSets":  31981,
+                            "redisSetMeanMs":  2.0366522622807293,
+                            "serverAvailabilityMeanMs":  13.328984603218782,
+                            "gcPauses":  162,
+                            "gcPauseMs":  384
+                        }
+                    ],
+    "pool":  {
+                 "samples":  201,
+                 "activeMean":  14.557213930348258,
+                 "activeMax":  20,
+                 "pendingMean":  0.0099502487562189053,
+                 "pendingMax":  1
+             },
+    "postgres":  {
+                     "commits":  171944,
+                     "rollbacks":  0,
+                     "deadlocks":  0,
+                     "returned":  22681291,
+                     "fetched":  283257,
+                     "inserted":  15806,
+                     "updated":  15836,
+                     "deleted":  0
+                 },
+    "redis":  {
+                  "commands":  4254,
+                  "keyspaceHits":  12478,
+                  "keyspaceMisses":  -2,
+                  "netInBytes":  -31004750,
+                  "netOutBytes":  44401518,
+                  "evicted":  0,
+                  "expired":  -4,
+                  "mgetCalls":  6238,
+                  "mgetServerUsecPerCall":  1.8126001923693491,
+                  "setCalls":  -1968,
+                  "setServerUsecPerCall":  0,
+                  "usedMemoryMB":  1.568756103515625,
+                  "keysAfter":  5
+              },
+    "cpu":  {
+                "postgresCores":  3.0268880799999986,
+                "redisCores":  -0.0090116300000000031,
+                "jvmCores":  2.9790625,
+                "k6Cores":  0.8915625
+            },
+    "postgresConnections":  {
+                                "samples":  1000,
+                                "active: Client ClientRead":  0.828,
+                                "active: CPU -":  1.224,
+                                "active: IO WalSync":  0.424,
+                                "active: IO WalWrite":  0.004,
+                                "active: LWLock BufferContent":  0.004,
+                                "active: LWLock WALWrite":  0.851,
+                                "idle":  8.856,
+                                "idle in transaction":  7.809
+                            },
+    "availableMemoryMB":  706,
+    "timerResolutionMs":  1,
+    "timeline":  {
+                     "actions":  [
+                                     {
+                                         "action":  "stop Redis",
+                                         "issuedSecond":  30.97,
+                                         "doneSecond":  32.62,
+                                         "exitCode":  0
+                                     },
+                                     {
+                                         "action":  "start Redis",
+                                         "issuedSecond":  60.93,
+                                         "doneSecond":  62.35,
+                                         "exitCode":  0
+                                     },
+                                     {
+                                         "action":  "Redis healthy (Docker health check)",
+                                         "issuedSecond":  63.49,
+                                         "doneSecond":  63.49,
+                                         "exitCode":  null
+                                     }
+                                 ],
+                     "samples":  [
+                                     {
+                                         "second":  -0.08,
+                                         "hits":  38583,
+                                         "misses":  17601,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  1.02,
+                                         "hits":  39354,
+                                         "misses":  17753,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  2.11,
+                                         "hits":  40160,
+                                         "misses":  17913,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  3.17,
+                                         "hits":  41054,
+                                         "misses":  18056,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  4.19,
+                                         "hits":  41872,
+                                         "misses":  18198,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  5.2,
+                                         "hits":  42632,
+                                         "misses":  18333,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  6.21,
+                                         "hits":  43359,
+                                         "misses":  18459,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  7.32,
+                                         "hits":  44147,
+                                         "misses":  18582,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  8.44,
+                                         "hits":  44900,
+                                         "misses":  18713,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  9.55,
+                                         "hits":  45571,
+                                         "misses":  18862,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  10.55,
+                                         "hits":  46206,
+                                         "misses":  18986,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  11.59,
+                                         "hits":  46799,
+                                         "misses":  19118,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  12.68,
+                                         "hits":  47502,
+                                         "misses":  19271,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  13.78,
+                                         "hits":  48294,
+                                         "misses":  19389,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  14.79,
+                                         "hits":  48914,
+                                         "misses":  19503,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  15.79,
+                                         "hits":  49554,
+                                         "misses":  19606,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  16.83,
+                                         "hits":  50186,
+                                         "misses":  19732,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  17.94,
+                                         "hits":  50960,
+                                         "misses":  19870,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  18.97,
+                                         "hits":  51616,
+                                         "misses":  19993,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  19.99,
+                                         "hits":  52173,
+                                         "misses":  20095,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  21,
+                                         "hits":  52810,
+                                         "misses":  20193,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  22.01,
+                                         "hits":  53457,
+                                         "misses":  20297,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  23.12,
+                                         "hits":  54170,
+                                         "misses":  20440,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  24.15,
+                                         "hits":  54872,
+                                         "misses":  20546,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  25.16,
+                                         "hits":  55517,
+                                         "misses":  20670,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  26.2,
+                                         "hits":  56150,
+                                         "misses":  20789,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  27.25,
+                                         "hits":  56720,
+                                         "misses":  20916,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  28.29,
+                                         "hits":  57411,
+                                         "misses":  21034,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  29.38,
+                                         "hits":  58092,
+                                         "misses":  21137,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  30.38,
+                                         "hits":  58725,
+                                         "misses":  21244,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  31.39,
+                                         "hits":  59302,
+                                         "misses":  21342,
+                                         "fallbacks":  22373,
+                                         "errors":  48,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  32.4,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  22673,
+                                         "errors":  57,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  33.47,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  23363,
+                                         "errors":  58,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  34.5,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  24051,
+                                         "errors":  59,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  35.55,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  24687,
+                                         "errors":  60,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  36.56,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  25384,
+                                         "errors":  61,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  37.58,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  26055,
+                                         "errors":  62,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  38.63,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  26721,
+                                         "errors":  63,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  39.63,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  27358,
+                                         "errors":  64,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  40.67,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  27992,
+                                         "errors":  65,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  41.68,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  28655,
+                                         "errors":  66,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  42.69,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  29323,
+                                         "errors":  67,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  43.72,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  29968,
+                                         "errors":  68,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  44.72,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  30630,
+                                         "errors":  69,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  45.78,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  31260,
+                                         "errors":  70,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  46.79,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  31925,
+                                         "errors":  71,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  47.79,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  32540,
+                                         "errors":  72,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  48.82,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  33184,
+                                         "errors":  73,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  49.84,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  33783,
+                                         "errors":  74,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  50.89,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  34369,
+                                         "errors":  75,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  51.98,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  34995,
+                                         "errors":  76,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  53.05,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  35622,
+                                         "errors":  78,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  54.13,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  36269,
+                                         "errors":  79,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  55.15,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  36885,
+                                         "errors":  80,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  56.16,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  37490,
+                                         "errors":  81,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  57.26,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  38200,
+                                         "errors":  82,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  58.27,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  38864,
+                                         "errors":  83,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  59.33,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  39480,
+                                         "errors":  84,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  60.35,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  40113,
+                                         "errors":  85,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  61.48,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  40785,
+                                         "errors":  86,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  62.65,
+                                         "hits":  59672,
+                                         "misses":  21391,
+                                         "fallbacks":  41480,
+                                         "errors":  87,
+                                         "deferred":  1
+                                     },
+                                     {
+                                         "second":  63.66,
+                                         "hits":  59680,
+                                         "misses":  21585,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  64.55,
+                                         "hits":  59698,
+                                         "misses":  21860,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  65.66,
+                                         "hits":  59906,
+                                         "misses":  22121,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  66.67,
+                                         "hits":  60504,
+                                         "misses":  22235,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  67.7,
+                                         "hits":  61065,
+                                         "misses":  22368,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  68.7,
+                                         "hits":  61695,
+                                         "misses":  22456,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  69.8,
+                                         "hits":  62334,
+                                         "misses":  22585,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  70.81,
+                                         "hits":  62875,
+                                         "misses":  22699,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  71.83,
+                                         "hits":  63556,
+                                         "misses":  22794,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  72.83,
+                                         "hits":  64134,
+                                         "misses":  22900,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  73.96,
+                                         "hits":  64846,
+                                         "misses":  23022,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  74.99,
+                                         "hits":  65508,
+                                         "misses":  23130,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  76,
+                                         "hits":  66073,
+                                         "misses":  23238,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  77.04,
+                                         "hits":  66741,
+                                         "misses":  23347,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  78.05,
+                                         "hits":  67391,
+                                         "misses":  23443,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  79.16,
+                                         "hits":  68010,
+                                         "misses":  23579,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  80.18,
+                                         "hits":  68630,
+                                         "misses":  23681,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  81.19,
+                                         "hits":  69239,
+                                         "misses":  23783,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  82.29,
+                                         "hits":  69891,
+                                         "misses":  23910,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  83.32,
+                                         "hits":  70563,
+                                         "misses":  24011,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  84.34,
+                                         "hits":  71189,
+                                         "misses":  24130,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  85.38,
+                                         "hits":  71834,
+                                         "misses":  24239,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  86.45,
+                                         "hits":  72435,
+                                         "misses":  24354,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  87.52,
+                                         "hits":  72975,
+                                         "misses":  24458,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  88.57,
+                                         "hits":  73502,
+                                         "misses":  24575,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  89.59,
+                                         "hits":  74057,
+                                         "misses":  24656,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  90.67,
+                                         "hits":  74557,
+                                         "misses":  24730,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  91.69,
+                                         "hits":  75059,
+                                         "misses":  24833,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  92.7,
+                                         "hits":  75587,
+                                         "misses":  24933,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  93.71,
+                                         "hits":  76144,
+                                         "misses":  25030,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  94.73,
+                                         "hits":  76713,
+                                         "misses":  25131,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  95.81,
+                                         "hits":  77364,
+                                         "misses":  25232,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  96.83,
+                                         "hits":  77981,
+                                         "misses":  25346,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  97.87,
+                                         "hits":  78606,
+                                         "misses":  25461,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  98.93,
+                                         "hits":  79281,
+                                         "misses":  25570,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     },
+                                     {
+                                         "second":  100.01,
+                                         "hits":  79869,
+                                         "misses":  25669,
+                                         "fallbacks":  41712,
+                                         "errors":  87,
+                                         "deferred":  0
+                                     }
+                                 ]
+                 }
+}

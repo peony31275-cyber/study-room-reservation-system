@@ -5,10 +5,11 @@
 #   Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env
 #   docker compose up -d --wait
 #
-# Values come from .env (git-ignored). Every variable is required, so a missing
+# Values come from .env (git-ignored). Every PostgreSQL variable is required, so a missing
 # .env fails fast with a clear message instead of starting with hidden defaults.
-# An .env from before Step 16 needs the Redis lines of .env.example added (REDIS_PORT and
-# STUDYROOM_REDIS_PASSWORD), even to start PostgreSQL alone: Compose checks the whole file.
+# Redis, the optional cache, starts only when asked for (docker compose up -d --wait redis), and
+# only with STUDYROOM_REDIS_PASSWORD set; REDIS_PORT defaults to 6379. So an .env without the Redis
+# lines still starts PostgreSQL.
 # The superuser's password alone lives in infra/postgres/superuser.env (git-ignored too):
 # the backend's dev profile imports .env, and it must never hold superuser credentials.
 
@@ -67,21 +68,34 @@ services:
 
   # The availability cache (Phase 3, Step 16). The backend uses it only with studyroom.cache.enabled=true
   # (in its dev profile: STUDYROOM_CACHE_ENABLED=true); without Redis it answers from PostgreSQL alone.
-  # Start just this service with: docker compose up -d --wait redis
+  # Optional, so it starts only when asked for (Step 17): docker compose up -d --wait redis, or
+  # docker compose --profile cache up -d --wait for both services. Plain "docker compose up" starts
+  # PostgreSQL alone, and needs none of the Redis settings in .env.
   redis:
+    profiles: ["cache"]
     image: redis:8.10.3-alpine
     container_name: studyroom-redis
     restart: unless-stopped
     environment:
       # The password every client must give (AUTH). It's in .env, which the backend's dev profile reads too.
-      REDIS_PASSWORD: ${STUDYROOM_REDIS_PASSWORD:?STUDYROOM_REDIS_PASSWORD must be set in .env (see .env.example)}
+      # Not required by Compose itself, so that PostgreSQL starts without it; the entrypoint below
+      # refuses to start Redis without one.
+      REDIS_PASSWORD: ${STUDYROOM_REDIS_PASSWORD:-}
     entrypoint:
       - sh
       - -c
-      # The password reaches redis-server on its standard input (the "-" in the command), as a line of
-      # configuration: never on a command line, where the process list would show it. Then the image's
-      # own entrypoint starts the server, as its unprivileged redis user.
-      - printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" | exec docker-entrypoint.sh "$$@"
+      # No password, no Redis: the container stops at once with this message instead of serving an
+      # open cache. Otherwise the password reaches redis-server on its standard input (the "-" in the
+      # command), as a line of configuration: never on a command line, where the process list would
+      # show it. Then the image's own entrypoint starts the server, as its unprivileged redis user.
+      # A here-document, not a pipe: exec then replaces this shell, so redis-server becomes the
+      # container's main process and shuts down cleanly on "docker compose stop" (with a pipe, the
+      # shell stayed in its place, ignored SIGTERM, and Docker killed Redis after its grace period).
+      - |
+        [ -n "$$REDIS_PASSWORD" ] || { echo "studyroom-redis: STUDYROOM_REDIS_PASSWORD must be set in .env (see .env.example)" >&2; exit 1; }
+        exec docker-entrypoint.sh "$$@" <<EOF
+        requirepass "$$REDIS_PASSWORD"
+        EOF
       - redis-entrypoint
     # A cache, not a store: no snapshots and no append-only file, so a restart starts empty and can
     # never bring back answers older than the invalidations made since. Memory is capped, and when it's
@@ -90,7 +104,7 @@ services:
               "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
       # Published on the loopback interface only: reachable from this machine, not from the network.
-      - "127.0.0.1:${REDIS_PORT:?REDIS_PORT must be set in .env (see .env.example)}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     # Nothing is written to disk; this also keeps Docker from creating an anonymous volume for the
     # image's /data.
     tmpfs:

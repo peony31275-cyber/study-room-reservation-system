@@ -26,10 +26,13 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 > reproducible k6 benchmarks with recorded results (see
 > [Reservations under load](#reservations-under-load)). Step 15 added check-in and the scheduled
 > lifecycle job, which records no-shows and completions (see
-> [Check-in and the lifecycle](#check-in-and-the-lifecycle)). Step 16 adds an optional Redis cache
+> [Check-in and the lifecycle](#check-in-and-the-lifecycle)). Step 16 added an optional Redis cache
 > of seat availability, off by default and never consulted for a booking (see
-> [Availability cache (Redis)](#availability-cache-redis)); Step 17 will measure it. Items marked
-> *planned* below don't exist yet. See the [roadmap](#roadmap).
+> [Availability cache (Redis)](#availability-cache-redis)). Step 17 measured it, caching off against
+> caching on, moved its invalidation after the database connection's release because the
+> measurements called for it, and made Redis optional in Docker Compose (see
+> [Performance](#performance)). Items marked *planned* below don't exist yet. See the
+> [roadmap](#roadmap).
 
 **Contents:** [Technology stack](#technology-stack) ·
 [System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
@@ -147,35 +150,40 @@ unchanged in other shells, except `Copy-Item` (use `cp`).
 ```powershell
 Copy-Item .env.example .env      # local settings; .env is git-ignored
 Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env   # git-ignored too
-# A random Redis password, written into .env: Compose needs one, even to start PostgreSQL alone
+docker compose up -d --wait      # start PostgreSQL and wait until it reports healthy
+docker compose ps                # STATUS should read "Up ... (healthy)"
+```
+
+`.env` holds local-development-only values. Docker Compose reads it automatically, and every
+PostgreSQL variable is required: without it, Compose stops with `required variable ... is missing a
+value`. The backend also needs `STUDYROOM_JWT_SECRET`, which the template leaves empty on purpose.
+Generate your own key as shown in the [quick start](#quick-start-windows-powershell).
+
+**Redis, the optional availability cache, starts only when asked for** (since Step 17), and only
+with a password of its own in `.env`, also empty in the template; without one it stops at once
+with `studyroom-redis: STUDYROOM_REDIS_PASSWORD must be set in .env`. The backend uses Redis only
+with caching switched on (see [Availability cache (Redis)](#availability-cache-redis)):
+
+```powershell
+# Once: a random Redis password, written into .env
 $r = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($r)
 (Get-Content .env) -replace '^STUDYROOM_REDIS_PASSWORD=.*', "STUDYROOM_REDIS_PASSWORD=$(($r | ForEach-Object { $_.ToString('x2') }) -join '')" | Set-Content .env
-docker compose up -d --wait      # start PostgreSQL and Redis, and wait until both report healthy
-docker compose ps                # STATUS should read "Up ... (healthy)" for both
+docker compose up -d --wait redis   # start Redis (or both: docker compose --profile cache up -d --wait)
 ```
 
 In bash, generate the Redis password with
 `sed -i "s|^STUDYROOM_REDIS_PASSWORD=.*|STUDYROOM_REDIS_PASSWORD=$(openssl rand -hex 24)|" .env`.
-
-`.env` holds local-development-only values. Docker Compose reads it automatically, and every
-variable is required: without it, Compose stops with `required variable ... is missing a value`.
-The backend also needs `STUDYROOM_JWT_SECRET`, which the template leaves empty on purpose. Generate
-your own key as shown in the [quick start](#quick-start-windows-powershell).
-
-The same `docker compose up` also starts **Redis**, the optional availability cache, which needs its
-own password in `.env`, also empty in the template (see
-[Availability cache (Redis)](#availability-cache-redis)). The backend uses Redis only with caching
-switched on; to start PostgreSQL alone, run `docker compose up -d --wait postgres`.
 
 `infra/postgres/superuser.env` holds only `POSTGRES_PASSWORD`, the bootstrap superuser's password.
 It's kept out of `.env` because the backend's `dev` profile imports `.env` in full, and the backend
 must never hold superuser credentials. Compose passes this file to the PostgreSQL container alone.
 PostgreSQL applies the password only when it first initializes the volume.
 
-**Upgrading a checkout from before Step 16:** add the Redis lines of `.env.example` to `.env`
-(`REDIS_PORT`, `STUDYROOM_REDIS_PASSWORD` with a password of your own, `STUDYROOM_CACHE_ENABLED`).
-Compose checks every service's variables, so it refuses even to start PostgreSQL until they're set.
-The database container and its data are unaffected.
+**Upgrading a checkout from before Step 16:** nothing is needed for PostgreSQL. To use the cache,
+add the Redis lines of `.env.example` to `.env` (`STUDYROOM_REDIS_PASSWORD` with a password of your
+own; `REDIS_PORT` defaults to 6379, `STUDYROOM_CACHE_ENABLED` to false). An `.env` that already has
+them keeps working as it is; since Step 17, plain `docker compose up` just no longer starts Redis
+with PostgreSQL. The database container and its data are unaffected either way.
 
 **Upgrading a checkout from before Step 6.1**, whose `.env` still has a `POSTGRES_PASSWORD` line:
 move that line into `infra/postgres/superuser.env` (create the file from its template), then delete
@@ -273,7 +281,7 @@ docker compose exec postgres psql -U studyroom -d studyroom -c "SELECT r.code, r
 | `required variable ... is missing a value` | `.env` is missing, or lacks a variable that `.env.example` has. Copy the template or add the variable. |
 | `env file ...\infra\postgres\superuser.env not found` | Create it: `Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env`. For a database initialized before Step 6.1, move the `POSTGRES_PASSWORD` line from `.env` into it instead (see [First start](#first-start)). |
 | Port 5432 is "already allocated" or "not available" | Another program is using it. Find it with `Get-NetTCPConnection -LocalPort 5432 -State Listen`, then stop that program or set `POSTGRES_PORT=5433` in `.env`. |
-| `STUDYROOM_REDIS_PASSWORD must be set in .env` or `REDIS_PORT must be set in .env` | `.env` is from before Step 16. Add the Redis lines of `.env.example`, with a password of your own (see [Availability cache (Redis)](#availability-cache-redis)). |
+| `studyroom-redis: STUDYROOM_REDIS_PASSWORD must be set in .env`, and Redis stops (or keeps restarting) | Redis was started without a password. Add the Redis lines of `.env.example` with a password of your own (see [First start](#first-start)), then `docker compose up -d --wait redis`. PostgreSQL doesn't need them. |
 | With caching on, the log warns `Redis is unavailable (...)` | The backend answers from PostgreSQL and keeps working. Start Redis (`docker compose up -d --wait redis`); caching resumes about a second after it answers. `NOAUTH` or `WRONGPASS` in the message: the password in `.env` isn't the one Redis was started with, for example after a change to `.env`; `docker compose up -d --wait redis` recreates the container with the current one. |
 | The container stays `starting` or turns `unhealthy` | Check `docker compose logs postgres` and `docker inspect --format '{{json .State.Health}}' studyroom-postgres`. |
 | The backend fails with `Could not resolve placeholder 'STUDYROOM_DB_USERNAME'` | `.env` lacks the application-role variables, or the backend wasn't started from `backend/`. |
@@ -333,12 +341,10 @@ it.
 ### Quick start (Windows PowerShell)
 
 ```powershell
-# From the repository root: local settings, the database superuser's password file, a Redis password,
-# then the database and Redis
+# From the repository root: local settings, the database superuser's password file, the database
+# (Redis, the optional cache, isn't needed to start: see "Availability cache (Redis)")
 Copy-Item .env.example .env
 Copy-Item infra/postgres/superuser.env.example infra/postgres/superuser.env
-$r = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($r)
-(Get-Content .env) -replace '^STUDYROOM_REDIS_PASSWORD=.*', "STUDYROOM_REDIS_PASSWORD=$(($r | ForEach-Object { $_.ToString('x2') }) -join '')" | Set-Content .env
 docker compose up -d --wait
 
 # A random JWT signing key, written into .env (the backend refuses to start without one)
@@ -1678,8 +1684,9 @@ Or set `STUDYROOM_CACHE_ENABLED=true` in `.env`. The dev profile reads Redis's p
 
 | Redis service | |
 |---|---|
-| Container | `studyroom-redis`, image `redis:8.10.3-alpine`, published on `127.0.0.1:6379` only (`REDIS_PORT`) |
-| Password | `STUDYROOM_REDIS_PASSWORD` from `.env`, required of every client; passed to the server on its standard input, never on a command line |
+| Container | `studyroom-redis`, image `redis:8.10.3-alpine`, published on `127.0.0.1:6379` only (`REDIS_PORT`, default 6379) |
+| Started | Only when asked for (Compose profile `cache`): `docker compose up -d --wait redis`, or both services with `docker compose --profile cache up -d --wait`. Plain `docker compose up` starts PostgreSQL alone. Stop it with `docker compose stop redis`, which shuts it down cleanly in under a second. |
+| Password | `STUDYROOM_REDIS_PASSWORD` from `.env`, required of every client; passed to the server on its standard input, never on a command line. Without one, the container refuses to start. |
 | Persistence | None, on purpose: no snapshots, no append-only file, `/data` in memory. A restart starts empty. |
 | Memory | Capped at 128 MB, least recently used keys evicted first; every key expires anyway |
 | Health check | `redis-cli ping` with the password (`docker compose ps` shows `healthy`) |
@@ -1704,8 +1711,8 @@ anything done to Redis.
   lost.
 - **Invalidation after every committed change**: a booking, a cancellation, a no-show or completion
   recorded by the lifecycle job, and any change to a room or its seats. The room's answers are
-  invalidated once the transaction has committed (never for one that rolls back), before the change's
-  response, on every instance. Each room has a random *generation*, recorded in every entry; replacing
+  invalidated once the transaction has committed (never for one that rolls back) and its database
+  connection is back in the pool, before the change's response, on every instance. Each room has a random *generation*, recorded in every entry; replacing
   it hides all of the room's cached intervals with one `SET`, without scanning keys, and an answer
   computed before a change can't be written back over its invalidation.
 - **Concurrent misses of one interval share one query** on each instance.
@@ -1735,16 +1742,41 @@ anything done to Redis.
 | `studyroom.cache.availability.invalidations` | `cause`: `booking`, `cancellation`, `no-show`, `completion`, `room`, `seat`; `outcome`: `done`, `deferred`, `retried` |
 | `studyroom.cache.availability.deferred` | (gauge) rooms whose invalidation is still due |
 | `studyroom.cache.errors` | `operation`: `lookup`, `store`, `invalidation`, `decode` |
+| `studyroom.cache.availability.after-commit` | (timer) each after-commit invalidation's duration |
+| `studyroom.availability.queries` | (timer) availability lookups that reached PostgreSQL, caching on or off |
 
 No tag holds a room, a seat, a user or a time. The log says once that Redis is unavailable, and once
 that it's back; hits and misses aren't logged.
 
 ### Performance
 
-**Not measured yet.** A hit skips the three availability queries; every authenticated request still
-reads its account from PostgreSQL (see [Security](#security)). Whether, and by how much, the cache
-lowers latency or raises throughput is Step 17's to measure, with the cache on and off; no figure is
-claimed here.
+Measured in Step 17, caching off against caching on, on one laptop that runs k6, the application and
+Docker at once: medians of three 30-second rounds. The analysis, the method and every figure are in
+[docs/performance/redis-benchmark.md](docs/performance/redis-benchmark.md); the raw results in
+[`benchmarks/results/`](benchmarks/README.md#the-cache-benchmarks-step-17).
+
+| Workload | VUs | req/s off → on | p99 ms off → on | Availability queries per request |
+|---|---|---|---|---|
+| One question, over and over | 1 | 168 → 310 (+84 %) | 9.3 → 5.1 | −100 % |
+| One question, over and over | 50 | 1,050 → 2,577 (+146 %) | 80 → 33 | −100 % |
+| One question, over and over | 100 | 1,126 → 2,709 (+141 %) | 167 → 76 | −100 % |
+| About 4,950 questions at random | 10 | 983 → 1,364 (+39 %) | 14 → 16 (slower) | −77 % |
+| About 4,950 questions at random | 50 | 1,318 → 2,330 (+77 %) | 60 → 50 | −86 % |
+| Reads among constant bookings and cancellations (83 % reads) | 50 | 1,112 → 1,632 (+47 %) | 74 → 54 | −86 % |
+| One seat everyone books | 50 | 351 → 356 (within the noise) | 179.5 → 180.5 | - |
+| Own seats booked and cancelled (Step 16's invalidation) | 50 | 947 → 883 (−6.8 %) | 86 → 89 | - |
+
+- **Reads**: a hit skips the three availability statements; the account check that authorizes every
+  request still reads PostgreSQL (see [Security](#security)), so PostgreSQL's transactions per request
+  halve rather than vanish, and its CPU per request falls by up to 72 %. A miss costs about 2 ms more
+  than no cache (two Redis round trips), which shows in the tail when few questions repeat.
+- **Writes** pay one Redis round trip each for their invalidation. Measured with Step 16's timing, it
+  held a database connection: 8.5 % of a write-only load's throughput with Redis normal, 40 % with
+  Redis 20 ms slower. Since Step 17 the invalidation waits for the connection's release (still before
+  the response): measured back to back with Step 16's build in a later session, a write-only load's throughput rose 64 % with Redis 20 ms slower (keeping 87 % to 91 % of caching off's instead of 52 % to 55 %), and with Redis normal its cost fell from 10 % to 21 % to 5 % to 9 %; a mixed load gained 6 %.
+- **Redis stopped or hung**: 0 failed requests through six outages (711,215 requests), at the
+  throughput of caching off; caching resumes 1.4 to 3 seconds after Redis is back.
+- **Consistency**: 0 stale answers in 142,402 read-your-writes checks, on one instance and across two.
 
 ## Database migrations (Flyway)
 
@@ -1893,9 +1925,12 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
   - [x] Step 16: the optional Redis cache of seat availability (cache-aside, invalidation after every
     committed change by room generations, several instances, fallback to PostgreSQL when Redis fails),
     see [Availability cache (Redis)](#availability-cache-redis)
-  - [ ] Step 17: benchmarks of availability with the cache on and off
+  - [x] Step 17: benchmarks of the cache, caching off against on (repeated, diverse and mixed reads,
+    bookings, two instances, Redis slow, stopped and hung), the invalidation moved after the
+    connection's release because they called for it, Redis optional in Docker Compose, see
+    [docs/performance/redis-benchmark.md](docs/performance/redis-benchmark.md)
 - [ ] **Phase 4, product:** React frontend, admin dashboard, Docker, CI/CD, documentation
 
 Performance figures are published only once measured, with their script, environment and raw
-output: the booking engine's are in [`benchmarks/`](benchmarks/README.md) (Step 14), the cache's will
-follow in Step 17.
+output: the booking engine's are in [`benchmarks/`](benchmarks/README.md) (Step 14), the cache's in
+[docs/performance/redis-benchmark.md](docs/performance/redis-benchmark.md) (Step 17).

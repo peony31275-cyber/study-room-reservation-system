@@ -5,9 +5,12 @@ import com.studyroom.reservation.BookingPolicy;
 import com.studyroom.reservation.SeatOccupancy;
 import com.studyroom.room.BookableRoom;
 import com.studyroom.room.BookableSeats;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -23,20 +26,30 @@ import org.springframework.transaction.annotation.Transactional;
  * transaction at READ COMMITTED.
  *
  * <p>What a miss of the cache asks, and what every request asks when caching is off
- * ({@link AvailabilityService}).
+ * ({@link AvailabilityService}). Every run is timed as {@value #QUERIES_METRIC}, a refused one (an
+ * unknown room, an interval outside its hours) included: how many availability queries reached
+ * PostgreSQL, with or without the cache, and how long their statements took once the transaction had
+ * its connection.
  */
 @Service
 @Transactional(readOnly = true)
 class AvailabilityQuery {
 
+    /** Availability queries that reached PostgreSQL, and the time their statements took. */
+    static final String QUERIES_METRIC = "studyroom.availability.queries";
+
     private final BookableSeats rooms;
     private final SeatOccupancy occupancy;
     private final BookingPolicy policy;
+    private final Timer queries;
 
-    AvailabilityQuery(BookableSeats rooms, SeatOccupancy occupancy, BookingPolicy policy) {
+    AvailabilityQuery(BookableSeats rooms, SeatOccupancy occupancy, BookingPolicy policy, MeterRegistry meters) {
         this.rooms = rooms;
         this.occupancy = occupancy;
         this.policy = policy;
+        this.queries = Timer.builder(QUERIES_METRIC)
+                .description("Availability queries that reached PostgreSQL: the room, its active seats, the taken seats")
+                .register(meters);
     }
 
     /**
@@ -50,15 +63,20 @@ class AvailabilityQuery {
      *         the room's opening hours
      */
     public Availability find(long roomId, Instant start, Instant end) {
-        BookableRoom room = rooms.findBookableRoom(roomId).orElseThrow(() -> ResourceNotFoundException.of("Room", roomId));
-        policy.checkOpeningHours(start, end, room.opensAt(), room.closesAt());
-        Set<Long> taken = room.seats().isEmpty() ? Set.of() : occupancy.occupiedSeatIds(roomId, start, end);
-        List<AvailableSeatResponse> free = room.seats().stream()
-                .filter(seat -> !taken.contains(seat.id()))
-                .map(AvailableSeatResponse::of)
-                .toList();
-        RoomAvailabilityResponse response = new RoomAvailabilityResponse(room.id(), room.code(), room.name(), start, end,
-                room.seats().size(), free);
-        return new Availability(response, room.opensAt(), room.closesAt());
+        long started = System.nanoTime();
+        try {
+            BookableRoom room = rooms.findBookableRoom(roomId).orElseThrow(() -> ResourceNotFoundException.of("Room", roomId));
+            policy.checkOpeningHours(start, end, room.opensAt(), room.closesAt());
+            Set<Long> taken = room.seats().isEmpty() ? Set.of() : occupancy.occupiedSeatIds(roomId, start, end);
+            List<AvailableSeatResponse> free = room.seats().stream()
+                    .filter(seat -> !taken.contains(seat.id()))
+                    .map(AvailableSeatResponse::of)
+                    .toList();
+            RoomAvailabilityResponse response = new RoomAvailabilityResponse(room.id(), room.code(), room.name(), start,
+                    end, room.seats().size(), free);
+            return new Availability(response, room.opensAt(), room.closesAt());
+        } finally {
+            queries.record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+        }
     }
 }

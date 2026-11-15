@@ -40,6 +40,10 @@ const conflicts = {};
 for (const code of CONFLICT_CODES) {
   conflicts[code] = new Counter(`conflicts_${code}`);
 }
+// Read-your-writes checks (checkSeat): how many were made, and how many saw an answer older than a
+// change the same VU had just made (a stale read).
+const consistencyChecks = new Counter('consistency_checks');
+const consistencyStale = new Counter('consistency_stale');
 
 let unexpectedLogged = 0;
 
@@ -68,6 +72,11 @@ export function hour(h) {
   return `${String(h).padStart(2, '0')}:00`;
 }
 
+/** A local time on one of the next days, given in minutes after midnight: slot(0, 570) is 09:30 tomorrow. */
+export function slot(day, minutes) {
+  return at(day, `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`);
+}
+
 /** The workload's students: the first VUS benchmark accounts, one per VU. */
 export function students() {
   return fixture.students.slice(0, VUS);
@@ -79,22 +88,67 @@ export function vuIndex(vu) {
 }
 
 // ---- The API ----
+// Every call goes to BASE_URL unless it's given another instance's base URL as its last argument.
 
-export function book(token, seatId, start, end) {
-  const res = http.post(`${BASE_URL}/api/v1/reservations`, JSON.stringify({ seatId, startTime: start, endTime: end }),
+export function book(token, seatId, start, end, base = BASE_URL) {
+  const res = http.post(`${base}/api/v1/reservations`, JSON.stringify({ seatId, startTime: start, endTime: end }),
     params(token, 'book'));
   const outcome = record('book', res);
   return { outcome, id: res.status === 201 ? res.json('id') : null };
 }
 
-export function cancel(token, reservationId) {
-  return record('cancel', http.del(`${BASE_URL}/api/v1/reservations/${reservationId}`, null, params(token, 'cancel')));
+export function cancel(token, reservationId, base = BASE_URL) {
+  return record('cancel', http.del(`${base}/api/v1/reservations/${reservationId}`, null, params(token, 'cancel')));
 }
 
-export function availability(token, roomId, start, end) {
+export function availability(token, roomId, start, end, base = BASE_URL) {
+  return record('availability', availabilityRequest(token, roomId, start, end, base));
+}
+
+// The same, also returning how long the request took: k6's timings.duration, in milliseconds.
+export function availabilityTimed(token, roomId, start, end, base = BASE_URL) {
+  const res = availabilityRequest(token, roomId, start, end, base);
+  return { outcome: record('availability', res), ms: res.timings.duration };
+}
+
+function availabilityRequest(token, roomId, start, end, base) {
   const query = `startTime=${encodeURIComponent(start)}&endTime=${encodeURIComponent(end)}`;
-  return record('availability', http.get(`${BASE_URL}/api/v1/rooms/${roomId}/availability?${query}`,
-    params(token, 'availability')));
+  return http.get(`${base}/api/v1/rooms/${roomId}/availability?${query}`, params(token, 'availability'));
+}
+
+/**
+ * A read-your-writes check, right after the VU's own booking (expectFree false) or cancellation
+ * (expectFree true) of seatId: asks for the room's availability, on any instance, and counts the
+ * answer as stale if it shows the seat the other way. Each VU has a seat of its own, so nobody else
+ * can have changed it in between. The read counts as an ordinary availability request too.
+ */
+export function checkSeat(token, roomId, start, end, seatId, expectFree, base = BASE_URL) {
+  const res = availabilityRequest(token, roomId, start, end, base);
+  const outcome = record('availability', res);
+  if (outcome !== 'ok') {
+    return outcome;
+  }
+  const free = (res.json('availableSeats') || []).some((seat) => seat.id === seatId);
+  consistencyChecks.add(1);
+  if (free !== expectFree) {
+    consistencyStale.add(1);
+    if (unexpectedLogged < 5) {
+      unexpectedLogged++;
+      console.warn(`stale availability on ${base}: seat ${seatId} shown ${free ? 'free' : 'taken'}`);
+    }
+  }
+  return outcome;
+}
+
+/** The active rooms open at least from 09:00 to 21:00, the window the diverse workloads ask about. */
+export function roomsOpenNineToNine(token) {
+  const res = http.get(`${BASE_URL}/api/v1/rooms?page=0&size=50`, { headers: { Authorization: `Bearer ${token}` },
+    tags: { name: 'setup' } });
+  if (res.status !== 200) {
+    fail(`listing the rooms answered ${res.status}`);
+  }
+  return res.json('content').filter((room) => room.openingHours.opensAt.slice(0, 5) <= '09:00'
+    && room.openingHours.closesAt.slice(0, 5) >= '21:00').map((room) => room.id);
 }
 
 export function listMine(token) {
@@ -105,8 +159,32 @@ export function listRooms(token) {
   return record('rooms', http.get(`${BASE_URL}/api/v1/rooms?page=0&size=10`, params(token, 'rooms')));
 }
 
-/** Logs the accounts in, 25 at a time, and returns their tokens in the same order. Not measured. */
+/**
+ * The tokens the runner issued for the fixture's students, in their order: BENCH_TOKENS_PARTS JSON
+ * arrays in BENCH_TOKENS_0, BENCH_TOKENS_1 and so on (a Windows environment variable holds at most
+ * 32,767 characters, fewer than 100 tokens), only ever in k6's environment. Empty if there are none.
+ */
+function issuedTokens() {
+  const tokens = [];
+  for (let part = 0; part < Number(__ENV.BENCH_TOKENS_PARTS || 0); part++) {
+    const chunk = JSON.parse(__ENV[`BENCH_TOKENS_${part}`]);
+    tokens.push(...(Array.isArray(chunk) ? chunk : [chunk]));
+  }
+  return tokens;
+}
+
+/**
+ * Logs the accounts in, 25 at a time, and returns their tokens in the same order. Not measured. When
+ * the runner has issued the students' tokens already (issuedTokens), they're used instead, and
+ * setup() sends no request at all: no login's BCrypt work falls into the run.
+ */
 export function login(emails, password) {
+  if (fixture && emails.length <= fixture.students.length && emails.every((email, n) => email === fixture.students[n])) {
+    const issued = issuedTokens();
+    if (issued.length >= emails.length) {
+      return issued.slice(0, emails.length);
+    }
+  }
   const tokens = [];
   for (let first = 0; first < emails.length; first += 25) {
     const batch = emails.slice(first, first + 25).map((email) => ['POST', `${BASE_URL}/api/v1/auth/login`,
@@ -186,7 +264,7 @@ function record(endpoint, res) {
  * measured requests divided by the scenario's duration; latencies are k6's http_req_duration of the
  * measured requests (sending, waiting and receiving, without connection setup), in milliseconds.
  */
-export function summary(data, workload) {
+export function summary(data, workload, extra = {}) {
   const metrics = data.metrics;
   const value = (name, stat) => (metrics[name] && metrics[name].values[stat] !== undefined ? metrics[name].values[stat] : 0);
   const latencyOf = (name) => ({
@@ -197,6 +275,8 @@ export function summary(data, workload) {
   for (const outcome of OUTCOMES) {
     totals[outcome] = 0;
   }
+  // A fixed-duration run's own duration; for a run of fixed iterations (DURATION_SECONDS 0), the time it took.
+  const seconds = DURATION_SECONDS > 0 ? DURATION_SECONDS : data.state.testRunDurationMs / 1000;
   const endpoints = {};
   let requests = 0;
   for (const endpoint of ENDPOINTS) {
@@ -210,7 +290,7 @@ export function summary(data, workload) {
       totals[outcome] += counted[outcome];
     }
     endpoints[endpoint] = {
-      requests: count, throughputPerSecond: count / DURATION_SECONDS, outcomes: counted, latencyMs: latencyOf(`latency_${endpoint}`),
+      requests: count, throughputPerSecond: count / seconds, outcomes: counted, latencyMs: latencyOf(`latency_${endpoint}`),
     };
     requests += count;
   }
@@ -219,7 +299,7 @@ export function summary(data, workload) {
     conflictsByCode[code] = value(`conflicts_${code}`, 'count');
   }
   const systemFailures = totals.busy + totals.unavailable + totals.server_error + totals.network_error;
-  const result = {
+  const result = Object.assign({
     workload,
     variant: __ENV.VARIANT || 'default',
     label: __ENV.LABEL || '',
@@ -229,7 +309,7 @@ export function summary(data, workload) {
     measuredFrom: data.setup_data && data.setup_data.measuredFrom ? data.setup_data.measuredFrom : null,
     testRunDurationMs: data.state.testRunDurationMs,
     requests,
-    throughputPerSecond: requests / DURATION_SECONDS,
+    throughputPerSecond: requests / seconds,
     outcomes: totals,
     conflictsByCode,
     businessConflictRate: requests ? totals.conflict / requests : 0,
@@ -237,7 +317,8 @@ export function summary(data, workload) {
     unexpectedClientErrorRate: requests ? totals.client_error / requests : 0,
     latencyMs: latencyOf('latency_all'),
     endpoints,
-  };
+    consistency: { checks: value('consistency_checks', 'count'), stale: value('consistency_stale', 'count') },
+  }, extra);
   const report = `${workload} (${result.variant}, ${VUS} VUs, ${DURATION_SECONDS} s, pool ${result.poolSize}): ${requests} requests, `
     + `${result.throughputPerSecond.toFixed(1)}/s, ok ${totals.ok}, 409 ${totals.conflict}, `
     + `503 ${totals.busy + totals.unavailable}, 500 ${totals.server_error}, network ${totals.network_error}, `

@@ -20,8 +20,10 @@ exhausted connection pool (§7.11), with reproducible k6 benchmarks and their me
 Step 15 added check-in and the scheduled lifecycle job, which records no-shows and completions (§8),
 completing Phase 2. Phase 3 has begun: Step 16 added the optional Redis cache of seat availability,
 off by default, with invalidation after every committed change, safe on any number of instances, and
-answering from PostgreSQL whenever Redis can't (§9.2). Its performance is measured in Step 17.
-Anything described here as planned doesn't exist yet.
+answering from PostgreSQL whenever Redis can't (§9.2). Step 17 measured it, caching off against
+caching on, and moved its invalidation after the transaction's connection is back in the pool, which
+the measurements called for (§9.2, and `docs/performance/redis-benchmark.md`); Redis became optional
+in Docker Compose (§5). Anything described here as planned doesn't exist yet.
 
 ## Contents
 
@@ -206,25 +208,39 @@ runs a single PostgreSQL service:
     sequence `USAGE` (via `ALTER DEFAULT PRIVILEGES`), so the running application can't change the
     schema.
 
-**Local Redis (Phase 3, Step 16).** The same file runs a second service, `redis`, for the optional
-availability cache (§9.2). The backend needs it only with caching on; everything else works without it.
+**Local Redis (Phase 3, Step 16; optional since Step 17).** The same file runs a second service,
+`redis`, for the optional availability cache (§9.2). The backend needs it only with caching on;
+everything else works without it.
 
+- **Started only when asked for.** The service is in the Compose profile `cache`:
+  `docker compose up -d --wait redis` starts it (naming a service enables its profile), and
+  `docker compose --profile cache up -d --wait` both services. Plain `docker compose up` starts
+  PostgreSQL alone, so caching off, the default, needs no Redis at all (Step 17; until then, plain
+  `up` started both).
 - **Container and access.** `studyroom-redis`, image `redis:8.10.3-alpine`, restart policy
-  `unless-stopped`, published on `127.0.0.1:${REDIS_PORT}` only.
-- **A password from `.env`.** Every client must authenticate with `STUDYROOM_REDIS_PASSWORD`, which
-  `.env` holds (deliberately empty in `.env.example`: each developer generates one) and the backend's
-  dev profile reads too. It reaches `redis-server` on its standard input, as a line of configuration,
-  never on a command line where the process list would show it; the health check passes it to
-  `redis-cli` through `REDISCLI_AUTH`, for the same reason.
+  `unless-stopped`, published on `127.0.0.1:${REDIS_PORT}` only (6379 when unset).
+- **A password from `.env`, and no Redis without one.** Every client must authenticate with
+  `STUDYROOM_REDIS_PASSWORD`, which `.env` holds (deliberately empty in `.env.example`: each developer
+  generates one) and the backend's dev profile reads too. Compose doesn't require the variable, so
+  that an `.env` without it still starts PostgreSQL; the container's entrypoint does: without a
+  password it stops at once with `studyroom-redis: STUDYROOM_REDIS_PASSWORD must be set in .env`,
+  rather than serve an open cache. The password reaches `redis-server` on its standard input, as a
+  line of configuration, never on a command line where the process list would show it; the health
+  check passes it to `redis-cli` through `REDISCLI_AUTH`, for the same reason.
+- **A clean shutdown.** The entrypoint hands the configuration over in a here-document, so its
+  `exec` replaces the shell and `redis-server` is the container's main process: `docker compose stop
+  redis` sends it SIGTERM, and it exits at once with code 0. Until Step 17 a pipe kept the shell in
+  its place, which ignored SIGTERM, and Docker killed Redis after its grace period (exit code 137,
+  about 3 to 4 seconds, with Redis still serving meanwhile; found by the outage benchmark).
 - **A cache, not a store.** No snapshots, no append-only file, and `/data` on a `tmpfs`: a restart
   starts empty, so it can never bring back answers older than the invalidations made since (§9.2), and
   nothing reaches the disk. Memory is capped at 128 MB with `allkeys-lru` eviction; every key expires
   anyway.
 - **Health check.** `redis-cli ping`, answered `PONG` only after authentication.
-- **The PostgreSQL service and its volume are unchanged.** Starting Redis alone
-  (`docker compose up -d --wait redis`) leaves the database container as it is. Since Compose checks
-  the whole file, an `.env` from before Step 16 needs the two new variables (`REDIS_PORT`,
-  `STUDYROOM_REDIS_PASSWORD`) even to start PostgreSQL.
+- **The PostgreSQL service and its volume are unchanged.** Starting or stopping Redis
+  (`docker compose up -d --wait redis`, `docker compose stop redis`) leaves the database container as
+  it is (checked in Step 17: the same container, never restarted), and an `.env` from before Step 16,
+  without any Redis line, starts PostgreSQL as before.
 
 ## 6. Data model
 
@@ -1574,6 +1590,7 @@ PostgreSQL still decides every booking: no write path reads the cache.
 |---|---|
 | Lookups, keys, generations, shared misses, fallback, deferred invalidations | `availability.AvailabilityCache` |
 | Invalidation after commit | `availability.AvailabilityInvalidation` (`@TransactionalEventListener`) |
+| ... run once the connection is back in the pool | `common.persistence.AfterConnectionRelease`, `ReleaseAwareJpaTransactionManager` (the application's transaction manager, `config.TransactionManagerConfig`) |
 | The PostgreSQL query a miss runs | `availability.AvailabilityQuery` |
 | What changed, announced inside the change's transaction | `reservation.SeatOccupancyChanged`, `room.RoomChanged` |
 | Settings, the Redis client's adjustments, the circuit breaker | `cache.CacheSettings`, `cache.CacheConfig`, `cache.RedisCircuitBreaker` |
@@ -1662,9 +1679,28 @@ transaction's `AFTER_COMMIT` phase: a change that's refused or rolled back inval
 (`AvailabilityCacheIT` checks a refused booking, a stale version, a blocked deactivation, and events
 in a rolled-back transaction), and one that commits invalidates on the thread that committed it,
 before the request is answered. So the client that made a change, and anyone it tells, then reads the
-new state, on any instance. The phase runs while the transaction's connection is still checked out,
-so it's kept short: one `SET` per room, bounded by the command timeout, and skipped at once while the
-circuit breaker is open.
+new state, on any instance. It's kept short: one `SET` per room, bounded by the command timeout, and
+skipped at once while the circuit breaker is open.
+
+**After the connection is back in the pool (Step 17).** Spring runs the `AFTER_COMMIT` phase before it
+releases the transaction's connection: a commit runs `doCommit`, then the completion callbacks, then
+the cleanup that closes the `EntityManager` and returns the connection. So in Step 16 every
+invalidation's Redis round trip held a pooled connection that had nothing left to do, and Step 17
+measured what that costs once the pool is saturated (50 VUs of bookings against a pool of 20): 8.5 %
+of the throughput with Redis normal, 40 % with Redis 20 ms slower, which the circuit breaker can't
+help since nothing fails. Now the listener hands the invalidation to
+`common.persistence.AfterConnectionRelease`, and the application's transaction manager,
+`ReleaseAwareJpaTransactionManager` (Spring's `JpaTransactionManager` with two overrides, built by
+`config.TransactionManagerConfig` as Spring Boot builds its own), runs it right after the cleanup: on
+the same thread, in order, before the transactional call returns and so before the response. Nothing
+moves to another thread, nothing can be lost or reordered against the response, and the time between
+the commit and the invalidation is what it was. Work handed over outside a commit (an event without a
+transaction, a rollback's callbacks, a test slice with Boot's own manager) runs at once, as before; a
+transaction committed from another's callbacks keeps its work apart; a failure is logged and the rest
+still runs. `AfterConnectionReleaseIT` checks all of that against the transaction's own connection
+(closed, back in the pool, when the work runs); `AvailabilityCacheIT`, that the invalidation isn't done
+during the commit's callbacks but is by the time the commit returns (a test that fails on Step 16's
+code).
 
 **Generations: one `SET` hides every interval of a room.** A room's entries record the generation
 they were computed in, and count only while it's current. Invalidating a room replaces its generation
@@ -1748,6 +1784,8 @@ soon as they're invalidated; clients refetch, and nothing is pushed.
 | `studyroom.cache.availability.invalidations` | `cause` (`booking`, `cancellation`, `no-show`, `completion`, `room`, `seat`), `outcome` (`done`, `deferred`, `retried`) | Rooms invalidated |
 | `studyroom.cache.availability.deferred` (gauge) | | Rooms whose invalidation is still due |
 | `studyroom.cache.errors` | `operation`: `lookup`, `store`, `invalidation`, `decode` | Failed Redis calls, unreadable entries |
+| `studyroom.cache.availability.after-commit` (timer) | | Each after-commit invalidation's duration, run after the connection's release (Step 17) |
+| `studyroom.availability.queries` (timer) | | Availability lookups that reached PostgreSQL (three statements each), caching on or off (Step 17) |
 
 No tag holds a room, a seat, a user or a time. The log says once per outage that Redis is unavailable
 (WARN, with the failure's type and first line, never a stack trace or a value), and once that it's
@@ -1765,11 +1803,33 @@ itself, at most once every 5 seconds. Hits and misses aren't logged.
   is off.
 - **Tests and CI:** no Redis is needed but for the cache tests, which start their own container.
 
-**Performance: expected, not yet measured.** A hit costs one Redis round trip and skips the three
-availability queries and their transaction; the account lookup that authorizes every request (§10.6)
-still reads PostgreSQL. A miss costs that round trip, the query and one more round trip to store. No
-latency or throughput figure is claimed: Step 17 measures availability with the cache on and off
-(§7.12's method: warm-up, repeated runs, raw output committed).
+#### Performance (measured in Step 17)
+
+Caching off against caching on, on one laptop, three rounds of 30 s per configuration, the median
+(the analysis, the method and every figure: `docs/performance/redis-benchmark.md`):
+
+| Workload | req/s off → on | p99 off → on | Availability queries per request |
+|---|---|---|---|
+| One question, over and over: 1 VU, 50 VUs, 100 VUs | 168 → 310, 1,050 → 2,577, 1,126 → 2,709 | 9.3 → 5.1, 80 → 33, 167 → 76 ms | −100 % |
+| About 4,950 questions at random: 10 VUs, 50 VUs | 983 → 1,364, 1,318 → 2,330 | 14 → 16 (higher), 60 → 50 ms | −77 %, −86 % |
+| Reads among constant bookings and cancellations (83 % reads), 50 VUs | 1,112 → 1,632 | 74 → 54 ms | −86 % |
+| One seat everyone books, 50 VUs | 351 → 356 (within the noise) | 179.5 → 180.5 ms | - |
+| Own seats booked and cancelled, 50 VUs (Step 16's invalidation) | 947 → 883 | 86 → 89 ms | - |
+
+- **A hit costs one Redis round trip and skips the three availability statements and their
+  transaction**; the account lookup that authorizes every request (§10.6) still reads PostgreSQL, so
+  a request's PostgreSQL transactions fall from two to one, its rows read by scans from about 490 to
+  one, and PostgreSQL's CPU per request by up to 72 %.
+- **A miss costs two round trips more than no cache** (about 2 ms here): diverse questions at moderate
+  traffic have a slower tail (p99 +14 % at 10 VUs), and a cold pass over 440 questions is 2.1 ms
+  slower per question, a warm one 4.4 ms faster.
+- **Under constant writes the hit rate collapses (2.7 %), the savings don't**: concurrent misses share
+  one query, which is what cuts the queries by 86 %.
+- **Writes pay for the invalidation**: with Step 16's after-commit timing, a write-only load lost 8.5 %
+  of its throughput with Redis normal and 40 % with Redis 20 ms slower, all of it connection time. With
+  the invalidation after the connection's release, measured back to back with Step 16's build in a later session, a write-only load's throughput rose 64 % with Redis 20 ms slower (keeping 87 % to 91 % of caching off's instead of 52 % to 55 %), and with Redis normal its cost fell from 10 % to 21 % to 5 % to 9 %; a mixed load gained 6 %.
+- **Redis stopped or hung**: every request answered (0 failures in 711,215 requests through six
+  outages), at the throughput of caching off; caching back 1.4 to 3 s after Redis.
 
 ## 10. Security
 
@@ -2958,7 +3018,8 @@ troubleshooting table covers other machines.
 ├── .github/workflows/backend-ci.yml    CI: build and every test on GitHub Actions (Step 11)
 ├── docs/
 │   ├── architecture.md                 this document
-│   └── adr/                            architecture decision records
+│   ├── adr/                            architecture decision records
+│   └── performance/                    the cache benchmarks' analysis (Step 17)
 ├── infra/postgres/
 │   ├── initdb/                         database init scripts: 10-create-app-role.sql (Step 3)
 │   └── superuser.env.example           template for the git-ignored superuser password file (Step 6.1)
@@ -2971,8 +3032,9 @@ troubleshooting table covers other machines.
 │       │   ├── user/  room/  reservation/  availability/
 │       │   ├── cache/                   the Redis cache's settings, client adjustments, circuit breaker (Step 16)
 │       │   ├── security/                Spring Security, JWT issuing and validation, CurrentUser
-│       │   ├── config/                  Clock, JPA auditing, OpenAPI
-│       │   ├── common/                  persistence base class; error handling, shared web types
+│       │   ├── config/                  Clock, JPA auditing, OpenAPI, the transaction manager (Step 17)
+│       │   ├── common/                  persistence base class, work after a commit's connection release
+│       │   │                            (Step 17); error handling, shared web types
 │       │   └── demo/                    demo dataset and its opt-in seeder, dev profile only (Step 8)
 │       ├── main/resources/
 │       │   ├── application.yml          shared defaults; no credentials
@@ -2986,8 +3048,8 @@ troubleshooting table covers other machines.
 │       │                                the cache tests' context and the TCP proxy (Step 16)
 │       └── test/resources/config/       test-only settings, such as the test signing key
 ├── frontend/                            (Phase 4) Vite + React + TypeScript
-└── benchmarks/                          k6 workloads, their runner and recorded results (Step 14);
-                                         cache comparisons in Step 17
+└── benchmarks/                          k6 workloads, their runners and recorded results (Step 14;
+                                         the cache comparisons, run-cache-benchmarks.ps1, Step 17)
 ```
 
 ## 15. Roadmap
@@ -3030,7 +3092,7 @@ troubleshooting table covers other machines.
 | Step | Scope | Status |
 |---|---|---|
 | 16 | The optional Redis cache of seat availability (§9.2): Redis 8 in Docker Compose, off by default; cache-aside with every rule checked on every request; keys by room and instants; a 15-second TTL; invalidation after every committed change by room generations, so a late write can't bring stale data back and no key is ever scanned; concurrent misses sharing one query; several instances; fallback to PostgreSQL, bounded timeouts, a circuit breaker and deferred invalidations when Redis fails; metrics | Done |
-| 17 | Benchmarks of availability with the cache on and off | Planned |
+| 17 | Benchmarks of the cache, caching off against on (`docs/performance/redis-benchmark.md`): repeated, diverse and mixed reads, contended and independent bookings, two instances, Redis slow, stopped and hung, cold and warm passes, with PostgreSQL's load per request; the invalidation moved after the connection's release, which they called for (§9.2); Redis optional in Docker Compose, and stopped cleanly (§5) | Done |
 
 ## 16. Risks and trade-offs
 
@@ -3039,10 +3101,10 @@ troubleshooting table covers other machines.
 | Simultaneous conflicting inserts deadlock (`40P01`), and the resulting `CannotAcquireLockException` would become HTTP 500 | Measured in Step 12 (§7.3): in a simultaneous race of 8 transactions for one seat, all 7 losers were aborted by the deadlock detector, about a second apart, and none got `23P01`. Resolved in Step 13: bookings lock the student, the room and the seat in that order first, so they queue and get a `23P01` at once (8 requests at once through the API: no deadlock, no 5xx); a booking that's aborted anyway, by a writer outside the lock order, is retried in a new transaction, at most 3 attempts, then answered 503 (`BookingConcurrencyIT` stages a real deadlock); and any `PessimisticLockingFailureException` nothing retried is a 503, not a 500. |
 | A booking request's retries add latency, and its 503 when they run out isn't a decision | Retries happen only for `40P01` and `40001`, which the lock order makes rare: none occurred in the API races. The waits are short (at most 500 ms each, jittered) and bounded (3 attempts). A 503 says nothing was saved; the client sends the request again. |
 | Concurrency tests that end up measuring the connection pool instead of the database | Assert outcomes, never timings. The suite on the application's own resources keeps every burst within them (100 requests drain in well under the pool's 5-second wait), and the pool's limits are tested on purpose, in a context of their own with a pool of 3 (`ConstrainedResourcesIT`, §7.7) |
-| Benchmark noise on a developer laptop, where k6, the application and the database's VM share one CPU; small datasets understate cache benefits | Step 14: warm-up runs, three measured runs per configuration with medians and ranges, comparisons made back to back in one session, the hardware and settings recorded, raw output committed (§7.12). Effects smaller than a workload's run-to-run spread aren't claimed. The cache benchmarks (Step 17) add synthetic history at realistic volume; until they run, no cache speed-up is claimed (§9.2). |
+| Benchmark noise on a developer laptop, where k6, the application and the database's VM share one CPU; small datasets understate cache benefits | Step 14: warm-up runs, three measured runs per configuration with medians and ranges, comparisons made back to back in one session, the hardware and settings recorded, raw output committed (§7.12). Effects smaller than a workload's run-to-run spread aren't claimed. The cache benchmarks (Step 17) follow the same method, with caching off and on alternating in ABBA order within each session, and record free memory and the timer resolution with every run (`docs/performance/redis-benchmark.md`). They add no synthetic history: cancelled and past reservations are outside the partial index the availability query reads, and while a session churned the table to 509,158 rows, the query's mean time at 10 VUs stayed at 4 to 5 ms. A campus with many more rooms than the benchmark's 11 would spread questions over more keys, so lower hit rates at a given request rate. |
 | A token issued before a role change or a disabled account kept its old rights for up to 60 minutes | Resolved in Step 6.1: every authenticated request reads the account's role and enabled flag from PostgreSQL, so changes apply to the very next request (§10.6) |
 | A single token can't be revoked before it expires, for example after a logout or when one device's token is stolen. Disabling the account stops all its tokens, but nothing narrower exists. | Short lifetime (60 minutes). Logout, refresh tokens and per-token revocation (a `jti` deny list, or a per-account token version checked in the same lookup) are decided in Phase 4. |
-| Every authenticated request costs one database query, and while PostgreSQL is unavailable every authenticated request fails (500) and logs an error with its stack trace | A single primary-key lookup in a short read-only transaction; anonymous and invalid tokens cost none. Failing closed is the intent. No cache, because a cache would reintroduce staleness; the cost is measured in Phase 3. The health check reports the outage (503). A lookup that only found the pool exhausted answers 503 `SERVER_BUSY` instead (Step 14, §7.11). |
+| Every authenticated request costs one database query, and while PostgreSQL is unavailable every authenticated request fails (500) and logs an error with its stack trace | A single primary-key lookup in a short read-only transaction; anonymous and invalid tokens cost none. Failing closed is the intent. No cache, because a cache would reintroduce staleness; Step 17 measured the cost: it's what remains of PostgreSQL's work on an availability cache hit, one transaction and one row read by primary key per request (transactions per request fall from 2 to 1, not to 0). The health check reports the outage (503). A lookup that only found the pool exhausted answers 503 `SERVER_BUSY` instead (Step 14, §7.11). |
 | Spring Security 7.1 serves RFC 9728 metadata (`/.well-known/oauth-protected-resource`) publicly, before the authorization rules, and it can't be switched off | It reveals only the base URL and the accepted token transport. Its incorrect certificate-binding claim is corrected, and `SecurityRulesIT` pins the exact document. |
 | `.env` is imported whole by the backend's dev profile, so any secret in it reaches the backend's `Environment` | Resolved in Step 6.1 for the superuser password, which moved to `infra/postgres/superuser.env`, read by the database container only. `.env` must only ever hold what the backend may see. |
 | Login has no rate limiting, so passwords can be guessed online, at BCrypt speed | The response never reveals whether an account exists, and BCrypt cost 10 slows every attempt. Rate limiting per client and per account comes with Redis in Phase 3. |
@@ -3095,9 +3157,12 @@ troubleshooting table covers other machines.
 | A burst of requests larger than the connection pool (10 at the time) waits for connections, up to 5 seconds, and a request that got none failed with a 500 | Resolved in Step 14 (§7.11): it gets 503 `SERVER_BUSY` with `Retry-After`, never a 409 or a 500, and the pool recovers by itself (`ConstrainedResourcesIT`). Bookings hold a connection for milliseconds (§7.12), so the benchmarks' bursts of 100 queued for connections without one timeout; a burst that outlasts the 5-second wait gets the 503 by design. |
 | The pool's size (20) was chosen from measurements on one laptop, where k6, the application and the database's VM share the CPU and every round trip crosses into the VM | It's a setting (`spring.datasource.hikari.maximum-pool-size`, or `SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE`), per instance, and `run-benchmarks.ps1 -Plan pool` repeats the comparison on other hardware. What the measurements show holds beyond this machine: past the point where connections mostly wait for each other's locks (one contended seat), more connections only lengthen the queue (§7.12). |
 | A cached availability answer can be stale when its invalidation is lost: Redis unreachable from one instance while others still read it, an instance dying between its commit and its invalidation, a change made outside the application | Bounded by the TTL (15 s) after the entry was written; a deferred invalidation ends it sooner when the instance lives on (§9.2). Availability is informational: PostgreSQL decides every booking, so the worst case is a 409, or a freed seat shown as taken for those seconds. |
-| Invalidation runs in the transaction's after-commit phase, while its database connection is still checked out | One `SET` per room, bounded by the 250 ms command timeout, and skipped at once while the circuit breaker is open, so a hung Redis holds a connection that long once per backoff, not on every change. Deferring the invalidation to another thread would return the connection sooner, but would answer the request before its change is visible. |
+| Invalidation ran in the transaction's after-commit phase, while its database connection was still checked out, so a slow Redis held pooled connections: measured in Step 17 at 8.5 % of a write-only load's throughput with Redis normal and 40 % with Redis 20 ms slower, on a saturated pool | Resolved in Step 17 (§9.2): the invalidation runs once the connection is back in the pool, on the same thread, before the response; measured back to back with Step 16's build in a later session, a write-only load's throughput rose 64 % with Redis 20 ms slower (keeping 87 % to 91 % of caching off's instead of 52 % to 55 %), and with Redis normal its cost fell from 10 % to 21 % to 5 % to 9 %; a mixed load gained 6 %. Deferring it to another thread would have answered requests before their change was visible; it isn't done. |
+| A slow Redis (slower than normal but under the 250 ms command timeout) still slows every booking and cancellation by its round trip, and every hit and miss by one or two | Bounded by the command timeout, and no longer holding a database connection (Step 17). Nothing fails, so the circuit breaker doesn't open; a latency-based breaker could skip a slow Redis, at the price of answering from PostgreSQL while it's merely slow. |
+| A miss costs two Redis round trips more than no cache, so with diverse questions at moderate traffic the tail is slower (B at 10 VUs: p95 +9 %, p99 +14 %, while the median falls 40 % and throughput rises 39 %) | Measured and accepted: about 1 ms per round trip here, 0.1 to 0.3 ms on a data-center network; at higher traffic the hits outweigh it at every percentile (B at 50 VUs). |
+| The release-first invalidation depends on the application's transaction manager (`ReleaseAwareJpaTransactionManager`) | A transaction run through another manager (a test slice with Spring Boot's own, a second data source added later) invalidates at once, in its callback, holding its connection as before Step 17: slower, never wrong. `AfterConnectionReleaseIT` checks that the application runs with this manager. |
 | Concurrent misses are shared per instance only, so N instances can still send N identical queries when a room's answers are invalidated | No distributed lock, on purpose: it would add a failure mode for a few queries. Each instance sends at most one per interval and generation. |
-| Every booking in a room invalidates every cached interval of that room, so a busy room's answers are often misses | Generations make the invalidation one `SET` whatever the number of intervals, which correctness needs more than precision. Finer invalidation (by interval or day) would need to know which entries a change touches; Step 17 measures whether it's worth it. |
+| Every booking in a room invalidates every cached interval of that room, so a busy room's answers are often misses | Generations make the invalidation one `SET` whatever the number of intervals, which correctness needs more than precision. Finer invalidation (by interval or day) would need to know which entries a change touches. Step 17 measured a room under constant bookings and cancellations (2.7 % hits): concurrent misses sharing one query still cut its availability queries by 86 % and raised throughput by 47 %, so finer invalidation isn't worth its complexity. |
 | A Redis that persists snapshots and is restored could bring back an old generation with its entries | The development Redis persists nothing; a Redis for this cache shouldn't either. Generations are random, so a lost or expired generation key never revives old entries. |
 | During an outage, Lettuce logs its reconnection attempts itself: an INFO line, and a WARN with a stack trace when an attempt fails, at most once every 5 seconds (the rest at DEBUG) | Left as is: it's the client's own view of the outage, next to the cache's single WARN line, and bounded. |
 | Administrators can book seats for themselves | Deliberate: they book under the same rules and quota as students, for their own account only; acting on someone else's reservation needs `/api/v1/admin/reservations`. |

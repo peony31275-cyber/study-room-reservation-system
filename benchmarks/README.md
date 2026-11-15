@@ -14,8 +14,12 @@ Recorded results, each with its environment and raw output:
 - [`results/2026-11-12-full-pool10`](results/2026-11-12-full-pool10/results.md): the same with the earlier pool of 10.
 - [`results/2026-11-12-pools`](results/2026-11-12-pools/results.md): pool sizes 5, 10, 20 and 40 compared in one session, which made 20 the default.
 - [`results/2026-11-12-lock-timeout`](results/2026-11-12-lock-timeout/results.md): the cost of the booking's lock-wait bound, which moved it into the first lock's statement.
+- [`results/2026-11-13-cache`](results/2026-11-13-cache/results.md): the Redis availability cache, caching off against caching on, every experiment of `run-cache-benchmarks.ps1` (Step 17, with Step 16's invalidation).
+- [`results/2026-11-13-cache-overhead-before`](results/2026-11-13-cache-overhead-before/results.md) and [`-after`](results/2026-11-13-cache-overhead-after/results.md): the invalidation's cost with Step 16's build and with Step 17's, back to back.
+- [`results/2026-11-13-cache-step17`](results/2026-11-13-cache-step17/results.md): contention, the Redis outage and two instances with Step 17's build.
 
-The interpretation is in [docs/architecture.md, section 7.12](../docs/architecture.md#712-measured-behavior-step-14).
+The interpretation is in [docs/architecture.md, section 7.12](../docs/architecture.md#712-measured-behavior-step-14),
+and for the cache in [docs/performance/redis-benchmark.md](../docs/performance/redis-benchmark.md).
 
 ## The workloads
 
@@ -116,3 +120,57 @@ random password for the run, and both reach k6 only through its environment, nev
 line, a file or the output. If a run is interrupted, the cleanup still runs; if it can't, the next
 run refuses to start until `-CleanupLeftovers` has deleted the leftovers (room codes `TMP-S14-*`,
 accounts `tmp-s14-*@example.test`).
+
+## The cache benchmarks (Step 17)
+
+`run-cache-benchmarks.ps1` compares the Redis availability cache
+([docs/architecture.md, section 9.2](../docs/architecture.md#92-the-redis-cache-implemented-in-step-16))
+off and on. It reuses `setup-fixture.js` (with its own names: room `TMP-S17-BENCH`, accounts
+`tmp-s17-*@example.test`), the helpers in `k6/lib/bench.js`, and the method above: warm-ups, three
+measured rounds of 30 s each followed by 11 s of quiet, medians and ranges, the cleanup and the
+fingerprint check. What differs:
+
+- **Two instances at once**, caching off on port 8080 and caching on on 8081, from the same jar with
+  the same settings otherwise (pool of 20, lifecycle job off, a fixed 256 MB heap). Only one is under
+  load at a time. Within a round, off and on run back to back, in ABBA order across rounds (off then
+  on, on then off, off then on), so whatever drifts during the session falls on both.
+- **The cache's state is set before every run**: emptied (cold), or emptied and then primed with one
+  request (warm, for the hot workload).
+- **More is recorded per run.** From the application: cache lookups by result (hit, miss, coalesced,
+  fallback), invalidations by outcome, Redis errors, deferred invalidations, the availability queries
+  that reached PostgreSQL (`studyroom.availability.queries`), the after-commit invalidation's duration
+  (`studyroom.cache.availability.after-commit`), the Redis client's `MGET` and `SET` times, the
+  server-side duration of availability requests, GC pauses, and the pool's active and pending
+  connections every 500 ms. From Redis: `INFO` stats, commandstats and memory. The CPU time of the
+  PostgreSQL and Redis containers (from their cgroups), of the JVMs and of k6. Free memory and the
+  Windows timer resolution.
+
+| Experiment | Script | What every VU does | VUs |
+|---|---|---|---|
+| `hot` (A) | `availability-hot.js` | Asks the same question as everyone else; caching on starts warm | 1, 10, 50, 100 |
+| `diverse` (B) | `availability-diverse.js` | Asks one of about 4,950 questions at random (11 rooms, 5 days, 90 intervals); cold start | 10, 50 |
+| `passes` | `availability-passes.js` | Shares a fixed list of 440 questions, each asked once per pass: caching off, cold, warm | 10 |
+| `mixed` (C) | `mixed-reads-bookings.js` | 4 reads, books its own seat, checks it shows taken, 4 reads, cancels, checks it shows free (83 % reads) | 50 |
+| `contention` (D) | `single-seat.js` | Books the one seat everyone wants | 50 |
+| `independent` (E) | `independent-seats.js` | Books its own seat and cancels it | 50 |
+| `overhead` | `independent-seats.js`, `mixed-reads-bookings.js` | As above, caching off, and on with Redis normal, slowed by 20 ms per packet (`tc netem`), stopped, and paused | 50 |
+| `outage` (G) | `outage-timeline.js` | Reads, and every fifth iteration a booking and its cancellation, while Redis is stopped (or paused) at 30 % of the run and back at 60 %; counted in 5-second buckets | 20 |
+| `multi` (F) | `multi-instance.js` | Two instances sharing PostgreSQL and Redis: changes on one, read-your-writes checks on the other | 50 |
+
+```powershell
+# Everything, about 105 minutes. Results: benchmarks/results/<date-time>-cache/
+.\benchmarks\run-cache-benchmarks.ps1 -K6 k6
+# Some experiments, with other rounds and durations
+.\benchmarks\run-cache-benchmarks.ps1 -K6 k6 -Only hot,diverse -Repeats 5 -MeasureSeconds 60
+# Every experiment once, briefly: 5 VUs, 5-second runs
+.\benchmarks\run-cache-benchmarks.ps1 -K6 k6 -Plan smoke
+# Two builds back to back: -Jar names another jar, relative to backend\
+.\benchmarks\run-cache-benchmarks.ps1 -K6 k6 -Only overhead -Jar target\before.jar -OutDir benchmarks\results\before
+```
+
+Prerequisites as above, plus Redis (`docker compose up -d --wait redis`, which needs
+`STUDYROOM_REDIS_PASSWORD` in `.env`) and ports 8080 to 8083 free. **Safety**, in addition to the
+above: the only Redis keys it touches are the cache's own (`studyroom:availability:*`); for the
+latency condition it builds a small local image with `tc` (`studyroom-bench-netem`, from Alpine),
+attaches it to Redis's network namespace for those runs only, and removes it at the end; it leaves
+Redis running, healthy and without injected latency, and checks that it did.

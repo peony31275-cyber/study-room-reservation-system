@@ -24,7 +24,7 @@ class AvailabilityCacheConfig {
     }
 
     @Bean
-    AvailabilityInvalidation availabilityInvalidation(AvailabilityCache cache) {
-        return new AvailabilityInvalidation(cache);
+    AvailabilityInvalidation availabilityInvalidation(AvailabilityCache cache, MeterRegistry meters) {
+        return new AvailabilityInvalidation(cache, meters);
     }
 }
