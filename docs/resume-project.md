@@ -21,7 +21,7 @@ Testcontainers, Playwright, k6
 - Designed deterministic row locking (student, room, seat), bounded lock waits and jittered retries for
   deadlocks and serialization failures, plus a scheduled no-show job using `SKIP LOCKED` batches; across 126
   single-machine k6 load-test runs there were zero 5xx errors and zero deadlocks, and resizing the connection
-  pool from 10 to 20 raised booking throughput 29% (676 to 874 requests/s).
+  pool from 10 to 20 raised throughput 29% (676 to 874 requests/s) for 100 users booking and cancelling seats.
 - Built an optional Redis cache-aside layer for seat availability with post-commit invalidation, coalesced
   cache misses and a circuit-breaker fallback to PostgreSQL; in k6 benchmarks it raised repeated-read
   throughput 146% and cut p95 latency 60%, with 0 stale reads in 142,402 read-your-writes checks and 0 failed
