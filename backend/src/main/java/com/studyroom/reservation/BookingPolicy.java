@@ -7,6 +7,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalTime;
@@ -252,9 +253,19 @@ public record BookingPolicy(
         return !lockTimeout.isZero();
     }
 
-    /** Whether the instant is on the slot grid of the library's time zone: no seconds, a multiple of the slot. */
+    /**
+     * Whether the instant is on the slot grid of the library's time zone: no seconds, a multiple of the slot.
+     * An instant whose local date in that zone is beyond {@link java.time.LocalDate}'s range (around the year
+     * ±999,999,999, which a request may still name) is on no grid: it's refused as an invalid time, never a
+     * {@link DateTimeException} and a 500.
+     */
     boolean isOnSlotGrid(Instant instant) {
-        LocalTime local = instant.atZone(timeZone).toLocalTime();
+        LocalTime local;
+        try {
+            local = instant.atZone(timeZone).toLocalTime();
+        } catch (DateTimeException beyondTheCalendar) {
+            return false;
+        }
         return local.getNano() == 0 && local.toSecondOfDay() % slot.toSeconds() == 0;
     }
 

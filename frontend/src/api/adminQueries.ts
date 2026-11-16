@@ -27,7 +27,7 @@ import {
   type UpdateRoomRequest,
   type UpdateSeatRequest,
 } from './admin';
-import { isApiError } from './ApiError';
+import { isApiError, outcomeUnknown } from './ApiError';
 import type { ReservationStatus } from './types';
 
 /**
@@ -164,9 +164,12 @@ function roomChanged(queryClient: QueryClient, room: AdminRoomDetails): Promise<
   ]).then(() => undefined);
 }
 
-/** A stale version or a vanished room: the copy on screen is out of date, so it's read again. */
+/**
+ * A stale version or a vanished room: the copy on screen is out of date, so it's read again. So is it when
+ * the change may have been made although no answer said so (outcomeUnknown).
+ */
 function refreshAfterConflict(queryClient: QueryClient, error: unknown, roomId: number): void {
-  if (isApiError(error) && (error.status === 409 || error.status === 404)) {
+  if ((isApiError(error) && (error.status === 409 || error.status === 404)) || outcomeUnknown(error)) {
     void queryClient.invalidateQueries({ queryKey: adminKeys.room(roomId) });
     void queryClient.invalidateQueries({ queryKey: adminKeys.rooms });
   }
@@ -255,7 +258,7 @@ export function useCancelReservationAsAdmin() {
         queryClient.invalidateQueries({ queryKey: ['rooms', 'availability', reservation.room.id] }),
       ]).then(() => undefined),
     onError: (error) => {
-      if (isApiError(error) && (error.status === 409 || error.status === 404)) {
+      if ((isApiError(error) && (error.status === 409 || error.status === 404)) || outcomeUnknown(error)) {
         void queryClient.invalidateQueries({ queryKey: adminKeys.reservations });
       }
     },

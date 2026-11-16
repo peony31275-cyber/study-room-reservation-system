@@ -134,6 +134,22 @@ class BookingPolicyTest {
                 ErrorCode.BEYOND_BOOKING_HORIZON, null);
     }
 
+    /**
+     * Instants a request can still name (an {@code OffsetDateTime} accepts years up to ±999,999,999), but whose
+     * local date in Los Angeles is beyond {@code LocalDate}'s range: converting them threw a
+     * {@code DateTimeException}, and the request got a 500. They're off every grid instead.
+     */
+    @ParameterizedTest(name = "{0} to {1}")
+    @CsvSource({
+            "-999999999-01-01T00:00:00Z, -999999999-01-01T00:30:00Z",
+            "+999999999-12-31T23:00:00-17:00, +999999999-12-31T23:30:00-17:00"})
+    void anInstantBeyondTheCalendarsRangeIsOffTheGridNotAnError(String start, String end) {
+        assertRefused(() -> POLICY.checkInterval(OffsetDateTime.parse(start).toInstant(), OffsetDateTime.parse(end).toInstant(), NOW),
+                ErrorCode.INVALID_TIME_RANGE,
+                "startTime and endTime must be on the 30-minute grid of the library's time zone (America/Los_Angeles), "
+                        + "such as 10:00 or 10:30, without seconds.");
+    }
+
     // ---- Daylight saving (America/Los_Angeles: back on 1 November 2026, forward on 8 March 2026) ----
 
     @Test

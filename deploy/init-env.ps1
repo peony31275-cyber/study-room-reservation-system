@@ -5,7 +5,7 @@ PostgreSQL passwords, the JWT signing key and the Redis password. Prints none of
   .\deploy\init-env.ps1 [-Path <file>]        (default: deploy\.env)
 
 Never overwrites an existing file: a database keeps the passwords it was created with, so new ones would
-lock the backend out of an existing deployment (README.md explains how to start over).
+lock the backend out of an existing deployment (docs/deployment.md explains how to start over).
 Works in Windows PowerShell 5.1 and PowerShell 7.
 #>
 param([string]$Path = (Join-Path $PSScriptRoot '.env'))

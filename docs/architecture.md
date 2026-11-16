@@ -1,37 +1,15 @@
 # Architecture
 
-This is the living design document for the Study Room Reservation System. It describes the target
-design and notes which phase implements each part. **Current status:** Phase 1 is complete:
-Steps 1–11 (with the Step 6.1 hardening) are implemented. That's the project skeleton, the local
-PostgreSQL database, the persistence layer, the `app_user`, `room`, `seat` and `room_amenity`
-tables, RFC 9457 error handling, stateless JWT security (login, `/users/me`, role-based access
-authorized against the database on every request), student registration, development demo data,
-the room browsing API, room and seat management for administrators, the API documentation, strict
-request bodies, and GitHub Actions CI. Phase 2 is under way. Step 12 built the reservation
-persistence foundation: the `reservation` table with the exclusion constraints that make double
-booking impossible, the `Reservation` entity and its lifecycle, the repository, and the error codes
-for booking conflicts (§6.4, §7). Step 13 built the booking workflow on it: booking with
-configurable rules in the library's time zone, a fixed lock order and bounded retries (§7.3–§7.4,
-§7.9); cancellation (§7.5); the owner's and administrators' reservation APIs (§11.10); seat
-availability for an interval (§9); and deactivation that respects reservations (§7.8). Step 14
-hardened it under load: bursts of up to 100 concurrent requests in the test suite, opening-hours
-changes that respect reservations (§7.10), a bound on every booking's lock waits, and 503 for an
-exhausted connection pool (§7.11), with reproducible k6 benchmarks and their measured results (§7.12).
-Step 15 added check-in and the scheduled lifecycle job, which records no-shows and completions (§8),
-completing Phase 2. In Phase 3, Step 16 added the optional Redis cache of seat availability,
-off by default, with invalidation after every committed change, safe on any number of instances, and
-answering from PostgreSQL whenever Redis can't (§9.2). Step 17 measured it, caching off against
-caching on, and moved its invalidation after the transaction's connection is back in the pool, which
-the measurements called for (§9.2, and `docs/performance/redis-benchmark.md`); Redis became optional
-in Docker Compose (§5), completing Phase 3. Phase 4 has begun: Step 18 added the student web app, a
-React and TypeScript client of the API on the API's own origin, which keeps its token in memory and
-works in the library's time zone; the backend didn't change for it (§14). Step 19 added the
-administrators' area to the same app: room, seat and reservation management through the admin API,
-optimistic locking shown in the forms, and routing by the role the server reports (§14.9). Step 20
-packaged the whole system for a reproducible, production-like deployment with Docker: multi-stage images
-for the backend and the web app, Nginx as the one origin in front of both, PostgreSQL and the optional Redis
-on internal networks, and CI for the frontend and the containers (§15). Anything described here as planned
-doesn't exist yet.
+This is the design document for the Study Room Reservation System: what each part does, why it was
+built that way, the alternatives considered, and the tests or measurements behind each guarantee. Each
+section notes the step that implemented it.
+
+**Status: complete** (Steps 1 to 21, §17). The backend, with the reservation engine and its concurrency
+control (§6 to §8), the optional Redis cache (§9), security (§10) and the API (§11); the web app for students
+and administrators (§14); and a reproducible, local Docker deployment with CI workflows (§15). Step 21 was a
+final review: no feature was added. Nothing is deployed publicly (§15.8), and the CI workflows haven't run on
+GitHub yet (§15.7). How to run it: the [README](../README.md), the [development guide](development.md) and the
+[deployment guide](deployment.md); the API by example: the [API guide](api.md).
 
 ## Contents
 
@@ -1874,7 +1852,8 @@ Any other request, with "Authorization: Bearer <token>"
       ─▶ JwtAuthenticationConverter ─▶ AccountPrincipalConverter ─▶ UserService.findAccountStatus(sub)
             one primary-key read of (id, role, enabled)
               deleted or disabled ─▶ 401 INVALID_ACCESS_TOKEN
-              lookup failed       ─▶ 500 INTERNAL_SERVER_ERROR (fail closed)
+              no free connection  ─▶ 503 SERVER_BUSY, with Retry-After (§7.11)
+              any other failure   ─▶ 500 INTERNAL_SERVER_ERROR (fail closed)
       ─▶ JwtAuthenticationToken: principal AccountPrincipal, authority ROLE_<current role>
       ─▶ URL rules ─▶ controller ─▶ @PreAuthorize on services
 ```
@@ -1898,8 +1877,8 @@ switch to an asymmetric key (RS256 or ES256), so it never needs the signing secr
   | `iat`, `exp` | From the injected `Clock`, in whole seconds. The lifetime is `studyroom.security.jwt.access-token-lifetime`: 60 minutes by default, 1 minute to 24 hours allowed. |
   | `jti` | A random UUID per token |
 
-- **Server-derived.** The login request has no role field, and Jackson ignores any extra member a
-  client sends. Editing a token's role breaks its signature.
+- **Server-derived.** The login request has no role field, and a member it doesn't have (a `role`, say)
+  is refused with 400 `MALFORMED_REQUEST` (§11.1). Editing a token's role breaks its signature.
 - **No refresh tokens yet.** A client logs in again when its token expires.
 
 **Validation.** Any failure is 401 `INVALID_ACCESS_TOKEN` (§10.8).
@@ -2041,11 +2020,11 @@ registration's 409 reveals it.
   there's no other channel to say it.
 - **The alternative.** Answer every registration alike ("check your inbox") and email the owner of
   a taken address instead. That needs email infrastructure, which arrives with email verification.
-- **Until then.** Probing costs one request per address, and rate limiting (Phase 3) will slow it
-  down.
+- **Until then.** Probing costs one request per address, and nothing limits the rate: the application
+  has no rate limiting, which a deployment beyond one machine needs (§15.8).
 
-**Not yet:** email ownership verification (anyone can register any free address), and rate limiting
-of the endpoint (Phase 3).
+**Not implemented:** email ownership verification (anyone can register any free address), and rate
+limiting of the endpoint.
 
 **Tests:** `RegistrationRequestTest` (every rule), `RegistrationServiceTest` (hashing order and
 exactness), `UserServiceTest` (enabled student, no pre-check), `AuthControllerTest` (HTTP contract,
@@ -2103,7 +2082,8 @@ valid token reads the account from PostgreSQL before any rule is checked.
   | Enabled | Authenticated, with one authority from the stored role: `ROLE_STUDENT` or `ROLE_ADMIN` |
   | Disabled | 401 `INVALID_ACCESS_TOKEN`, `WWW-Authenticate: Bearer error="invalid_token"` |
   | Deleted (no row) | The same 401: the response doesn't reveal which of the two applied |
-  | Can't be read (database down, pool timeout, any lookup error) | 500 `INTERNAL_SERVER_ERROR`, no challenge. Access is denied. |
+  | Can't be read because no pooled connection became free in time | 503 `SERVER_BUSY` with `Retry-After` (Step 14, §7.11). Access is denied. |
+  | Can't be read for any other reason (database down, any lookup error) | 500 `INTERNAL_SERVER_ERROR`, no challenge. Access is denied. |
 
 - **The token's claims grant nothing.** The authorities converter returns none, so neither `role`
   nor any scope claim becomes an authority. Spring Security adds its own `FACTOR_BEARER` factor
@@ -2231,8 +2211,8 @@ asks clients for the caller (§11.9). Every point below is covered by tests that
 | Request bodies | An unknown member is refused, so it can neither be dropped silently nor smuggle a privilege (`Role`, `isAdmin`) | `AdminRoomControllerTest`, `AuthControllerTest`, `RegistrationIT` |
 | CI | No secrets, a read-only token, actions pinned to commit SHAs (§13.1) | actionlint, review |
 
-Out of scope until Phase 3: rate limiting of login and registration, and anything else that needs
-Redis.
+Not implemented: rate limiting of login and registration. Phase 3 used Redis for the availability cache
+only (§9.2); a deployment beyond one machine needs rate limits (§15.8).
 
 ## 11. API conventions and errors
 
@@ -2635,9 +2615,9 @@ Seven endpoints in the `room` module, the module they administer (§4): `AdminRo
 | `GET /api/v1/admin/rooms/{id}` | One room, active or not, with every seat | 200 `AdminRoomDetailsResponse` | 2 |
 | `POST /api/v1/admin/rooms` | Creates a room, active unless `active` is `false` | 201 + `Location` | 1, plus 1 per amenity |
 | `PATCH /api/v1/admin/rooms/{id}` | Changes the fields given; new opening hours must hold the room's blocking reservations (Step 14, §7.10) | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats; plus 1 per amenity added or removed. With opening hours: the row locked first, then one count of the reservations they'd leave out if they differ |
-| `PATCH /api/v1/admin/rooms/{id}/status` | Activates or deactivates | 200 `AdminRoomDetailsResponse` | Read, versioned `UPDATE`, seats |
+| `PATCH /api/v1/admin/rooms/{id}/status` | Activates or deactivates | 200 `AdminRoomDetailsResponse` | Activating: read, versioned `UPDATE`, seats. Deactivating: the row locked `FOR NO KEY UPDATE` first, then the blocking reservations counted (§7.8), versioned `UPDATE`, seats |
 | `POST /api/v1/admin/rooms/{id}/seats` | Adds 1 to 200 seats, all or none | 201 `List<AdminSeatResponse>`, in request order | Room, taken labels, 1 `INSERT` per seat |
-| `PATCH /api/v1/admin/seats/{id}` | Relabels, changes features, retires or restores a seat | 200 `AdminSeatResponse` | Read, versioned `UPDATE` |
+| `PATCH /api/v1/admin/seats/{id}` | Relabels, changes features, retires or restores a seat | 200 `AdminSeatResponse` | Read, versioned `UPDATE`; a retirement locks the row `FOR NO KEY UPDATE` first and checks for blocking reservations (§7.8) |
 
 Every request also reads the caller's account once, for authorization (§10.6). A change that
 changes nothing writes nothing: no `UPDATE`, the same version.
@@ -2756,7 +2736,7 @@ that enforce them. `ApplicationSmokeIT` checks the generated document.
 
 springdoc generates the OpenAPI 3.1 document from the controllers and DTOs. Nothing is written by
 hand but `OpenApiConfig` and the annotations next to the code they describe. The dev profile serves
-it with Swagger UI (README, "API documentation").
+it with Swagger UI ([development guide, "API documentation"](development.md#api-documentation-swagger-ui)).
 
 - **The caller is never a parameter.** A `CurrentUser` argument comes from the access token
   (§10.9). springdoc took it for a required query parameter `currentUser` of
@@ -2890,6 +2870,11 @@ each.
     local is 04:15 UTC, on the grid (`BookingPolicyTest`).
 - **Clients send any offset.** Booking times and query parameters need an explicit offset; only the
   instant counts. Responses are UTC.
+- **Instants beyond the calendar.** A timestamp may name any year up to ±999,999,999, yet an instant
+  near those ends has no local date in the library's zone: converting it threw `DateTimeException`,
+  so a booking or an availability request with such times got a 500 and an error in the log. Such an
+  instant is now off the slot grid, a 400 `INVALID_TIME_RANGE` like any other off-grid time (Step 21,
+  from the final review; `BookingPolicyTest`, `BookingRulesIT`, the availability scenarios).
 - An injected `java.time.Clock` is the only source of "now": a booking reads it once per attempt
   for all its rules, a check-in once, and the lifecycle job passes its run's instant to SQL as
   parameters (§8.2). Tests pin the clock, and call the job with the instants they choose. The
@@ -3022,8 +3007,8 @@ each.
 command also ran on a Linux export of the commit (`git archive`, so LF line endings and file modes as
 a checkout gets them) in an Ubuntu 24.04 container with Temurin 21 and the host's Docker. That run
 showed that the wrapper needs `unzip` on Linux: without it, it downloads Maven's `.tar.gz`, whose
-SHA-256 isn't the configured one, and stops. GitHub's runner image has `unzip`; the README's
-troubleshooting table covers other machines.
+SHA-256 isn't the configured one, and stops. GitHub's runner image has `unzip`; the
+[development guide's troubleshooting table](development.md#troubleshooting) covers other machines.
 
 Step 20 added two workflows on the same rules: `frontend-ci.yml` (the web app's checks and tests) and
 `containers-ci.yml` (both images built, the stack started and smoke-tested), described in §15.7.
@@ -3119,6 +3104,12 @@ changed the backend.
   wait from `Retry-After`), 401, 403, 404. The server's `detail` is shown only where it names exact
   times (`BEYOND_BOOKING_HORIZON`, `CHECK_IN_TOO_EARLY`, `CHECK_IN_TOO_LATE`); a 5xx never shows any
   detail. Field errors are shown next to their fields.
+- **An unknown outcome is never reported as a refusal** (Step 21, from the final review). A change whose
+  answer never came (`NETWORK_ERROR`), or failed with a 5xx other than 503 (among them Nginx's
+  `502 BACKEND_UNAVAILABLE` and `504 BACKEND_TIMEOUT`, which have messages of their own), may still have
+  been made: the message asks the user to check before trying again, never says that nothing changed,
+  and the data the change affects is read again (`outcomeUnknown`). Only a 503 says that nothing was
+  changed, because the backend answers it only then (§7.11).
 - Loading, empty and failed states are explicit on every page, each failure with a way to try again.
 
 ### 14.5 Booking, check-in and cancellation
@@ -3135,6 +3126,12 @@ changed the backend.
   and a guard set at the first click ignores a second one before React re-renders, so a double click
   books once (tested, and the test fails without the guard). A refusal is explained in place; a seat
   taken in the meantime clears the choice and reloads the seat map.
+- **The confirmation books exactly what it shows** (Step 21, from the final review). It holds the seat
+  and interval as they were reviewed. When the page's choice moves on before the student confirms (the
+  clock ticks past the chosen start, which `chooseInterval` then replaces with the next one, or fresh
+  availability no longer lists the seat), the confirmation closes and says so, and nothing is booked.
+  Before, it closed while the new interval's seats loaded and then reopened by itself on the new time,
+  with the confirm button focused: a test against the old page showed it.
 - **Check-in and cancellation** are offered only when the mirrored rules say they could succeed:
   cancellation while the reservation is `CONFIRMED` and the start is more than the cutoff away;
   check-in from `opens-before` before the start to `closes-after` after it, both included, and never
@@ -3189,7 +3186,7 @@ changed the backend.
 | Component | Vitest, React Testing Library, user-event, MSW | `npm test` | Every page, rendered with its routes, guards and layout against a fake of the API (`src/test/fakeApi.ts`): the backend's paths, parameters, status codes and problem documents, bearer tokens looked up to their accounts and roles on every request. The tests assert what the app sent (exact query strings, exact bodies) and what the user sees. Students: sign-in and registration, expired and refused tokens, filters, sorting and paging in the URL, availability and the seat map, every booking refusal, a double click, cancellation and check-in at their edges with stale 409s, the history views. Administrators: the guards, a promotion and a demotion while signed in, the overview's counts and an unreadable one, the room list's filters and pages, creating and editing rooms (partial bodies with the version, a conflict and its reload, unsaved changes), status changes refused for reservations, seats in batches and their checks, seat edits and conflicts, retiring and reinstating, the reservation filters, details, cancellation with a reason and a stale 409. Empty, loading and error states, focus and keyboard behaviour throughout |
 | Browser | Playwright, Microsoft Edge | `npm run e2e` | The real stack, nothing mocked. Students: sign-in, rooms filtered by the server, a booking for tomorrow, the dashboard, the reservation, its cancellation, the history, sign-out, a reload asking to sign in again, phone width, and a check-in when given a reservation inside its window. Administrators: a temporary room created, listed among the inactive rooms, edited, given seats, one seat edited, activated; deactivation refused while a student's reservation is in effect, that reservation cancelled with a reason, the room deactivated and reactivated; a real version conflict; a student refused the admin pages and API; a temporary administrator demoted while signed in; the admin pages at phone width |
 
-- 216 unit and component tests in 22 files. Time is frozen (`Date`, which `Temporal.Now` reads) while
+- 220 unit and component tests in 22 files. Time is frozen (`Date`, which `Temporal.Now` reads) while
   timers run, so the network and user events work, and the process runs in Asia/Tokyo so nothing passes
   because the machine shares the library's zone.
 - The fake API is a test double, not a second backend: business rules stay the server's, and a test that
@@ -3303,12 +3300,24 @@ There's no page for a single reservation: no admin endpoint returns one, and the
   overview's counts aren't one snapshot (§14.9, §18).
 - The browser tests don't run in CI: they need the whole stack and real accounts (§15.7). The
   other checks do (`frontend-ci.yml`).
+- Found in the final review and left as they are, being rare and harmless to the data (the server
+  decides every change):
+  - After the computer sleeps past the token's expiry, the expiry timer can fire late. Meanwhile requests
+    go out without the expired token, and their 401s don't end the session, so pages ask the user to sign
+    in again (signing out and in works) until the timer fires.
+  - The dashboard's and the history's "upcoming" bound is fixed when the page opens (above), so a
+    reservation that ends while it stays open moves to the wrong group until the page is opened again.
+  - A time range names one zone abbreviation, the start's: a range across a daylight-saving change (only
+    in a room open around 1 to 3 AM) shows the end with the wrong abbreviation.
+  - A change whose answer arrives after its session has ended still writes its result into the emptied
+    cache: in the same tab, an account signed in within the following 30 seconds could see that one
+    reservation until it's read again.
 
 ## 15. Deployment
 
 Step 20 packaged the system for a reproducible, production-like deployment on one machine: two images
 built from the repository, and one Compose file that runs them with PostgreSQL and, optionally, Redis
-(`deploy/compose.yaml`; the commands are in the README, "Full-stack deployment with Docker"). Nothing in
+(`deploy/compose.yaml`; the commands are in the [deployment guide](deployment.md)). Nothing in
 the application changed for it: no endpoint, no booking rule, no security rule. Everything here is
 configuration, verified against running containers. It's deliberately **local**: plain HTTP on the
 loopback interface. §15.8 lists what an Internet deployment would add.
@@ -3506,14 +3515,14 @@ Two workflows joined `backend-ci.yml`:
 
 | Workflow | Runs |
 |---|---|
-| `frontend-ci.yml` | `npm ci --ignore-scripts`, `typecheck`, `lint`, `format:check`, `test` (216 tests), `build`, with the Node.js version of `frontend/.nvmrc` (24); npm's download cache keyed on the lockfile |
+| `frontend-ci.yml` | `npm ci --ignore-scripts`, `typecheck`, `lint`, `format:check`, `test` (220 tests), `build`, with the Node.js version of `frontend/.nvmrc` (24); npm's download cache keyed on the lockfile |
 | `containers-ci.yml` | Generates throwaway settings with `init-env.sh`, validates the Compose file, builds both images, checks that they run as unprivileged users, starts the stack and waits for health, runs `deploy/smoke-test.sh --register`, then again with the cache profile on; the logs on failure |
 
 Both follow §13.1's rules: `ubuntu-24.04`, `contents: read`, no persisted credentials, actions pinned to
 commit SHAs (`actions/setup-node` v7.1.0 is new), no repository secrets, cancelled when superseded on a pull
 request. **Neither has run on GitHub**: the repository has no remote yet. actionlint 1.7.12 finds no
 problem in the three workflows, and shellcheck none in the deploy scripts. The frontend job's steps ran in a
-Linux container with Node 24.22.3, also limited to 2 CPUs like the smallest GitHub runner: 216 tests passed.
+Linux container with Node 24.22.3, also limited to 2 CPUs like the smallest GitHub runner: 216 tests passed (and all 220 in Step 21's final run).
 With 16 workers in a VM already running the whole stack, 11 tests exceeded Vitest's 5-second limit; with the
 stack stopped, or with 2 workers, none did, so CI's runners are on the safe side. The container job's steps
 ran verbatim on a copy of the working tree without any ignored file (as a fresh clone has it): healthy in
@@ -3539,8 +3548,11 @@ Not done in this step, and needed before the system leaves the loopback interfac
 
 - One container per service: recreating the backend means about 10 to 15 seconds of 502s (the app itself
   keeps loading). No rolling or blue-green deployment.
-- Plain HTTP; the secrets are environment variables; backups are manual (`pg_dump`, in the README).
+- Plain HTTP; the secrets are environment variables; backups are manual (`pg_dump`, in the
+  [deployment guide](deployment.md#everyday-deployment-commands)).
 - The first administrator is promoted in SQL: registration creates students only, and no endpoint promotes.
+  A local demo can load the demo dataset instead, administrator included, with the development seeder in a
+  one-off container (Step 21, [deployment guide](deployment.md#demo-data)).
 - The bundle's booking rules are compiled in with the defaults; a deployment that changes the backend's
   rules must build the frontend with the same `VITE_*` values (§14.5).
 - Nginx's resolver address (`127.0.0.11`) is Docker's: the configuration assumes Docker networking.
@@ -3564,7 +3576,11 @@ Not done in this step, and needed before the system leaves the loopback interfac
 │   └── smoke-test.sh                   checks a running deployment through its published address
 ├── docs/
 │   ├── architecture.md                 this document
-│   ├── adr/                            architecture decision records
+│   ├── api.md                          the REST API by topic, with examples (Step 21, from the README)
+│   ├── development.md                  local setup, settings, tests, CI, Swagger UI, demo data, migrations (Step 21)
+│   ├── deployment.md                   the Docker deployment: commands, demo data, secrets, troubleshooting (Step 21)
+│   ├── demo.md                         a demonstration script for the student and admin features (Step 21)
+│   ├── resume-project.md               the project summarized as a resume entry, from the recorded results (Step 21)
 │   ├── performance/                    the cache benchmarks' analysis (Step 17)
 │   └── screenshots/                    the web app, from the running development stack (Step 18)
 ├── infra/postgres/
@@ -3654,6 +3670,7 @@ Not done in this step, and needed before the system leaves the loopback interfac
 | 18 | The student web app (§14): sign-in and registration; rooms with filters, sorting and paging in the URL; availability and the seat map in library time; booking with a confirmation; check-in and cancellation within their windows; the dashboard and the history. One origin through a proxy, the token in memory, every error code explained. Component tests against a fake of the API's contract; browser smoke tests against the real backend | Done |
 | 19 | The admin area (§14.9): an overview from real counts; rooms created, edited, activated and deactivated; seats added in batches, edited, retired and reinstated; every reservation searched, and cancelled with a reason. Requests built from the documented members, with versions; 409 conflicts explained and never overwritten; reservation-aware refusals explained; unsaved changes guarded. Routing by the role the server reports, a demotion taking effect at the first 403; the admin area loaded on demand. Component tests against the fake API; browser tests against the real backend, a demotion included | Done |
 | 20 | Reproducible full-stack deployment (§15): multi-stage images for the backend (JDK build, JRE runtime, layered jar) and the web app (Node build, unprivileged Nginx), base images pinned by digest, no secrets in images; Nginx as the one origin (history fallback, security headers, caching, problem details for its own failures, the backend found again after a restart); Compose with health checks, start order, graceful shutdown, read-only and capability-free containers, internal networks, one loopback port, a persistent volume, Redis optional; generated secrets; frontend and container CI. Verified on disposable deployments: every restart, failure and persistence case, and every browser test against the containers | Done |
+| 21 | Final review: the repository and its whole history audited for secrets and stray files; two independent code reviews, whose three real defects were fixed, each with tests that fail without the fix (a 500 for timestamps beyond the calendar, now a 400, §12; a booking confirmation that could reopen on a time never reviewed, §14.5; messages that said nothing changed when a change's outcome was unknown, §14.4), and whose rare cases are documented (§14.10); the admin overview's status bars, which never showed their fill (inline spans ignore a width; found while retaking its screenshot); doc statements that contradicted the code corrected; the README rewritten for readers new to the project, with its reference sections moved to `docs/development.md`, `docs/deployment.md` and `docs/api.md`; a demo guide (`docs/demo.md`) and the demo dataset for a local deployment, from the existing seeder in a one-off container; every performance claim checked against the recorded results; the full verification run again | Done |
 
 ## 18. Risks and trade-offs
 
@@ -3670,10 +3687,10 @@ Not done in this step, and needed before the system leaves the loopback interfac
 | Every authenticated request costs one database query, and while PostgreSQL is unavailable every authenticated request fails (500) and logs an error with its stack trace | A single primary-key lookup in a short read-only transaction; anonymous and invalid tokens cost none. Failing closed is the intent. No cache, because a cache would reintroduce staleness; Step 17 measured the cost: it's what remains of PostgreSQL's work on an availability cache hit, one transaction and one row read by primary key per request (transactions per request fall from 2 to 1, not to 0). The health check reports the outage (503). A lookup that only found the pool exhausted answers 503 `SERVER_BUSY` instead (Step 14, §7.11). |
 | Spring Security 7.1 serves RFC 9728 metadata (`/.well-known/oauth-protected-resource`) publicly, before the authorization rules, and it can't be switched off | It reveals only the base URL and the accepted token transport. Its incorrect certificate-binding claim is corrected, and `SecurityRulesIT` pins the exact document. |
 | `.env` is imported whole by the backend's dev profile, so any secret in it reaches the backend's `Environment` | Resolved in Step 6.1 for the superuser password, which moved to `infra/postgres/superuser.env`, read by the database container only. `.env` must only ever hold what the backend may see. |
-| Login has no rate limiting, so passwords can be guessed online, at BCrypt speed | The response never reveals whether an account exists, and BCrypt cost 10 slows every attempt. Rate limiting per client and per account comes with Redis in Phase 3. |
+| Login has no rate limiting, so passwords can be guessed online, at BCrypt speed | The response never reveals whether an account exists, and BCrypt cost 10 slows every attempt. There's no rate limiting: a deployment beyond one machine needs it, per client and per account (§15.8). |
 | Registration's 409 `DUPLICATE_EMAIL` reveals whether an email is registered, which the login never does | A deliberate trade-off (§10.4): without email delivery, a clear "address taken" answer is the only way to tell users. Rate limiting (Phase 3) slows probing. With email delivery, registration can answer every request alike and notify the owner instead. |
 | Registration doesn't verify that the registrant owns the email address | New accounts get only the `STUDENT` role, which is enabled but unprivileged. An ownership check (a link sent by email) needs email delivery, so it's planned together with it. |
-| Public registration costs one BCrypt computation per valid request, and nothing limits the rate yet | Invalid requests are rejected before hashing, and the hash runs outside any transaction, so it holds no database connection. Rate limiting arrives in Phase 3. |
+| Public registration costs one BCrypt computation per valid request, and nothing limits the rate yet | Invalid requests are rejected before hashing, and the hash runs outside any transaction, so it holds no database connection. No rate limiting is implemented (§15.8). |
 | Passwords aren't Unicode-normalized, so the same visible text typed with a different composition (`é` precomposed or decomposed) is a different password | Deliberate: a password is never silently changed. Most input methods produce the precomposed form. If it causes trouble, NFC normalization can be applied at both registration and login, for new passwords. |
 | Email addresses are limited to ASCII | Keeps Java's and PostgreSQL's lower-casing, and so uniqueness, exactly in step, and rules out look-alike letters. Internationalized addresses can be added later with an explicit normalization rule. |
 | All demo accounts share one password, and one of them is an administrator | Development only: the seeder exists only with the `dev` profile and an explicit setting. The password is never in the repository: each developer chooses it in the git-ignored `.env`, and it must pass the registration rules. The addresses use the reserved `.test` domain. Never seed a database that other people can reach. |
@@ -3743,7 +3760,7 @@ Not done in this step, and needed before the system leaves the loopback interfac
 | Unknown members of a request body were ignored, so a misspelled optional field was silently dropped | Resolved in Step 11: every request body is read strictly, and an unknown member gets 400 `MALFORMED_REQUEST` naming it (§11.1) |
 | Strict request bodies refuse a client that sends a member the API doesn't have, such as an older or newer client, instead of serving it | Deliberate: a silently dropped member is worse. The detail names the member. Adding an optional member to a request stays backward compatible; removing one isn't, and needs a deprecation period. |
 | Actions pinned to commit SHAs don't update themselves | Update the SHA and its release comment together. Dependabot's `github-actions` ecosystem can propose updates; it isn't configured yet, so that nothing opens pull requests before the repository is published. |
-| The Maven Wrapper needs `unzip` on Linux and macOS to verify Maven's checksum; without it, it downloads the `.tar.gz` and stops with a checksum error | GitHub's runner image has `unzip`; the README's troubleshooting table names the fix. Removing the checksum would hide the problem instead. |
+| The Maven Wrapper needs `unzip` on Linux and macOS to verify Maven's checksum; without it, it downloads the `.tar.gz` and stops with a checksum error | GitHub's runner image has `unzip`; the [development guide's troubleshooting table](development.md#troubleshooting) names the fix. Removing the checksum would hide the problem instead. |
 | CI has only been verified locally until the repository is pushed | actionlint, and the exact build command in an Ubuntu 24.04 container on a Linux export of the commit (§13.1). The first push runs the real workflow. |
 | The floor range (-10 to 200) and whole-minute opening hours are product assumptions, not database rules | Both are request validation only, in `RoomInputRules`, so they can change without a migration. Slot alignment for bookings is a setting (`studyroom.booking.slot`, 30 minutes, Step 13); a room opening off the grid (07:45, say) simply has its first slot at the next grid time. |
 | The reservation lifecycle is fixed in the schema (a trigger and CHECK constraints), so a new status or transition needs a migration | Deliberate: no writer can rewrite history or revive a released reservation. `ReservationStatus` and the trigger must change together; `ReservationTableIT` compares them on all 20 changes. |

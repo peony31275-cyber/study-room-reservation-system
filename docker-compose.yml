@@ -46,7 +46,7 @@ services:
       # pre-18 path (/var/lib/postgresql/data) would leave the data in an anonymous volume.
       - postgres-data:/var/lib/postgresql
       # Scripts the image runs once, when it initializes an empty data volume (here: the
-      # application role). For an existing volume, run them manually; see README.md.
+      # application role). For an existing volume, run them manually; see docs/development.md.
       - ./infra/postgres/initdb:/docker-entrypoint-initdb.d:ro
     shm_size: 256mb          # Docker's 64 MB default is too small for parallel queries on larger data
     stop_grace_period: 30s   # time for a clean shutdown (the image stops PostgreSQL with SIGINT)

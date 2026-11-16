@@ -12,7 +12,8 @@ interface BookingPanelProps {
   readonly room: RoomDetails;
   readonly seat: Seat | null;
   readonly interval: BookingInterval | null;
-  readonly confirming: boolean;
+  /** The booking under review, shown in the confirmation exactly as it will be booked; null: no confirmation. */
+  readonly reviewing: { readonly seat: Seat; readonly interval: BookingInterval } | null;
   readonly pending: boolean;
   readonly error: ErrorDescription | null;
   readonly booked: Reservation | null;
@@ -43,10 +44,11 @@ function Summary({ room, seat, interval }: { room: RoomDetails; seat: Seat; inte
 /**
  * The chosen seat and time, the booking's confirmation, and its result. Booking takes an explicit
  * confirmation, and the confirm button is disabled while the request is under way, so nothing is booked
- * twice. Only the server's answer says whether the seat is booked.
+ * twice. The confirmation shows the booking under review, never the page's later choice. Only the server's
+ * answer says whether the seat is booked.
  */
 export function BookingPanel(props: BookingPanelProps) {
-  const { room, seat, interval, booked, error } = props;
+  const { room, seat, interval, reviewing, booked, error } = props;
 
   if (booked !== null) {
     return (
@@ -85,19 +87,19 @@ export function BookingPanel(props: BookingPanelProps) {
           <Button variant="primary" size="lg" fullWidth onClick={props.onReview} disabled={props.pending}>
             Book seat {seat.label}
           </Button>
-          <ConfirmDialog
-            open={props.confirming}
-            title="Confirm your booking"
-            confirmLabel="Confirm booking"
-            cancelLabel="Go back"
-            pending={props.pending}
-            onConfirm={props.onConfirm}
-            onCancel={props.onCancelReview}
-          >
-            <Summary room={room} seat={seat} interval={interval} />
-          </ConfirmDialog>
         </>
       )}
+      <ConfirmDialog
+        open={reviewing !== null}
+        title="Confirm your booking"
+        confirmLabel="Confirm booking"
+        cancelLabel="Go back"
+        pending={props.pending}
+        onConfirm={props.onConfirm}
+        onCancel={props.onCancelReview}
+      >
+        {reviewing !== null && <Summary room={room} seat={reviewing.seat} interval={reviewing.interval} />}
+      </ConfirmDialog>
     </div>
   );
 }

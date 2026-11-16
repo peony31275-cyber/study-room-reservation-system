@@ -161,6 +161,19 @@ class BookingRulesIT {
         assertThat(fixture.reservationCount()).isZero();
     }
 
+    /** Timestamps the body accepts, whose local date in the library's zone no calendar holds: a 400, never a 500. */
+    @ParameterizedTest(name = "{0} to {1}")
+    @CsvSource(delimiter = '|', value = {
+            "-999999999-01-01T00:00:00Z|-999999999-01-01T00:30:00Z",
+            "+999999999-12-31T23:00:00-17:00|+999999999-12-31T23:30:00-17:00"})
+    void aTimestampBeyondTheCalendarsRangeIsAnInvalidTimeNotAServerError(String startTime, String endTime) {
+        Reply reply = api.client().post(BookingApi.RESERVATIONS, api.token(student),
+                Map.of("seatId", seat("M1"), "startTime", startTime, "endTime", endTime));
+
+        assertThat(reply.problem(400, "INVALID_TIME_RANGE").read("$.detail", String.class)).contains("on the 30-minute grid");
+        assertThat(fixture.reservationCount()).isZero();
+    }
+
     @Test
     void missingMembersAreReportedTogether() {
         Reply reply = api.client().post(BookingApi.RESERVATIONS, api.token(student), "{}");

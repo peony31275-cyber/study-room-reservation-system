@@ -4,7 +4,7 @@ import { sessionStore } from '../auth/session';
 import { BASE, problem, requests, STUDENT, STUDENT_TOKEN } from '../test/fakeApi';
 import { signIn } from '../test/render';
 import { server } from '../test/server';
-import { ApiError } from './ApiError';
+import { ApiError, outcomeUnknown } from './ApiError';
 import { apiRequest, apiUrl } from './client';
 import { describeError } from './errorMessages';
 
@@ -104,6 +104,54 @@ describe('the API client', () => {
     expect(error.status).toBe(0);
     expect(error.code).toBe('NETWORK_ERROR');
     expect(describeError(error).title).toBe('Can’t reach the server');
+    // The request may have reached the server before the connection failed: nothing claims it didn't.
+    expect(describeError(error).message).not.toMatch(/nothing was changed/i);
+    expect(describeError(error).message).toContain('check whether it was saved');
+    expect(outcomeUnknown(error)).toBe(true);
+  });
+
+  it('says that a change may or may not have been made when the proxy gave up waiting (504)', async () => {
+    signIn();
+    server.use(
+      http.delete(`${BASE}/reservations/7`, () =>
+        problem(
+          504,
+          'BACKEND_TIMEOUT',
+          'The application server did not answer in time. The request may or may not have taken effect.',
+        ),
+      ),
+    );
+    const error = await failureOf(apiRequest('/reservations/7', { method: 'DELETE' }));
+    expect(error.status).toBe(504);
+    expect(describeError(error)).toEqual({
+      title: 'No answer in time',
+      message:
+        'The server didn’t answer in time. A change you were making may or may not have been saved: check before you try again.',
+    });
+    expect(outcomeUnknown(error)).toBe(true);
+  });
+
+  it('knows which failures leave a change’s outcome unknown', async () => {
+    signIn();
+    const outcomes: Record<string, boolean> = {};
+    for (const [status, code] of [
+      [400, 'VALIDATION_FAILED'],
+      [409, 'SEAT_ALREADY_RESERVED'],
+      [500, 'INTERNAL_SERVER_ERROR'],
+      [502, 'BACKEND_UNAVAILABLE'],
+      [503, 'SERVER_BUSY'],
+    ] as const) {
+      server.use(http.get(`${BASE}/rooms`, () => problem(status, code, 'detail')));
+      outcomes[code] = outcomeUnknown(await failureOf(apiRequest('/rooms')));
+    }
+    // A 503 is answered only when nothing was changed; any other 5xx doesn't say.
+    expect(outcomes).toEqual({
+      VALIDATION_FAILED: false,
+      SEAT_ALREADY_RESERVED: false,
+      INTERNAL_SERVER_ERROR: true,
+      BACKEND_UNAVAILABLE: true,
+      SERVER_BUSY: false,
+    });
   });
 
   it('ends the session when the server refuses its token', async () => {

@@ -70,6 +70,16 @@ export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError;
 }
 
+/**
+ * Whether a change that failed this way may still have been made: no answer came (a network error), or the
+ * server failed in a way that doesn't say (a 5xx other than 503, whose problem the backend sends only when
+ * nothing was changed), such as the proxy's 504 after it gave up waiting. What a page shows may then be out
+ * of date, so it's read again; the message never claims that nothing changed.
+ */
+export function outcomeUnknown(error: unknown): boolean {
+  return isApiError(error) && (error.status === 0 || (error.status >= 500 && error.status !== 503));
+}
+
 async function readProblem(response: Response): Promise<Record<string, unknown>> {
   const type = response.headers.get('Content-Type') ?? '';
   if (!type.includes('json')) {

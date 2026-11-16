@@ -41,8 +41,8 @@ an administrator. There's no admin page for a single reservation: no admin endpo
 
 You need Node.js 20.19 or later (developed with Node 24, the version in [`.nvmrc`](.nvmrc) that CI and the
 Docker build use) and the backend running on port 8080: see
-[Starting the backend](../README.md#starting-the-backend). Redis isn't needed. To run the whole system
-without Node or Java on the machine, use the [Docker deployment](../README.md#full-stack-deployment-with-docker)
+[Starting the backend](../docs/development.md#starting-the-backend). Redis isn't needed. To run the whole system
+without Node or Java on the machine, use the [Docker deployment](../docs/deployment.md)
 instead.
 
 ```powershell
@@ -52,7 +52,7 @@ npm run dev     # http://localhost:5173
 ```
 
 Sign in with an account of the backend you started: register a student account, or use a demo account
-if you seeded the [demo data](../README.md#demo-data-development-only) (their password is the one you
+if you seeded the [demo data](../docs/development.md#demo-data-development-only) (their password is the one you
 chose in your git-ignored `.env`; it's never in this repository).
 
 | Script | What it does |
@@ -119,7 +119,9 @@ e2e/              Playwright's browser tests against the real backend
 - **Server state in TanStack Query**, with hierarchical keys. After a booking, cancellation or check-in,
   the changed reservation replaces its cached copy, and the reservation lists and that room's
   availability are fetched again. A 409 or 404 from a change refetches the reservation and the lists,
-  so the page shows the current state next to the server's explanation. Lists keep the previous page on
+  so the page shows the current state next to the server's explanation. So does a change whose outcome
+  is unknown (no answer, or a 5xx other than 503): it may have been made, so the message never says that
+  nothing changed, and asks the user to check first. Lists keep the previous page on
   screen while the next one loads. Queries are retried once, and only for a network error or a 503;
   changes are never retried automatically.
 - **One API client** (`api/client.ts`): JSON in and out, the bearer token from the session, no cookies
@@ -155,9 +157,11 @@ e2e/              Playwright's browser tests against the real backend
    seat in service, free or taken, with power outlets and window places, as words for screen readers
    and not only as colours. The answer is a snapshot, as the page says: a seat can be taken a moment
    later.
-3. **Choose a seat, review, confirm.** Nothing is booked until the student confirms in the dialog. The
-   confirm button is disabled while the request runs, and a second click before that is ignored, so a
-   booking is sent once.
+3. **Choose a seat, review, confirm.** Nothing is booked until the student confirms in the dialog, and
+   confirming books exactly what the dialog shows. If the page's choice moves on first (the chosen start
+   passes while the dialog is open, or the seat is no longer free), the dialog closes, says so, and books
+   nothing. The confirm button is disabled while the request runs, and a second click before that is
+   ignored, so a booking is sent once.
 4. **The server decides.** A 201 shows the booking, with a link to it. A refusal is explained in place:
    the seat taken in the meantime (the choice is cleared and the seat map reloaded), the reservation
    limit, an overlapping reservation of the student's own, a time the rules don't allow, or a busy
@@ -245,7 +249,7 @@ It's a chunk of its own, downloaded only when an administrator opens it.
 
 ## Tests
 
-- **Unit and component tests** (Vitest, React Testing Library, MSW): 216 tests in 22 files.
+- **Unit and component tests** (Vitest, React Testing Library, MSW): 220 tests in 22 files.
   - Each page is rendered with its routes, guards and layout against a fake API (`src/test/fakeApi.ts`)
     with the backend's paths, parameters, status codes and problem documents. It looks bearer tokens up
     to their accounts and roles on every request, so a demotion can be tested. Tests assert what the app
@@ -282,7 +286,7 @@ It's a chunk of its own, downloaded only when an administrator opens it.
     pages fit a phone-sized screen.
   - Optionally, a temporary administrator is demoted in the database while signed in, and leaves the
     admin area at the next refusal.
-  - Against a [Docker deployment](../README.md#full-stack-deployment-with-docker) only
+  - Against a [Docker deployment](../docs/deployment.md) only
     (`e2e/deployment.spec.ts`): a deep link survives a reload, with Nginx's security headers and no
     Content-Security-Policy violation in the browser; API errors are problem details, never the app's
     page; the build files are cached for a year, and a missing one is a 404.
@@ -315,8 +319,9 @@ It's a chunk of its own, downloaded only when an administrator opens it.
     ```
 
     A new deployment has no rooms or accounts: register the accounts, promote the administrators in its
-    database (see the main README), and create one active room of type Quiet study with seats. Run them
-    against a throwaway deployment: they create rooms and reservations that the API can't delete.
+    database ([the first administrator](../docs/deployment.md#starting-it)), and create one active room of
+    type Quiet study with seats; or load the [demo data](../docs/deployment.md#demo-data), which has both.
+    Run them against a throwaway deployment: they create rooms and reservations that the API can't delete.
 - **Continuous integration** ([`frontend-ci.yml`](../.github/workflows/frontend-ci.yml)): on every push
   and pull request, a clean `npm ci` (no install scripts), then `typecheck`, `lint`, `format:check`,
   `test` and `build`, with the Node.js version from `.nvmrc`. The browser tests need the whole stack and
@@ -359,7 +364,8 @@ The [Dockerfile](Dockerfile) does exactly that, in two stages:
   `413 REQUEST_TOO_LARGE`, which the app explains like any server error.
 
 `npm run preview` still serves `dist/` with the Vite proxy for a quick look, but without these headers
-and fallbacks. There's no public deployment: see the main README for what one would need.
+and fallbacks. There's no public deployment: see [On the Internet](../docs/deployment.md#on-the-internet)
+for what one would need.
 
 ## Limitations
 
@@ -378,3 +384,10 @@ and fallbacks. There's no public deployment: see the main README for what one wo
 - The component tests have Vitest's 5-second limit per test. On a machine already busy, with as many
   workers as CPU threads (beside the whole stack in a small VM, say), some can exceed it; with the stack
   stopped, or on 2 CPUs as on a CI runner, all of them pass.
+- **Rare cases found in the final review, left as they are** (the server still decides every change;
+  details in [architecture §14.10](../docs/architecture.md#1410-limitations)): after the computer sleeps
+  past the token's expiry, pages can ask to sign in again before the session visibly ends; an "upcoming"
+  list that stays open while a reservation ends groups it wrongly until reopened; a time range across a
+  daylight-saving change names only the start's zone; and a change whose answer arrives after its session
+  ended can leave that one result in the cache for an account signed in on the same tab within 30
+  seconds.

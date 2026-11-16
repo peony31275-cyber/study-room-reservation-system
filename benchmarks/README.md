@@ -6,7 +6,8 @@ booking engine behaves under concurrency on that machine: throughput, latency, h
 conflict, whether anything fails, and where the database connections spend their time. They are
 **not** part of the Maven build or CI: a load test on a shared CI runner measures the runner.
 Correctness under concurrency is proven by the integration tests instead (`HighConcurrencyBookingIT`,
-`ConstrainedResourcesIT` and the others; see the main README), which assert outcomes, never timings.
+`ConstrainedResourcesIT` and the others; see [docs/development.md](../docs/development.md#running-the-tests)),
+which assert outcomes, never timings.
 
 Recorded results, each with its environment and raw output:
 

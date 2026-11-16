@@ -1,5 +1,5 @@
 import { screen, waitFor, within } from '@testing-library/react';
-import { http } from 'msw';
+import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { addReservation, BASE, changeReservation, problem, requests } from '../test/fakeApi';
 import { freezeTime, renderApp } from '../test/render';
@@ -166,6 +166,33 @@ describe('cancelling', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Too late to cancel');
     expect(alert).toHaveTextContent('Cancellations close 15 minutes before the start.');
+  });
+
+  it('doesn’t claim nothing changed when the answer is lost, and shows the reservation as it is now', async () => {
+    const reservation = reservationAt('14:00', '15:00');
+    // The server cancels it, but its answer never arrives.
+    server.use(
+      http.delete(`${BASE}/reservations/:id`, ({ params }) => {
+        changeReservation(Number(params.id), {
+          status: 'CANCELLED',
+          cancelledAt: '2026-11-16T17:00:00Z',
+          cancelledBy: 'OWNER',
+        });
+        return HttpResponse.error();
+      }),
+    );
+    const { user } = renderApp(`/reservations/${String(reservation.id)}`);
+    await user.click(await screen.findByRole('button', { name: 'Cancel reservation' }));
+    await user.click(screen.getByRole('button', { name: 'Yes, cancel it' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Can’t reach the server');
+    expect(alert).toHaveTextContent('check whether it was saved');
+    expect(alert).not.toHaveTextContent(/nothing was changed/i);
+    // The reservation is read again, and shows what the server did.
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 }).parentElement).toHaveTextContent('Cancelled');
+    });
+    expect(section('Details')).toHaveTextContent('CancelledNov 16, 2026, 9:00 AM PST, by you');
   });
 });
 

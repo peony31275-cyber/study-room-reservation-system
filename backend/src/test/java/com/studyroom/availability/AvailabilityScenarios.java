@@ -151,6 +151,16 @@ abstract class AvailabilityScenarios {
                 .problem(400, "INVALID_PARAMETER");
     }
 
+    /** Timestamps the parameters accept, whose local date in the library's zone no calendar holds: a 400, never a 500. */
+    @ParameterizedTest(name = "{0} to {1}")
+    @CsvSource(delimiter = '|', value = {
+            "-999999999-01-01T00:00:00Z|-999999999-01-01T00:30:00Z",
+            "+999999999-12-31T23:00:00-17:00|+999999999-12-31T23:30:00-17:00"})
+    void aTimestampBeyondTheCalendarsRangeIsAnInvalidTimeNotAServerError(String startTime, String endTime) {
+        api.client().get("/api/v1/rooms/" + catalog.room(MAIN) + "/availability?startTime=" + BookingApi.encode(startTime)
+                + "&endTime=" + BookingApi.encode(endTime), api.token(student)).problem(400, "INVALID_TIME_RANGE");
+    }
+
     @Test
     void availabilityIsOnlyInformationalTheBookingDecides() {
         DocumentContext before = api.availability(student, catalog.room(MAIN), ten, noon).expect(200);

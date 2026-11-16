@@ -29,7 +29,7 @@ studyroom:
     enabled: ${STUDYROOM_CACHE_ENABLED:false}
 
 # The JWT signing key comes from STUDYROOM_JWT_SECRET, in the environment or in .env like the
-# database credentials (see .env.example and README.md).
+# database credentials (see .env.example and docs/development.md).
 
 # API docs and Swagger UI are a development convenience, off by default. SecurityConfig makes them
 # public while they're enabled.

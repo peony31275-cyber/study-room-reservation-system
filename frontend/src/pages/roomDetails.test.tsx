@@ -1,6 +1,6 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { addReservation, BASE, problem, requests, ROOMS } from '../test/fakeApi';
 import { currentLocation, freezeTime, renderApp } from '../test/render';
 import { server } from '../test/server';
@@ -374,5 +374,50 @@ describe('booking a seat', () => {
       expect(seat('A1')).toBeDisabled();
     });
     expect(screen.queryByRole('button', { name: /^Book seat/ })).not.toBeInTheDocument();
+  });
+
+  it('closes the confirmation and books nothing when the start under review begins, and never reopens it', async () => {
+    // 1:59:40 PM in Los Angeles; the page's clock (useNow, every 30 s) is a timer here, so the test moves it.
+    vi.useFakeTimers({
+      toFake: ['Date', 'setInterval', 'clearInterval'],
+      now: new Date('2026-11-16T21:59:40Z'),
+    });
+    const { user } = renderApp('/rooms/1?date=2026-11-16&start=14:00&duration=60');
+    await chooseSeatA1(user);
+    await user.click(screen.getByRole('button', { name: 'Book seat A1' }));
+    expect(screen.getByRole('dialog', { name: 'Confirm your booking' })).toHaveTextContent(
+      'Mon, Nov 16 · 2:00 PM – 3:00 PM PST',
+    );
+
+    // 2:00:10 PM: that start has begun, so the page now offers 2:30 PM instead.
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your choice changed');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    // Once the seats for 2:30 PM have loaded, A1 is free and chosen again, but nothing reopens by itself.
+    await waitFor(() => {
+      expect(lastAvailabilityInterval()).toEqual({
+        start: '2026-11-16T14:30:00-08:00',
+        end: '2026-11-16T15:30:00-08:00',
+      });
+    });
+    const panel = screen.getByRole('region', { name: 'Your booking' });
+    await waitFor(() => {
+      expect(panel).toHaveTextContent('WhenMon, Nov 16 · 2:30 PM – 3:30 PM PST');
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(bookingRequests()).toHaveLength(0);
+
+    // Reviewing again shows the new time, and confirming books exactly that.
+    await user.click(within(panel).getByRole('button', { name: 'Book seat A1' }));
+    const dialog = screen.getByRole('dialog', { name: 'Confirm your booking' });
+    expect(dialog).toHaveTextContent('Mon, Nov 16 · 2:30 PM – 3:30 PM PST');
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm booking' }));
+    expect(await screen.findByText('Seat booked')).toBeVisible();
+    expect(bookingRequests().map((request) => request.body)).toEqual([
+      { seatId: seatA1?.id, startTime: '2026-11-16T14:30:00-08:00', endTime: '2026-11-16T15:30:00-08:00' },
+    ]);
   });
 });

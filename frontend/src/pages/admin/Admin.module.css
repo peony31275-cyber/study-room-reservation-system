@@ -62,7 +62,9 @@
   gap: var(--space-3);
 }
 
+/* Both are spans (inside a list item): block, or the fill's width and height don't apply, and it never shows. */
 .bar {
+  display: block;
   height: 8px;
   border-radius: var(--radius-full);
   background: var(--gray-100);
@@ -70,6 +72,7 @@
 }
 
 .barFill {
+  display: block;
   height: 100%;
   border-radius: var(--radius-full);
   background: var(--teal-600);

@@ -15,7 +15,20 @@ export interface ErrorDescription {
 const MESSAGES: Record<string, ErrorDescription> = {
   [NETWORK_ERROR]: {
     title: 'Can’t reach the server',
-    message: 'Check your connection and try again. Nothing was changed.',
+    message:
+      'Check your connection and try again. If you were making a change, check whether it was saved before you try again.',
+  },
+  // The proxy's own answers (Nginx in the Docker deployment), when the application server can't be reached or
+  // doesn't answer in time. A change may have been made in either case.
+  BACKEND_UNAVAILABLE: {
+    title: 'Server unavailable',
+    message:
+      'The application server can’t be reached right now, for example while it restarts. Try again shortly; if you were making a change, check whether it was saved first.',
+  },
+  BACKEND_TIMEOUT: {
+    title: 'No answer in time',
+    message:
+      'The server didn’t answer in time. A change you were making may or may not have been saved: check before you try again.',
   },
   INVALID_CREDENTIALS: {
     title: 'Sign-in failed',

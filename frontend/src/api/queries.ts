@@ -5,7 +5,7 @@ import {
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query';
-import { isApiError } from './ApiError';
+import { isApiError, outcomeUnknown } from './ApiError';
 import {
   cancelReservation,
   checkInReservation,
@@ -24,6 +24,7 @@ export const queryKeys = {
     list: (search: RoomSearch) => ['rooms', 'list', search] as const,
     detail: (id: number) => ['rooms', 'detail', id] as const,
     seats: (id: number) => ['rooms', 'seats', id] as const,
+    allAvailability: ['rooms', 'availability'] as const,
     availabilityOf: (id: number) => ['rooms', 'availability', id] as const,
     availability: (id: number, start: string, end: string) =>
       ['rooms', 'availability', id, start, end] as const,
@@ -92,9 +93,12 @@ function reservationChanged(queryClient: QueryClient, reservation: Reservation):
   ]).then(() => undefined);
 }
 
-/** A refused change (409) means the copy shown is out of date: fetch the current one. */
+/**
+ * A refused change (409) means the copy shown is out of date: fetch the current one. So does a change that may
+ * have been made although no answer said so (outcomeUnknown).
+ */
 function refreshAfterConflict(queryClient: QueryClient, error: unknown, reservationId: number): void {
-  if (isApiError(error) && (error.status === 409 || error.status === 404)) {
+  if ((isApiError(error) && (error.status === 409 || error.status === 404)) || outcomeUnknown(error)) {
     void queryClient.invalidateQueries({ queryKey: queryKeys.reservations.detail(reservationId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.reservations.lists });
   }
@@ -105,6 +109,13 @@ export function useCreateReservation() {
   return useMutation({
     mutationFn: (request: CreateReservationRequest) => createReservation(request),
     onSuccess: (reservation) => reservationChanged(queryClient, reservation),
+    onError: (error) => {
+      // The booking may have been made: the student's lists and every seat map are read again.
+      if (outcomeUnknown(error)) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.reservations.lists });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.rooms.allAvailability });
+      }
+    },
   });
 }
 

@@ -22,7 +22,7 @@ import { AMENITY_LABELS, floorLabel, ROOM_TYPE_LABELS, seatCountLabel } from '..
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useNow } from '../hooks/useNow';
 import { formatPlainTime, zoneAbbreviation } from '../time/format';
-import { parseLocalTime, toApiTimestamp } from '../time/libraryTime';
+import { parseLocalTime, toApiTimestamp, type BookingInterval } from '../time/libraryTime';
 import styles from './Page.module.css';
 
 function BackToRooms() {
@@ -83,13 +83,28 @@ function RoomLoader({ id }: { readonly id: number }) {
   return <RoomView room={room.data} seats={seats.data} />;
 }
 
+/** The booking under review in the confirmation: exactly what it shows, and exactly what confirming books. */
+interface Review {
+  readonly seat: Seat;
+  readonly interval: BookingInterval;
+  /** The interval as the API gets it. */
+  readonly start: string;
+  readonly end: string;
+}
+
+const CHOICE_CHANGED: ErrorDescription = {
+  title: 'Your choice changed',
+  message:
+    'The start time you were reviewing has passed, or the seat is no longer free, so nothing was booked. Check the time and the seat, then review the booking again.',
+};
+
 function RoomView({ room, seats }: { readonly room: RoomDetails; readonly seats: readonly Seat[] }) {
   const now = useNow(30_000);
   const [params, setParams] = useSearchParams();
   const queryClient = useQueryClient();
   const book = useCreateReservation();
   const [selectedSeatId, setSelectedSeatId] = useState<number | null>(null);
-  const [confirming, setConfirming] = useState(false);
+  const [review, setReview] = useState<Review | null>(null);
   const [bookingError, setBookingError] = useState<ErrorDescription | null>(null);
   const [booked, setBooked] = useState<Reservation | null>(null);
   // Set at the first click, before React re-renders the disabled button: a double click books once.
@@ -115,6 +130,24 @@ function RoomView({ room, seats }: { readonly room: RoomDetails; readonly seats:
   const selectedSeat =
     seats.find((seat) => seat.id === selectedSeatId && freeIds?.has(seat.id) === true) ?? null;
 
+  // A review stands only while the page still offers exactly what it shows: that seat, free, for that
+  // interval. Time passing moves the start once the chosen one has begun (chooseInterval), and fresh
+  // availability can take the seat; then the confirmation closes and says why, instead of reopening on a
+  // booking the student never reviewed. A request already sent is left to the server's answer.
+  if (
+    review !== null &&
+    !book.isPending &&
+    !(
+      selectedSeat?.id === review.seat.id &&
+      apiInterval !== null &&
+      apiInterval.start === review.start &&
+      apiInterval.end === review.end
+    )
+  ) {
+    setReview(null);
+    setBookingError(CHOICE_CHANGED);
+  }
+
   const choose = (change: { date?: string; start?: string; duration?: number }) => {
     const next = new URLSearchParams(params);
     if (change.date !== undefined) {
@@ -132,20 +165,21 @@ function RoomView({ room, seats }: { readonly room: RoomDetails; readonly seats:
   };
 
   const confirm = () => {
-    if (submitting.current || selectedSeat === null || apiInterval === null) {
+    if (submitting.current || review === null) {
       return;
     }
     submitting.current = true;
     book.mutate(
-      { seatId: selectedSeat.id, startTime: apiInterval.start, endTime: apiInterval.end },
+      { seatId: review.seat.id, startTime: review.start, endTime: review.end },
       {
         onSuccess: (reservation) => {
-          setConfirming(false);
+          setReview(null);
+          setBookingError(null);
           setSelectedSeatId(null);
           setBooked(reservation);
         },
         onError: (error) => {
-          setConfirming(false);
+          setReview(null);
           setBookingError(describeError(error));
           if (isApiError(error) && error.code === 'SEAT_ALREADY_RESERVED') {
             setSelectedSeatId(null);
@@ -275,17 +309,20 @@ function RoomView({ room, seats }: { readonly room: RoomDetails; readonly seats:
               room={room}
               seat={selectedSeat}
               interval={choice.problem === null ? choice.interval : null}
-              confirming={confirming}
+              reviewing={review}
               pending={book.isPending}
               error={bookingError}
               booked={booked}
               onReview={() => {
+                if (selectedSeat === null || apiInterval === null || choice.interval === null) {
+                  return;
+                }
                 setBookingError(null);
-                setConfirming(true);
+                setReview({ seat: selectedSeat, interval: choice.interval, ...apiInterval });
               }}
               onConfirm={confirm}
               onCancelReview={() => {
-                setConfirming(false);
+                setReview(null);
               }}
               onBookAnother={() => {
                 setBooked(null);

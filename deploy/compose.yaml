@@ -10,8 +10,8 @@
 #   ./deploy/init-env.sh            (in Windows PowerShell: .\deploy\init-env.ps1)
 #   docker compose -f deploy/compose.yaml up -d --build --wait
 # then open http://127.0.0.1:8088. Settings and secrets come from deploy/.env (git-ignored; template:
-# deploy/.env.example). README.md, "Full-stack deployment with Docker", has the rest: the first
-# administrator, the cache, stopping, backups, troubleshooting.
+# deploy/.env.example). docs/deployment.md has the rest: the first administrator, the demo data,
+# the cache, stopping, backups, troubleshooting.
 
 name: studyroom-deploy   # fixed, so resource names don't depend on the folder name
 

@@ -6,7 +6,7 @@
 #   ./deploy/init-env.sh [file]        (default: deploy/.env)
 #
 # Never overwrites an existing file: a database keeps the passwords it was created with, so new ones would
-# lock the backend out of an existing deployment (README.md explains how to start over).
+# lock the backend out of an existing deployment (docs/deployment.md explains how to start over).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
