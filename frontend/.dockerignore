@@ -1,0 +1,14 @@
+# What `docker build` may send to the builder: an allowlist, so that node_modules, build output, test
+# reports or a local .env file can never end up in an image. A new file the build needs must be added here
+# and to the COPY lines in the Dockerfile.
+*
+!package.json
+!package-lock.json
+!index.html
+!vite.config.ts
+!playwright.config.ts
+!tsconfig*.json
+!public/
+!src/
+!e2e/
+!nginx/

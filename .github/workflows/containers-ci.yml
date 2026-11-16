@@ -1,0 +1,92 @@
+# Continuous integration for the full-stack deployment (deploy/compose.yaml).
+#
+# Builds both images from their Dockerfiles, starts the whole stack the documented way, with settings and
+# throwaway secrets generated on the runner (deploy/init-env.sh), waits until every container reports
+# healthy, and runs deploy/smoke-test.sh against the one published address: the app with its headers and
+# fallbacks, and the API behind the proxy, with a throwaway student account. Then once more with the optional
+# Redis cache switched on.
+#
+# Nothing is pushed anywhere: the images and the database exist on the runner only, which is discarded after
+# the job. No repository secrets are used. The tests of the code itself run in Backend CI and Frontend CI.
+
+name: Containers CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
+# One run at a time per pull request or branch; a newer push to a pull request cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  stack:
+    name: Build the images, start the stack, smoke-test it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      # Pinned to a full commit SHA; the comment names the release. Update both together.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the job never pushes, so the token isn't left in .git/config
+
+      - name: Show Docker and Compose
+        run: |
+          docker version
+          docker compose version
+
+      - name: Generate the settings, with throwaway secrets
+        # deploy/.env, as a first-time user creates it. The values are never printed.
+        run: sh deploy/init-env.sh
+
+      - name: Validate the Compose file
+        run: docker compose -f deploy/compose.yaml config --quiet
+
+      - name: Build the images
+        run: docker compose -f deploy/compose.yaml build
+
+      - name: Check that the images run as unprivileged users
+        run: |
+          set -eu
+          backend=$(docker image inspect studyroom-deploy-backend --format '{{.Config.User}}')
+          frontend=$(docker image inspect studyroom-deploy-frontend --format '{{.Config.User}}')
+          echo "backend runs as '$backend', frontend as '$frontend'"
+          test "$backend" = "10001:10001"
+          test "$frontend" = "101"
+          docker image ls --filter "reference=studyroom-deploy-*"
+
+      - name: Start the stack and wait until every container is healthy
+        run: docker compose -f deploy/compose.yaml up -d --wait --wait-timeout 300
+
+      - name: Smoke test
+        run: sh deploy/smoke-test.sh --register http://127.0.0.1:8088
+
+      - name: Switch on the Redis cache
+        env:
+          COMPOSE_PROFILES: cache
+          STUDYROOM_CACHE_ENABLED: "true"
+        run: docker compose -f deploy/compose.yaml up -d --wait --wait-timeout 300
+
+      - name: Smoke test with the cache
+        run: sh deploy/smoke-test.sh --register http://127.0.0.1:8088
+
+      - name: Show the containers
+        if: always()
+        run: docker ps -a --filter "label=com.docker.compose.project=studyroom-deploy"
+
+      - name: Show the logs
+        # Throwaway secrets, and the applications never log a secret or a token anyway.
+        if: failure()
+        env:
+          COMPOSE_PROFILES: cache
+        run: docker compose -f deploy/compose.yaml logs --no-color

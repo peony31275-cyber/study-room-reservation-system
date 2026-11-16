@@ -13,6 +13,16 @@ function endsWith(path: string): RegExp {
   return new RegExp(`${path.replace(/[/?.]/g, '\\$&')}$`);
 }
 
+/** Fills in and sends the sign-in form the page shows. */
+export async function signIn(
+  page: Page,
+  account: { readonly email: string; readonly password: string },
+): Promise<void> {
+  await page.getByRole('textbox', { name: /Email/ }).fill(account.email);
+  await page.getByLabel(/^Password/).fill(account.password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+}
+
 /**
  * Opens a page, signs in on the sign-in page it leads to (the session is in memory, so a full page load
  * always needs one), and waits to land: back on that page, or on the account's home.
@@ -25,9 +35,7 @@ export async function signInAt(
 ): Promise<void> {
   await page.goto(path);
   await expect(page).toHaveURL(/\/login$/);
-  await page.getByRole('textbox', { name: /Email/ }).fill(account.email);
-  await page.getByLabel(/^Password/).fill(account.password);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await signIn(page, account);
   await expect(page).toHaveURL(endsWith(landing));
 }
 

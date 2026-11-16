@@ -35,14 +35,19 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 > Vite against the real API, in library time, with the token kept in memory (see
 > [Frontend](#frontend-the-web-app)). Step 19 added the administrators' area to the same app: rooms,
 > seats and reservations managed through the admin API, optimistic locking shown in the forms, and
-> routing by the role the server reports (see [Administration](#administration-step-19)). Items marked
-> *planned* below don't exist yet. See the [roadmap](#roadmap).
+> routing by the role the server reports (see [Administration](#administration-step-19)). Step 20
+> packaged the whole system for Docker: production images for the backend and the web app, Nginx as the
+> one origin in front of both, PostgreSQL and the optional Redis on internal networks, generated secrets,
+> and CI for the frontend and the containers (see
+> [Full-stack deployment with Docker](#full-stack-deployment-with-docker)). Items marked *planned* below
+> don't exist yet. See the [roadmap](#roadmap).
 
 **Contents:** [Technology stack](#technology-stack) ·
 [System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
 [PostgreSQL Docker setup](#postgresql-docker-setup) ·
 [Environment configuration](#environment-configuration) ·
 [Starting the backend](#starting-the-backend) · [Frontend](#frontend-the-web-app) ·
+[Full-stack deployment with Docker](#full-stack-deployment-with-docker) ·
 [Running the tests](#running-the-tests) ·
 [Continuous integration](#continuous-integration) ·
 [API documentation](#api-documentation-swagger-ui) · [Demo data](#demo-data-development-only) ·
@@ -66,7 +71,8 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 | Security | Spring Security 7 (OAuth2 resource server): stateless HS256 JWTs, BCrypt, `STUDENT` and `ADMIN` roles |
 | Cache | Redis 8.10 with Spring Data Redis (Lettuce): an optional cache-aside layer for seat availability, off by default, never authoritative |
 | Frontend | React 19 and TypeScript 5.9 (strict) on Vite 7; React Router 7, TanStack Query 5, the `Temporal` API (polyfill) for library time, CSS Modules; Vitest, React Testing Library, MSW and Playwright for its tests |
-| CI | GitHub Actions: the full Maven build, integration tests included, on every push and pull request to `main` |
+| Deployment | Docker multi-stage images (Temurin 21 JRE; unprivileged Nginx 1.30), base images pinned by digest; Docker Compose with health checks, internal networks and a persistent volume; Nginx as the reverse proxy and the one origin |
+| CI | GitHub Actions on every push and pull request to `main`: the full Maven build with integration tests; the frontend's type check, lint, format check, tests and build; both images built and the whole stack smoke-tested |
 
 ## System architecture
 
@@ -139,6 +145,9 @@ concurrency-control strategy, the reservation lifecycle, caching, security, test
   where it differs).
 - **Nothing else.** No local PostgreSQL, IDE or IDE settings: the database runs in Docker, and the
   build is the Maven Wrapper's.
+
+To run the whole system rather than develop it, **Docker alone is enough**: see
+[Full-stack deployment with Docker](#full-stack-deployment-with-docker).
 
 ## PostgreSQL Docker setup
 
@@ -431,8 +440,9 @@ npm run dev        # http://localhost:5173, with /api proxied to http://localhos
 ```
 
 - **One origin, no CORS.** The browser calls `/api/v1` on the app's own origin, and Vite's proxy
-  forwards it to Spring Boot. The backend needs no CORS rule, and the token is sent nowhere else. A
-  deployment needs the same shape: a reverse proxy in front of the built files and the API.
+  forwards it to Spring Boot. The backend needs no CORS rule, and the token is sent nowhere else. The
+  [Docker deployment](#full-stack-deployment-with-docker) has the same shape, with Nginx in front of the
+  built files and the API.
 - **The token stays in memory,** never in web storage or a cookie, so reloading the page signs you
   out. The session also ends at the token's expiry (60 minutes) or at the API's first 401 for it, with
   a notice, and the next sign-in returns to the page.
@@ -485,10 +495,174 @@ backend.
 Pages, configuration, design, tests and limitations: [frontend/README.md](frontend/README.md). The
 architecture: [docs/architecture.md §14](docs/architecture.md#14-frontend).
 
+## Full-stack deployment with Docker
+
+The whole system in containers (Step 20), from one Compose file,
+[`deploy/compose.yaml`](deploy/compose.yaml): the web app's production build served by Nginx, which also
+forwards `/api` to the Spring Boot backend, so the browser sees one origin; PostgreSQL; and, optionally,
+the Redis cache. It needs **Docker alone**: no JDK, Node.js or PostgreSQL on the machine. It's a **local,
+production-like deployment** at `http://127.0.0.1:8088`, separate from the development setup above (its
+own project, containers, networks and database volume), and not a public one: see
+[On the Internet](#on-the-internet).
+
+```text
+  browser ── http://127.0.0.1:8088 ──> frontend: Nginx, unprivileged           network edge (the only published port)
+                                         ├─ /assets/...   the built files, cached for a year
+                                         ├─ /api/...      ──> backend:8080      network app (internal)
+                                         │                    Spring Boot, default profile
+                                         │                      ├──> db:5432     network data (internal)
+                                         │                      │    PostgreSQL 18, volume studyroom-deploy_postgres-data
+                                         │                      └──> redis:6379  network data (internal), optional
+                                         └─ anything else  index.html (the app's routes)
+```
+
+### Starting it
+
+From the repository root, in PowerShell (the bash form in the comment):
+
+```powershell
+.\deploy\init-env.ps1                                       # bash: ./deploy/init-env.sh
+docker compose -f deploy/compose.yaml up -d --build --wait
+```
+
+Then open **http://127.0.0.1:8088**.
+
+- `init-env` writes `deploy/.env` (git-ignored) from [`deploy/.env.example`](deploy/.env.example), with new
+  random database passwords, token-signing key and Redis password. It prints none of them, and it never
+  overwrites an existing file.
+- `up` builds both images (a few minutes the first time, while Maven and npm download the dependencies
+  inside the build), starts PostgreSQL, then the backend, then Nginx, each once the one before reports
+  healthy, and returns when all of them do. Flyway creates the schema at the first start.
+
+**The first administrator.** A new deployment is empty: demo data exists only for development, and
+registration creates students. Register in the app, then promote that account in the database (the
+user and database names are `POSTGRES_USER` and `POSTGRES_DB` from `deploy/.env`):
+
+```powershell
+docker compose -f deploy/compose.yaml exec db psql -U studyroom -d studyroom -c "UPDATE app_user SET role = 'ADMIN' WHERE email = 'you@example.edu'"
+```
+
+Sign in again, and the app opens the admin area, where rooms and seats are created.
+
+### Everyday deployment commands
+
+All of them from the repository root.
+
+| | |
+|---|---|
+| Health of each container | `docker compose -f deploy/compose.yaml ps` |
+| Logs | `docker compose -f deploy/compose.yaml logs -f backend` (or `frontend`, `db`, `redis`) |
+| Stop, and start again | `docker compose -f deploy/compose.yaml stop`, then `... up -d --wait` |
+| Remove the containers and networks, keep the data | `docker compose -f deploy/compose.yaml down`, then `... up -d --wait` |
+| After a code change | `docker compose -f deploy/compose.yaml up -d --build --wait`: rebuilds what changed; the data stays, and Flyway applies new migrations only |
+| Check it | `sh deploy/smoke-test.sh` (Git Bash on Windows): the app, its headers and fallbacks, the API behind the proxy. `--register` also creates a throwaway student account. |
+| Back up the database | `docker compose -f deploy/compose.yaml exec db pg_dump -U studyroom -d studyroom --format=custom --file=/tmp/studyroom.dump`, then `docker compose -f deploy/compose.yaml cp db:/tmp/studyroom.dump .` |
+
+**The cache.** Set `COMPOSE_PROFILES=cache` and `STUDYROOM_CACHE_ENABLED=true` in `deploy/.env`, then
+`up -d --wait` again: a Redis container starts, and the backend is recreated to use it. To switch it off,
+set both lines back and run `up -d --wait` (the backend is recreated without the cache), then remove the
+Redis container, which Compose no longer manages once its profile is off (not even `down` removes it):
+`docker compose -f deploy/compose.yaml --profile cache rm --stop --force redis`.
+
+**The data** lives in the Docker volume `studyroom-deploy_postgres-data`. It survives restarts, `stop`,
+`down` and new images; only `docker compose down -v` or `docker volume rm` deletes it. Never run either
+against the development project (`studyroom`), whose volume holds the development database.
+
+### Configuration and secrets
+
+Everything comes from `deploy/.env`. Compose stops before starting anything if a required value is
+missing, and names it.
+
+| Setting | Meaning |
+|---|---|
+| `STUDYROOM_HTTP_ADDRESS`, `STUDYROOM_HTTP_PORT` | Where the app is published: `127.0.0.1:8088`, so only this machine reaches it |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | The database and its bootstrap superuser, created at the first start. Only the database container gets the password. |
+| `STUDYROOM_DB_USERNAME`, `STUDYROOM_DB_PASSWORD` | The role the backend connects as: no superuser rights; it owns the schema and runs Flyway |
+| `STUDYROOM_JWT_SECRET` | The key that signs access tokens: Base64 of at least 32 random bytes (`init-env` uses 48) |
+| `COMPOSE_PROFILES`, `STUDYROOM_CACHE_ENABLED`, `STUDYROOM_REDIS_PASSWORD` | The optional cache: off, unless the first two say `cache` and `true` |
+
+- **Generated, never committed, never reused.** `init-env` creates 32 random bytes (64 hex digits) per
+  password and 48 for the token key, from the operating system's generator. The template documents the
+  commands for doing it by hand. Development values from `.env` don't belong here.
+- **The database keeps the passwords it was created with.** Changing them in `deploy/.env` later locks the
+  backend out (see [Troubleshooting](#troubleshooting-the-deployment)). A new token key signs everyone
+  out.
+- **Nothing secret is in an image or in the browser.** The images are built without any setting, and the
+  bundle holds only the API's path (`/api/v1`) and the default booking rules. Both were checked: no secret
+  value in either image's configuration or history, or in any file Nginx serves.
+- **Environment variables are visible** to anyone who may run `docker inspect` on this machine (who controls
+  Docker anyway). A public deployment keeps them in a secret manager instead.
+
+### What it's made of
+
+| | Backend image ([`backend/Dockerfile`](backend/Dockerfile)) | Frontend image ([`frontend/Dockerfile`](frontend/Dockerfile)) |
+|---|---|---|
+| Build stage | Temurin 21 JDK (Alpine): the Maven Wrapper (checksum-verified Maven), `package` without tests, then Spring Boot's layered extraction | Node 24 (Alpine): `npm ci --ignore-scripts` from the lockfile, then `npm run build` (type check and Vite) |
+| Runtime | Temurin 21 **JRE** (Alpine): the application jar and its libraries in four layers; no Maven, JDK, sources or build cache | `nginxinc/nginx-unprivileged` 1.30 (Alpine, slim): the built files and the Nginx configuration; no Node, `node_modules` or sources |
+| User | `studyroom`, UID 10001, no shell; the files belong to root, read-only for it | `nginx`, UID 101 |
+| Size | 144 MB compressed | 8.4 MB compressed |
+| Stops | SIGTERM to the JVM: Spring Boot's graceful shutdown | SIGQUIT: Nginx finishes its requests |
+
+- **Reproducible:** every base image is pinned by version and digest; dependencies come from the lockfile
+  and the wrapper's checksum-verified Maven. [`.dockerignore`](backend/.dockerignore) files admit only what
+  each build reads, so no `.env`, `target/` or `node_modules/` can reach a build. The tests don't run inside
+  the image builds (the backend's need Docker for Testcontainers): CI runs them.
+- **Production-like settings:** the backend runs with its default profile, so no Swagger UI, no API
+  documentation and no demo data; Flyway migrates at startup; Hibernate only validates the schema.
+- **Nginx** (`frontend/nginx/`): the history fallback for the app's routes, but never for `/api` (the
+  backend's own 401, 404 and problem details come back unchanged) and never for `/assets/` (a missing chunk
+  is a 404); security headers on every response, among them a Content-Security-Policy without inline code;
+  build files cached for a year, `index.html` revalidated, API responses never stored. When Nginx itself
+  fails, the answer is a problem document as well: `502 BACKEND_UNAVAILABLE`, `504 BACKEND_TIMEOUT`,
+  `413 REQUEST_TOO_LARGE`. It looks the backend up in Docker's DNS every few seconds, so a recreated
+  backend container is found at its new address without restarting Nginx. The actuator and the API
+  documentation aren't reachable through it. See [`frontend/README.md`](frontend/README.md#production-build).
+- **Containers:** health checks on all of them (the backend's readiness probe, `pg_isready` over TCP,
+  Nginx's own page, Redis's `PING` with its password), started in dependency order, restarted unless
+  stopped, stopped gracefully, with rotated logs. The backend and Nginx run with a read-only file system,
+  no Linux capabilities and `no-new-privileges`; the backend's memory is capped at 1 GB (the heap at 75 %
+  of it).
+- **Networks:** only Nginx publishes a port. Nginx and the backend share an internal network; the backend,
+  PostgreSQL and Redis share another. Internal networks have no route out of Docker, and Nginx can't
+  even resolve the database's name.
+
+### Troubleshooting the deployment
+
+| Symptom | Cause, and what to do |
+|---|---|
+| `required variable POSTGRES_PASSWORD is missing a value` | No `deploy/.env`: run `init-env` first |
+| `ports are not available: exposing port TCP 127.0.0.1:8088` (Docker Desktop), `address already in use` or `port is already allocated` | Something else uses the port: set `STUDYROOM_HTTP_PORT` in `deploy/.env` |
+| `up --wait` fails with an unhealthy backend | `docker compose -f deploy/compose.yaml logs backend` says why: often a key that isn't Base64 of 32+ bytes, or a password the database doesn't know |
+| `password authentication failed for user "studyroom_app"` in the backend's log | `deploy/.env`'s passwords changed after the database was created. Put the old ones back, or start over with an empty database: `docker compose -f deploy/compose.yaml down`, then `docker volume rm studyroom-deploy_postgres-data` (this deployment's data only, never the development database's), then `up` |
+| The API answers `502 BACKEND_UNAVAILABLE` for a few seconds | The backend is starting or restarting; the app itself keeps loading |
+| Nothing answers after the laptop slept | Docker Desktop stopped: start it, and the containers start again by themselves |
+| The build fails while downloading | Docker Hub, Maven Central or the npm registry was unreachable: the first build needs the network |
+
+### On the Internet
+
+Nothing is deployed publicly. This setup serves plain HTTP on the loopback interface; exposing it beyond
+this machine needs, at least:
+
+- **HTTPS:** TLS terminated in front of Nginx (a reverse proxy or load balancer with a certificate for the
+  domain), HTTP redirected to HTTPS, HSTS. Plain HTTP must never be published beyond the loopback interface.
+  The backend would then be told to trust the proxy's forwarded headers (`server.forward-headers-strategy`),
+  so that `Location` headers say `https`.
+- **A domain and a host:** a VM or a container platform with only port 443 open, and the database
+  unreachable from outside.
+- **Secret management:** the platform's secret store instead of `deploy/.env`, separate credentials per
+  environment, and a rotation procedure.
+- **Operations:** automated database backups with tested restores (or a managed PostgreSQL), monitoring and
+  alerting, log retention, images built by CI into a registry, and rebuilt when their base images get
+  security fixes (the digests pin them until changed).
+- **Abuse protection:** rate limits for sign-in and registration (the application has none), and possibly a
+  web application firewall.
+
 ## Running the tests
 
 This section is the backend's. The frontend's tests run with npm in `frontend/`: `npm test`, and
-`npm run e2e` against a running backend (see [frontend/README.md](frontend/README.md#tests)).
+`npm run e2e` against a running backend or a Docker deployment (see
+[frontend/README.md](frontend/README.md#tests)). A running deployment is checked with
+`sh deploy/smoke-test.sh` (see [Everyday deployment commands](#everyday-deployment-commands)).
 
 Run these from `backend/`. Use `.\mvnw.cmd` in PowerShell, or `./mvnw` in bash:
 
@@ -591,8 +765,21 @@ conversion shows up on every machine, including UTC build servers.
 
 ## Continuous integration
 
-[`.github/workflows/backend-ci.yml`](.github/workflows/backend-ci.yml) builds and tests the backend
-on GitHub Actions.
+Three workflows run on GitHub Actions, on every push to `main`, every pull request targeting `main`, and on
+demand:
+
+| Workflow | What it does |
+|---|---|
+| [Backend CI](.github/workflows/backend-ci.yml) | `./mvnw -B -ntp clean verify`: every unit and integration test, then the jar (details below) |
+| [Frontend CI](.github/workflows/frontend-ci.yml) | In `frontend/`, with the Node.js version of `.nvmrc`: `npm ci --ignore-scripts`, then `typecheck`, `lint`, `format:check`, `test` and `build` |
+| [Containers CI](.github/workflows/containers-ci.yml) | Generates throwaway settings with `deploy/init-env.sh`, validates `deploy/compose.yaml`, builds both images and checks that they run as unprivileged users, starts the stack, waits until every container is healthy, and runs `deploy/smoke-test.sh --register`; then again with the Redis cache on. The logs are printed if anything fails. |
+
+**None of them has run on GitHub yet:** the repository has no remote. They pass actionlint 1.7.12 (with
+shellcheck for their scripts), and their steps were run locally: the frontend job's in a Linux container
+with Node.js 24, also on 2 CPUs like the smallest GitHub runner; the container job's verbatim on a copy of
+the repository without any ignored file, as a fresh clone has it. Benchmarks never run in CI.
+
+The backend's workflow in detail:
 
 | | |
 |---|---|
@@ -607,7 +794,9 @@ on GitHub Actions.
 
 - **No secrets, and nothing from a developer's machine.** The build needs no repository secrets: the
   databases are throwaway containers with Testcontainers' own credentials, and tokens are signed with
-  the public test-only key. It doesn't read `.env`, and it can't reach any development database.
+  the public test-only key. It doesn't read `.env`, and it can't reach any development database. The same
+  holds for the other two: the frontend's tests run against a fake API, and the container job generates
+  its own throwaway secrets on the runner, which is discarded afterwards.
 - **Least privilege.** The workflow's token can only read the repository (`contents: read`), and the
   checkout doesn't keep it in `.git/config`, because the job never pushes.
 - **Pinned actions.** Each action is pinned to a full commit SHA, with the release in a comment. A
@@ -891,6 +1080,9 @@ The API is stateless: every request after login carries a signed JWT access toke
 `Authorization` header. Spring Security's OAuth2 resource server validates the token; there's no
 hand-written token filter. **The token proves who the caller is; PostgreSQL decides what they may
 do,** on every request. The full design is in [docs/architecture.md §10](docs/architecture.md#10-security).
+The Docker deployment adds its own layer (unprivileged, read-only containers, internal networks, one
+loopback port, generated secrets, security headers from Nginx), reviewed in
+[docs/architecture.md §15.6](docs/architecture.md#156-security-review).
 
 **Registering.** Anyone can create a student account; no token is needed. Registering doesn't log
 the user in: the client logs in next, with the same email and password.
@@ -1945,8 +2137,8 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 
 ```text
 .
-├── .github/workflows/           CI: backend-ci.yml (build and every test on GitHub Actions)
-├── backend/                     Spring Boot application (Maven)
+├── .github/workflows/           CI: backend-ci.yml, frontend-ci.yml, containers-ci.yml
+├── backend/                     Spring Boot application (Maven); Dockerfile for its image
 │   └── src/
 │       ├── main/java/com/studyroom/
 │       │   ├── auth/            login and student registration, password rules
@@ -1972,10 +2164,13 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 │   └── superuser.env.example    template for the git-ignored superuser password file (container only)
 ├── frontend/                    the web app: students (Step 18) and administrators (Step 19); React, TypeScript, Vite
 │   ├── src/                     api/ (client, errors, queries), auth/, time/, components/, features/, pages/ (admin/ for the admin area); tests next to the code
-│   └── e2e/                     Playwright tests against the running backend: the student smoke tests and the admin flows
+│   ├── e2e/                     Playwright tests against the running backend or a deployment: the student smoke tests, the admin flows, the deployment's headers and fallbacks
+│   ├── nginx/                   the reverse proxy's configuration and security headers, for the image
+│   └── Dockerfile               the web app's image: built with Node, served by Nginx
 ├── benchmarks/                  k6 load tests, their runner, recorded results (Step 14)
 ├── docs/                        architecture, decision records, performance analysis, screenshots of the web app
-├── docker-compose.yml           local PostgreSQL 18, and Redis 8 for the optional cache
+├── deploy/                      the full-stack deployment: compose.yaml, .env.example, init-env.sh/.ps1, smoke-test.sh
+├── docker-compose.yml           local PostgreSQL 18, and Redis 8 for the optional cache (development)
 └── .env.example                 template for the git-ignored .env
 ```
 
@@ -2030,6 +2225,11 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
     reason, routing by the role the server reports (a demotion takes effect at the first 403), and the
     admin area loaded on demand; component tests and browser tests against the real backend, see
     [Administration](#administration-step-19)
+  - [x] Step 20: reproducible full-stack deployment with Docker (multi-stage images, unprivileged and
+    pinned; Nginx as the one origin, with security headers, the history fallback and problem details for its
+    own failures; Compose with health checks, internal networks, one loopback port and a persistent volume;
+    generated secrets), and CI for the frontend and the containers; verified on disposable deployments,
+    restarts and failures included, see [Full-stack deployment with Docker](#full-stack-deployment-with-docker)
 
 Performance figures are published only once measured, with their script, environment and raw
 output: the booking engine's are in [`benchmarks/`](benchmarks/README.md) (Step 14), the cache's in

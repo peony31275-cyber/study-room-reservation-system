@@ -45,6 +45,9 @@ playwright/.cache/
 !.env.example
 # The PostgreSQL superuser's password (template: infra/postgres/superuser.env.example)
 infra/postgres/superuser.env
+# The deployment's settings and secrets, deploy/.env, are covered by .env above.
+# Database backups (README, "Everyday deployment commands"): accounts and reservations, never committed
+*.dump
 
 # ---- Benchmarks: each run's working files (application logs, the fixture, k6's own output) ----
 benchmarks/results/*/work/

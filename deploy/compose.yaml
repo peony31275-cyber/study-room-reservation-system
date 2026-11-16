@@ -1,0 +1,188 @@
+# The whole Study Room Reservation System in containers (Phase 4, Step 20): the web app behind Nginx, which
+# also forwards /api to the Spring Boot backend; PostgreSQL; and, optionally, the Redis cache. The browser
+# needs one address, http://127.0.0.1:8088 by default, and nothing else is published.
+#
+# Separate from the development setup (../docker-compose.yml): its own project name, so its own containers,
+# networks and database volume (studyroom-deploy_postgres-data). The development database is never touched,
+# and both setups can run at the same time.
+#
+# From the repository root, with Docker alone (no Java, Node or PostgreSQL on the machine):
+#   ./deploy/init-env.sh            (in Windows PowerShell: .\deploy\init-env.ps1)
+#   docker compose -f deploy/compose.yaml up -d --build --wait
+# then open http://127.0.0.1:8088. Settings and secrets come from deploy/.env (git-ignored; template:
+# deploy/.env.example). README.md, "Full-stack deployment with Docker", has the rest: the first
+# administrator, the cache, stopping, backups, troubleshooting.
+
+name: studyroom-deploy   # fixed, so resource names don't depend on the folder name
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"   # rotated, so a long-running deployment can't fill the disk with logs
+    max-file: "3"
+
+services:
+  # Nginx: the web app's static files, and the reverse proxy to the API (frontend/nginx/default.conf).
+  frontend:
+    build:
+      context: ../frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      # The only published port, on the loopback interface unless STUDYROOM_HTTP_ADDRESS says otherwise:
+      # reachable from this machine, not from the network.
+      - "${STUDYROOM_HTTP_ADDRESS:-127.0.0.1}:${STUDYROOM_HTTP_PORT:-8088}:8080"
+    networks:
+      - edge
+      - app
+    # Nothing in the container is writable except /tmp (Nginx's pid file and temporary files).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 15s   # SIGQUIT: Nginx finishes the requests in progress, then exits
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    logging: *logging
+
+  # The Spring Boot API (backend/Dockerfile), with the default profile: no Swagger UI, no API docs, no demo
+  # data. Flyway migrates the database at startup, as the application role.
+  backend:
+    build:
+      context: ../backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      # Only when the cache profile is on; otherwise there's no Redis service to wait for.
+      redis:
+        condition: service_healthy
+        required: false
+    environment:
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://db:5432/${POSTGRES_DB:-studyroom}?ApplicationName=study-room-reservation"
+      SPRING_DATASOURCE_USERNAME: ${STUDYROOM_DB_USERNAME:-studyroom_app}
+      SPRING_DATASOURCE_PASSWORD: ${STUDYROOM_DB_PASSWORD:?STUDYROOM_DB_PASSWORD must be set in deploy/.env (see deploy/.env.example)}
+      # The key that signs access tokens; the backend refuses to start without a valid one.
+      STUDYROOM_JWT_SECRET: ${STUDYROOM_JWT_SECRET:?STUDYROOM_JWT_SECRET must be set in deploy/.env (see deploy/.env.example)}
+      # The availability cache: true only together with the cache profile (Redis). Off, the backend
+      # answers from PostgreSQL alone and never connects to Redis.
+      STUDYROOM_CACHE_ENABLED: ${STUDYROOM_CACHE_ENABLED:-false}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_PASSWORD: ${STUDYROOM_REDIS_PASSWORD:-}
+    networks:
+      - app
+      - data
+    read_only: true
+    tmpfs:
+      - /tmp   # Tomcat's work directory and the JVM's performance data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g   # the JVM sizes its heap from this (75 %, see backend/Dockerfile)
+    # SIGTERM starts Spring Boot's graceful shutdown: requests in progress finish (up to 30 s), the
+    # lifecycle job completes its run (up to 10 s). Docker waits this long before it kills the process.
+    stop_grace_period: 45s
+    healthcheck:
+      # Readiness: the application has started and accepts requests. Checked from inside the container;
+      # the actuator is never published, and Nginx forwards /api only.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/actuator/health/readiness"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 2s
+    logging: *logging
+
+  # PostgreSQL, with the same image, settings and application role as the development database, but its
+  # own volume. Not published: only the backend reaches it, on the internal data network.
+  db:
+    image: postgres:18.6-alpine3.24@sha256:9ba53c7d41ea093baf5c1ba635ba5434c4f979880527d49bb7d9237d3193085b
+    restart: unless-stopped
+    environment:
+      # The bootstrap superuser and the database, created when the volume is first initialized. Only this
+      # container gets the superuser's password; the backend connects as the application role.
+      POSTGRES_DB: ${POSTGRES_DB:-studyroom}
+      POSTGRES_USER: ${POSTGRES_USER:-studyroom}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in deploy/.env (see deploy/.env.example)}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8 --locale-provider=builtin --builtin-locale=C.UTF-8"
+      # The non-superuser role the backend connects as, created by infra/postgres/initdb/10-create-app-role.sql.
+      STUDYROOM_DB_USERNAME: ${STUDYROOM_DB_USERNAME:-studyroom_app}
+      STUDYROOM_DB_PASSWORD: ${STUDYROOM_DB_PASSWORD:?STUDYROOM_DB_PASSWORD must be set in deploy/.env (see deploy/.env.example)}
+    volumes:
+      - postgres-data:/var/lib/postgresql   # PostgreSQL 18+ keeps PGDATA below this path
+      - ../infra/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    networks:
+      - data
+    shm_size: 256mb
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    healthcheck:
+      # Over TCP: during the first initialization the image runs a temporary server on the Unix socket
+      # only, so this turns healthy once the real server accepts connections.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+      start_interval: 1s
+    logging: *logging
+
+  # The optional availability cache, started with the cache profile only (COMPOSE_PROFILES=cache in
+  # deploy/.env, with STUDYROOM_CACHE_ENABLED=true). Configured like the development one: a password,
+  # nothing on disk, bounded memory. Not published.
+  redis:
+    profiles: ["cache"]
+    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${STUDYROOM_REDIS_PASSWORD:-}
+    entrypoint:
+      - sh
+      - -c
+      # No password, no Redis. The password reaches redis-server as a line of configuration on its
+      # standard input, never on a command line; exec keeps redis-server the container's main process, so
+      # it shuts down cleanly (see ../docker-compose.yml for the details).
+      - |
+        [ -n "$$REDIS_PASSWORD" ] || { echo "redis: STUDYROOM_REDIS_PASSWORD must be set in deploy/.env for the cache profile" >&2; exit 1; }
+        exec docker-entrypoint.sh "$$@" <<EOF
+        requirepass "$$REDIS_PASSWORD"
+        EOF
+      - redis-entrypoint
+    command: ["redis-server", "-", "--save", "", "--appendonly", "no",
+              "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    networks:
+      - data
+    tmpfs:
+      - /data
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli -h 127.0.0.1 ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s
+    logging: *logging
+
+networks:
+  # The published port's network: the frontend alone is on it.
+  edge: {}
+  # Nginx to the backend. Internal: no traffic to or from outside Docker.
+  app:
+    internal: true
+  # The backend to PostgreSQL and Redis. Internal too, and the frontend isn't on it.
+  data:
+    internal: true
+
+volumes:
+  # PostgreSQL's data. It survives restarts, `docker compose down` and new images; only an explicit
+  # `docker compose down -v` or `docker volume rm` would delete it.
+  postgres-data:

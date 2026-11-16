@@ -1,0 +1,72 @@
+# Continuous integration for the React web app in frontend/.
+#
+# The checks a developer runs before a commit (frontend/README.md): a clean install from the lockfile, the
+# TypeScript type check, ESLint, Prettier, the Vitest suite (unit and component tests against a fake API in
+# the test process, so no backend and no database) and the production build.
+#
+# The browser tests (Playwright) don't run here: they need the whole stack with accounts and data, so they run
+# against a local deployment (README.md, "Full-stack deployment with Docker"). No repository secrets are used.
+
+name: Frontend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
+# One run at a time per pull request or branch; a newer push to a pull request cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Type check, lint, format, unit tests, build (Node.js from frontend/.nvmrc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      # Actions are pinned to full commit SHAs, which can't be moved the way tags can. The comment names the
+      # release; update both together.
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # the job never pushes, so the token isn't left in .git/config
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # The project's Node.js major version, as development and the Docker build use it.
+          node-version-file: frontend/.nvmrc
+          # Caches npm's download cache (never node_modules), keyed on the lockfile.
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install the dependencies from the lockfile
+        # No dependency's install script runs (the project needs none), so less code from the registry
+        # executes on the runner.
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check the formatting
+        run: npm run format:check
+
+      - name: Unit and component tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build

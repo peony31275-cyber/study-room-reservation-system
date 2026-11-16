@@ -39,8 +39,11 @@ an administrator. There's no admin page for a single reservation: no admin endpo
 
 ## Running it
 
-You need Node.js 20.19 or later (developed with Node 24) and the backend running on port 8080: see
-[Starting the backend](../README.md#starting-the-backend). Redis isn't needed.
+You need Node.js 20.19 or later (developed with Node 24, the version in [`.nvmrc`](.nvmrc) that CI and the
+Docker build use) and the backend running on port 8080: see
+[Starting the backend](../README.md#starting-the-backend). Redis isn't needed. To run the whole system
+without Node or Java on the machine, use the [Docker deployment](../README.md#full-stack-deployment-with-docker)
+instead.
 
 ```powershell
 cd frontend
@@ -111,7 +114,8 @@ e2e/              Playwright's browser tests against the real backend
 - **Same origin, no CORS.** The browser loads the app and calls `/api/v1/...` on the same origin. In
   development, Vite's proxy forwards `/api` to Spring Boot, so the backend needs no CORS rule and the
   token goes to no other origin. A production deployment must keep that shape: a reverse proxy serving
-  the built files and forwarding `/api` to the backend.
+  the built files and forwarding `/api` to the backend. The Docker image does, with Nginx
+  ([Production build](#production-build)).
 - **Server state in TanStack Query**, with hierarchical keys. After a booking, cancellation or check-in,
   the changed reservation replaces its cached copy, and the reservation lists and that room's
   availability are fetched again. A 409 or 404 from a change refetches the reservation and the lists,
@@ -278,6 +282,10 @@ It's a chunk of its own, downloaded only when an administrator opens it.
     pages fit a phone-sized screen.
   - Optionally, a temporary administrator is demoted in the database while signed in, and leaves the
     admin area at the next refusal.
+  - Against a [Docker deployment](../README.md#full-stack-deployment-with-docker) only
+    (`e2e/deployment.spec.ts`): a deep link survives a reload, with Nginx's security headers and no
+    Content-Security-Policy violation in the browser; API errors are problem details, never the app's
+    page; the build files are cached for a year, and a missing one is a 404.
 
   ```powershell
   # The backend runs on :8080 with a development database. Accounts of it:
@@ -297,13 +305,61 @@ It's a chunk of its own, downloaded only when an administrator opens it.
     may be demoted, and a shell command that demotes it in the database, for the demotion test.
   - `E2E_SCREENSHOT_DIR`: saves screenshots of the main pages.
   - `E2E_BROWSER_CHANNEL`: `chrome`, or `chromium` after `npx playwright install chromium`.
+  - `E2E_BASE_URL`: another server instead of the dev server, which then isn't started. With
+    `E2E_DEPLOYED=1` as well, `e2e/deployment.spec.ts` runs too. For a Docker deployment:
+
+    ```powershell
+    $env:E2E_BASE_URL = 'http://127.0.0.1:8088'
+    $env:E2E_DEPLOYED = '1'
+    npm run e2e      # with E2E_EMAIL, E2E_PASSWORD and the other accounts as above
+    ```
+
+    A new deployment has no rooms or accounts: register the accounts, promote the administrators in its
+    database (see the main README), and create one active room of type Quiet study with seats. Run them
+    against a throwaway deployment: they create rooms and reservations that the API can't delete.
+- **Continuous integration** ([`frontend-ci.yml`](../.github/workflows/frontend-ci.yml)): on every push
+  and pull request, a clean `npm ci` (no install scripts), then `typecheck`, `lint`, `format:check`,
+  `test` and `build`, with the Node.js version from `.nvmrc`. The browser tests need the whole stack and
+  real accounts, so they don't run there.
 
 ## Production build
 
 `npm run build` writes static files to `dist/`: about 160 kB of JavaScript (gzipped) for everyone, and
-the admin area's 22 kB in a chunk of its own, loaded when an administrator opens it. Serve them from the
-same origin as the API, with `/api` forwarded to Spring Boot and every other path answered with
-`index.html` (the app's routes). Nothing is deployed anywhere yet: there's no public demo.
+the admin area's 22 kB in a chunk of its own, loaded when an administrator opens it. They must be served
+from the same origin as the API, with `/api` forwarded to Spring Boot and every other path answered with
+`index.html` (the app's routes).
+
+The [Dockerfile](Dockerfile) does exactly that, in two stages:
+
+1. **Build**, in `node:24` (Alpine, pinned by digest): `npm ci --ignore-scripts` from the lockfile, then
+   `npm run build`. No `.env` file is copied ([`.dockerignore`](.dockerignore) lets in only what the build
+   reads), so the bundle gets the defaults of `src/config.ts`: the API at `/api/v1` on the page's own origin,
+   and the backend's default booking rules. It holds no secret and no internal address.
+2. **Serve**, in `nginxinc/nginx-unprivileged` 1.30 (Alpine, slim, pinned by digest), as an unprivileged
+   user on port 8080: only `dist/` and [`nginx/`](nginx/), no Node, no `node_modules`, no sources. About
+   8 MB compressed.
+
+[`nginx/default.conf`](nginx/default.conf) serves the files and forwards `/api` to the backend container:
+
+- **History fallback:** any path that isn't a file gets `index.html`, so deep links and reloads work. But
+  never under `/api` (the backend answers there, with its own 401, 404 or problem details) and never
+  under `/assets/` (a missing chunk is a 404, so a page from an older deployment fails clearly instead of
+  receiving HTML).
+- **Caching:** `/assets/` files carry a content hash in their names, so they're cached for a year
+  (`immutable`); `index.html` is revalidated on every load (`no-cache`), so a new deployment is picked up
+  at the next page load; API responses keep the backend's `no-store`.
+- **Security headers** on every response ([`nginx/security-headers.conf`](nginx/security-headers.conf)):
+  a Content-Security-Policy that allows scripts, styles, images, fonts and requests from this origin only,
+  with no inline code (the production build needs none), `frame-ancestors 'none'`, `X-Frame-Options`,
+  `X-Content-Type-Options`, `Referrer-Policy: no-referrer`, a `Permissions-Policy`, and same-origin
+  opener and resource policies. No HSTS: the deployment speaks plain HTTP on the loopback interface.
+- **The API, unchanged:** methods, bodies, the `Authorization` header and the backend's answers pass
+  through as they are. When Nginx itself fails (the backend stopped, too slow, a body over 256 kB), the
+  answer is a problem document too: `502 BACKEND_UNAVAILABLE`, `504 BACKEND_TIMEOUT` or
+  `413 REQUEST_TOO_LARGE`, which the app explains like any server error.
+
+`npm run preview` still serves `dist/` with the Vite proxy for a quick look, but without these headers
+and fallbacks. There's no public deployment: see the main README for what one would need.
 
 ## Limitations
 
@@ -316,3 +372,9 @@ same origin as the API, with `/api` forwarded to Spring Boot and every other pat
 - The admin area has no page for a single reservation (no admin endpoint returns one); rows of the
   reservation list expand to everything the list returns.
 - The admin overview's counts are separate requests, each exact when read, but not one snapshot.
+- **The bundle's booking rules are fixed when the image is built.** The Docker image uses the defaults,
+  equal to the backend's; a deployment that changes the backend's rules needs a frontend built with the
+  same `VITE_*` values.
+- The component tests have Vitest's 5-second limit per test. On a machine already busy, with as many
+  workers as CPU threads (beside the whole stack in a small VM, say), some can exceed it; with the stack
+  stopped, or on 2 CPUs as on a CI runner, all of them pass.

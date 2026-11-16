@@ -1,0 +1,9 @@
+# What `docker build` may send to the builder: an allowlist, so that build output (target/), IDE files,
+# logs or a stray .env can never end up in an image. Only what backend/Dockerfile copies is let in.
+*
+!.mvn/
+!mvnw
+!pom.xml
+!src/main/
+# The wrapper runs script-only; a wrapper jar is never used (and never committed).
+.mvn/wrapper/maven-wrapper.jar

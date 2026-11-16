@@ -27,8 +27,11 @@ in Docker Compose (§5), completing Phase 3. Phase 4 has begun: Step 18 added th
 React and TypeScript client of the API on the API's own origin, which keeps its token in memory and
 works in the library's time zone; the backend didn't change for it (§14). Step 19 added the
 administrators' area to the same app: room, seat and reservation management through the admin API,
-optimistic locking shown in the forms, and routing by the role the server reports (§14.9). Anything
-described here as planned doesn't exist yet.
+optimistic locking shown in the forms, and routing by the role the server reports (§14.9). Step 20
+packaged the whole system for a reproducible, production-like deployment with Docker: multi-stage images
+for the backend and the web app, Nginx as the one origin in front of both, PostgreSQL and the optional Redis
+on internal networks, and CI for the frontend and the containers (§15). Anything described here as planned
+doesn't exist yet.
 
 ## Contents
 
@@ -46,9 +49,10 @@ described here as planned doesn't exist yet.
 12. [Time handling](#12-time-handling)
 13. [Testing strategy](#13-testing-strategy)
 14. [Frontend](#14-frontend)
-15. [Repository layout](#15-repository-layout)
-16. [Roadmap](#16-roadmap)
-17. [Risks and trade-offs](#17-risks-and-trade-offs)
+15. [Deployment](#15-deployment)
+16. [Repository layout](#16-repository-layout)
+17. [Roadmap](#17-roadmap)
+18. [Risks and trade-offs](#18-risks-and-trade-offs)
 
 ## 1. Goals and scope
 
@@ -672,7 +676,7 @@ Reservation * ── 0..1 User   cancelledBy: @ManyToOne(LAZY), cancelled_by
 | `existsNotEndedOnSeat(seatId, now)`, `existsNotEndedInRoom(roomId, now)` (Step 13) | Whether an active reservation that hasn't ended blocks a deactivation | The index of `reservation_seat_no_overlap`; for a room, once per seat of the room |
 | `findOccupiedSeatIdsOfRoom(roomId, from, to)` (Step 13) | The ids of the room's seats with an active reservation overlapping `[from, to)`: availability | The same, once per seat of the room |
 | `findOwnedById(id, userId)`, `findWithSeatAndRoomById(id)` (Step 13) | One reservation with its seat and room, scoped to its owner or not | `reservation_pkey` |
-| `findAll(specification, page)` (Step 13) | Filtered, sorted, paged lists, with seats and rooms fetched (`ReservationSpecifications`) | Filtered, sorted and paged in SQL; the plans aren't checked (an administrators' list without a user or seat filter reads the table, §17) |
+| `findAll(specification, page)` (Step 13) | Filtered, sorted, paged lists, with seats and rooms fetched (`ReservationSpecifications`) | Filtered, sorted and paged in SQL; the plans aren't checked (an administrators' list without a user or seat filter reads the table, §18) |
 
 - **No query decides a conflict.** A query sees committed rows only, so between a query and an
   insert another transaction can commit (§7.1). The overlap queries exist to show and explain
@@ -1162,7 +1166,7 @@ exactly; a fixed offset of -08:00 would read its end as 02:00, one of -07:00 its
 night they go back, a reservation from the second 01:00 (-08:00) starts at local 01:00, so an opening at
 01:30 leaves it out, which a comparison of instants (01:30 at -07:00 is earlier) would miss.
 `OpeningHoursChangeIT` covers both nights, found from the zone's rules. The JVM and PostgreSQL apply
-the zone from their own time-zone databases, which must agree (§17).
+the zone from their own time-zone databases, which must agree (§18).
 
 ### 7.11 Resource limits: the connection pool, lock waits, and 409 versus 503 (Step 14)
 
@@ -2120,7 +2124,7 @@ valid token reads the account from PostgreSQL before any rule is checked.
     goes back to the pool before the controller runs.
   - Anonymous requests and invalid tokens never reach the database, so a forged token costs a
     signature check and nothing more.
-  - There's deliberately no cache: any cache would bring back the staleness this removes (§17).
+  - There's deliberately no cache: any cache would bring back the staleness this removes (§18).
 - **Consistency.** The lookup commits before the controller starts its own transaction. A change
   committed in between, a window of milliseconds, applies from the next request, with one exception
   where it matters most: a booking reads the account again under its row lock (Step 13, §7.3), so it
@@ -2153,10 +2157,12 @@ valid token reads the account from PostgreSQL before any rule is checked.
   - If a cookie ever carries a credential (a refresh token in Phase 4, say), CSRF protection must
     return for those endpoints.
 - **Spring Security's default headers are kept:** `X-Content-Type-Options: nosniff`,
-  `X-Frame-Options: DENY`, `Cache-Control: no-cache, no-store`, and HSTS over HTTPS.
+  `X-Frame-Options: DENY`, `Cache-Control: no-cache, no-store`, and HSTS over HTTPS. In the Docker
+  deployment, Nginx sends the first two itself on every response (the backend's copies hidden, so each
+  appears once), with a Content-Security-Policy and the other headers of §15.3.
 - **CORS isn't configured,** so browsers refuse cross-origin calls, and the frontend needs none: it
-  calls the API on its own origin, through Vite's proxy in development and a reverse proxy in a
-  deployment (§14.1). A CORS rule would only be needed for an app served from another origin, and
+  calls the API on its own origin, through Vite's proxy in development and Nginx in the Docker
+  deployment (§14.1, §15.3). A CORS rule would only be needed for an app served from another origin, and
   then for exactly that origin.
 
 ### 10.8 Security errors
@@ -2725,7 +2731,7 @@ leading column of `seat_room_label_unique`, and the list's predicates run on the
 
 **Audit trail.** Every change is logged at INFO with the administrator's account id and the version
 transition, such as `Admin 1 updated room 11 (version 1 -> 2)`, or "nothing to change". The log is
-the only record of who changed what (§17).
+the only record of who changed what (§18).
 
 **OpenAPI.** Both controllers declare 401 and 403 for every operation, and each operation its 400,
 404 and 409 as `application/problem+json`. `CurrentUser` arguments are left out of the document
@@ -3019,6 +3025,9 @@ showed that the wrapper needs `unzip` on Linux: without it, it downloads Maven's
 SHA-256 isn't the configured one, and stops. GitHub's runner image has `unzip`; the README's
 troubleshooting table covers other machines.
 
+Step 20 added two workflows on the same rules: `frontend-ci.yml` (the web app's checks and tests) and
+`containers-ci.yml` (both images built, the stack started and smoke-tested), described in §15.7.
+
 ## 14. Frontend
 
 Step 18 added the student-facing web app in `frontend/`: React 19 and TypeScript (strict) on Vite.
@@ -3041,7 +3050,8 @@ changed the backend.
 - So the backend needs no CORS rule (§10.7), and the bearer token is only ever sent to the origin that
   served the app. Requests carry no cookies (`credentials: 'omit'`) and bypass the HTTP cache.
 - A deployment must keep this shape: a reverse proxy serving the built files, forwarding `/api` to the
-  backend, and answering every other path with `index.html`. Nothing is deployed yet.
+  backend, and answering every other path with `index.html`. The Docker deployment does, with Nginx
+  (§15.3).
 
 ### 14.2 Structure
 
@@ -3095,7 +3105,7 @@ changed the backend.
 - **Alternatives considered.** Web storage survives reloads but exposes the token to any injected
   script. A refresh token in an `HttpOnly`, `SameSite=Strict` cookie scoped to a refresh endpoint would
   restore sessions safely, but it's a backend change with CSRF protection for that endpoint, left for
-  later in Phase 4 (§17).
+  later in Phase 4 (§18).
 
 ### 14.4 Errors
 
@@ -3138,7 +3148,7 @@ changed the backend.
   the old status (a bug the component tests found during Step 18).
 - **The rules are mirrored, not fetched.** No endpoint publishes them, so the app is configured with the
   same values (`VITE_LIBRARY_TIME_ZONE`, `VITE_BOOKING_*`, `VITE_CHECK_IN_*`, defaults equal to
-  `studyroom.booking.*`), validated when it starts. They guide only; the server's checks decide (§17).
+  `studyroom.booking.*`), validated when it starts. They guide only; the server's checks decide (§18).
 
 ### 14.6 Time
 
@@ -3153,7 +3163,7 @@ changed the backend.
   (`+` as `%2B`); responses (UTC) are converted back to library time.
 - The browser's time-zone data decides library time in the app, the JVM's on the server. Both follow
   the IANA database; since every request names its instants, a disagreement around a rule change could
-  only make the server refuse a time, never book a wrong one (§17).
+  only make the server refuse a time, never book a wrong one (§18).
 
 ### 14.7 Accessibility and design
 
@@ -3275,7 +3285,7 @@ There's no page for a single reservation: no admin endpoint returns one, and the
     rooms the page says it can't total them, rather than total a part.
   - Reservation counts are one-row searches by status and time window.
 
-  Each count is read when the page shows it, so together they aren't one transactional snapshot (§17).
+  Each count is read when the page shows it, so together they aren't one transactional snapshot (§18).
   A number that can't be read says "Unavailable".
 - **Notifications.** A success is announced in a polite live region, at most two at once, and fades after
   five seconds. A notification never takes a click from the page under it; only its close button is
@@ -3290,17 +3300,268 @@ There's no page for a single reservation: no admin endpoint returns one, and the
 - Availability isn't pushed: the seat map is a snapshot until the time changes or the page reloads it.
 - English only; times only in the library's zone.
 - The admin area has no page for a single reservation, since no admin endpoint returns one, and its
-  overview's counts aren't one snapshot (§14.9, §17).
-- The frontend's checks aren't in CI yet (Phase 4's CI/CD step); they run with npm.
+  overview's counts aren't one snapshot (§14.9, §18).
+- The browser tests don't run in CI: they need the whole stack and real accounts (§15.7). The
+  other checks do (`frontend-ci.yml`).
 
-## 15. Repository layout
+## 15. Deployment
+
+Step 20 packaged the system for a reproducible, production-like deployment on one machine: two images
+built from the repository, and one Compose file that runs them with PostgreSQL and, optionally, Redis
+(`deploy/compose.yaml`; the commands are in the README, "Full-stack deployment with Docker"). Nothing in
+the application changed for it: no endpoint, no booking rule, no security rule. Everything here is
+configuration, verified against running containers. It's deliberately **local**: plain HTTP on the
+loopback interface. §15.8 lists what an Internet deployment would add.
+
+### 15.1 Shape
+
+```text
+  host 127.0.0.1:8088
+        │
+  ┌─────┴──────────────── edge ───────┐
+  │ frontend    Nginx 1.30, UID 101   │  /assets/  the build, cached for a year
+  │             read-only root fs     │  /api      proxied, unchanged
+  └─────┬──────────────── app (internal) ───────────┐   anything else: index.html
+        │                                           │
+        │ backend      Spring Boot, JRE 21, UID 10001, read-only root fs, 1 GB
+        │                                           │
+  ┌─────┴──────────────── data (internal) ──────────┴──┐
+  │ db       PostgreSQL 18.6, volume postgres-data      │
+  │ redis    Redis 8.10, profile "cache", no disk       │
+  └─────────────────────────────────────────────────────┘
+```
+
+- **One origin.** As in development (§14.1), the browser calls `/api/v1` on the page's own origin: Nginx
+  plays the role Vite's proxy plays in development. No CORS rule exists anywhere, and the token is never
+  sent elsewhere.
+- **One published port.** Only Nginx publishes a port, and only on `127.0.0.1`. The backend, PostgreSQL
+  and Redis publish none.
+- **Internal networks.** `app` joins Nginx and the backend; `data` joins the backend, PostgreSQL and Redis.
+  Both are `internal`: no route out of Docker (checked: `Network unreachable` from the backend and the
+  database), and Nginx isn't on `data`, so it can't even resolve the database's name.
+- **Separate from development.** The Compose project is `studyroom-deploy`, so its containers, networks
+  and volume (`studyroom-deploy_postgres-data`) never collide with the development project's
+  (`studyroom`, §5), and both can run at once. It uses the same PostgreSQL image and settings and the same
+  init script for the application role.
+
+### 15.2 Images
+
+| | Backend | Frontend |
+|---|---|---|
+| Build stage | `eclipse-temurin:21.0.13_9-jdk-alpine-3.24`: the Maven Wrapper (Maven 3.10 checked against its SHA-256; Alpine's BusyBox provides the `unzip` it needs), `package` with `-Dmaven.test.skip=true`, then `java -Djarmode=tools extract --layers` | `node:24.22.3-alpine3.24`: `npm ci --ignore-scripts` from `package-lock.json`, then `npm run build` (`tsc -b` and Vite) |
+| Runtime stage | `eclipse-temurin:21.0.13_9-jre-alpine-3.24`: four layers (dependencies, loader, snapshot dependencies, application), run as `java -jar /app/application.jar` | `nginxinc/nginx-unprivileged:1.30.6-alpine3.24-slim`: `dist/` and the two configuration files |
+| User | `studyroom` (10001:10001), no shell, no home; the application's files are root's, so read-only for it | `nginx` (101), the base image's |
+| Entry point | The JVM itself, in exec form: `-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError` | The base image's: `nginx -g 'daemon off;'`, stop signal `SIGQUIT` |
+| Size | 144 MB compressed; `/app` holds 75 MB (the application jar and 125 dependency jars) | 8.4 MB compressed |
+
+- **Pinned.** Every base image is named by version *and* digest (a multi-platform index), so a rebuild
+  uses the same bytes until the line changes; the comment above each says how to look up a new digest.
+  The development Compose file still names its images by tag only.
+- **Allowlisted build contexts.** Both `.dockerignore` files exclude everything and then admit what the
+  build reads, so `target/`, `node_modules/`, IDE files or a `.env` can never reach a build.
+- **Caches outside the images.** Maven's repository and npm's cache are BuildKit cache mounts: a second
+  build reuses them, no image contains them.
+- **No tests in the image builds.** The backend's integration tests need Docker (Testcontainers), which a
+  build stage hasn't, and CI runs every test anyway (§13.1, §15.7). The frontend's build stage does
+  type-check everything (`tsc -b`).
+- **No secret, ever.** Neither Dockerfile has an `ARG` or `ENV` with a credential. Checked on the built
+  images: no secret value in their configuration or `docker history`, and none in any file Nginx serves.
+
+### 15.3 The reverse proxy
+
+`frontend/nginx/default.conf`, included in the base image's `http` block:
+
+| Location | Behaviour |
+|---|---|
+| `~ ^/api(/\|$)` | Proxied to the backend, whatever the path, so an unknown API path gets the backend's own 401 or 404 problem, never `index.html`. HTTP/1.1 with keep-alive connections; method, body and `Authorization` unchanged; `Host` as the browser sent it, port included, since the backend builds `Location` headers from it (checked: `http://127.0.0.1:8088/api/v1/reservations/{id}`). `X-Forwarded-For` is set to the client's address, replacing any the client sent; `X-Forwarded-Host`, `-Port`, `-Prefix` and `Forwarded` from clients are dropped. No compression (BREACH). Timeouts: connect 3 s, send and read 30 s. |
+| `/assets/` | Vite's hashed files: `Cache-Control: public, max-age=31536000, immutable`; a missing file is a 404, not the app |
+| `/` | A file that exists, or else `index.html`: deep links and reloads work. `Cache-Control: no-cache` |
+
+- **Security headers** on every response, the API's included (`security-headers.conf`, included in every
+  location, since a location with its own `add_header` inherits none): `Content-Security-Policy:
+  default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src
+  'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, which the
+  production build satisfies (its `index.html` loads one script and one stylesheet; no inline code, no
+  `data:` URI; the browser tests watch the console for violations), `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, a `Permissions-Policy` denying
+  camera, microphone, location, payment and USB, and same-origin `Cross-Origin-Opener-Policy` and
+  `-Resource-Policy`. The backend's own copies of the first two are hidden, so each header appears once.
+  `server_tokens off`. No HSTS over plain HTTP.
+- **Caching of the API:** responses keep the backend's `Cache-Control` (Spring Security's
+  `no-cache, no-store, max-age=0, must-revalidate`, and `no-store` on the token response); a response
+  without one gets `no-store`. Nginx caches nothing itself.
+- **Nginx's own failures are problem documents** (`application/problem+json`, the backend's shape:
+  `type`, `title`, `status`, `detail`, `code`), never an HTML error page for an API request:
+
+  | Status and code | When |
+  |---|---|
+  | `413 REQUEST_TOO_LARGE` | A body over 256 kB (the largest legitimate one, 200 new seats, is about 20 kB) |
+  | `502 BACKEND_UNAVAILABLE` | No connection to the backend: it's stopped, starting or restarting. The request never reached it. |
+  | `504 BACKEND_TIMEOUT` | Connected, but no answer within 30 s. Whether the request took effect is unknown, and the answer says so. |
+
+  The verification found one case the first version got wrong: right after the backend stops, Nginx still
+  holds its old address until the next DNS lookup, and connecting to an address nobody answers on *times
+  out*, which Nginx reports as a 504. That 504 would have said "may or may not have taken effect" about a
+  request that never left Nginx. The timeout handler now checks `$upstream_connect_time`: no connection
+  means 502, as above. The connect timeout went from 5 to 3 s, and the DNS answer's lifetime from 10 to
+  5 s, so that window is short (two requests in it waited 3 s each, then 502s came at once).
+- **The backend's address is looked up while Nginx runs** (`server backend:8080 resolve` with Docker's DNS
+  at `127.0.0.11`), so Nginx starts without the backend and finds a recreated backend container at its new
+  address. Checked by forcing a new address: the API answered through the same Nginx 0.2 s after the new
+  backend was healthy.
+- **Not reachable through it:** the actuator (health is checked inside the container), the API
+  documentation and Swagger UI (also disabled by the default profile). Those paths, and traversal attempts
+  such as `/api/v1/%2e%2e/%2e%2e/actuator/health`, get the app's page; `..;` reaches the backend, whose
+  firewall refuses it with a 400.
+
+### 15.4 Containers
+
+| | Health check | Starts after | Stop |
+|---|---|---|---|
+| `db` | `pg_isready` over TCP (the init phase's temporary server listens on the socket only) | | SIGINT, 30 s |
+| `redis` | `PING` with the password from its environment (profile `cache` only) | | 10 s (Compose's default) |
+| `backend` | `wget` of `/actuator/health/readiness` inside the container; `start_period` 120 s | `db` healthy, and `redis` healthy when it's enabled (`required: false`) | SIGTERM, 45 s: Spring Boot's graceful shutdown (requests in progress, up to 30 s per phase; the lifecycle job, up to 10 s) |
+| `frontend` | `wget` of `/` | `backend` healthy | SIGQUIT, 15 s |
+
+- **Restart policy** `unless-stopped`: a crash, an `OutOfMemoryError` (which ends the JVM) or a Docker
+  restart brings a container back.
+- **Hardening:** the backend and Nginx run with a read-only root file system (a `tmpfs` at `/tmp` for
+  Tomcat's work directory, the JVM's performance data and Nginx's temporary files), `cap_drop: [ALL]` and
+  `no-new-privileges` (checked: `CapEff` 0 and `NoNewPrivs` 1 for both main processes). PostgreSQL and
+  Redis get `no-new-privileges`; their entrypoints need root's capabilities to drop to their own users,
+  which they do.
+- **Resources:** the backend is capped at 1 GB, and the JVM sizes its heap from the cap. Redis is capped at
+  128 MB by its own configuration.
+- **Logs:** json-file, rotated at 10 MB, three files per container.
+
+### 15.5 Configuration and secrets
+
+`deploy/.env` (git-ignored, template `deploy/.env.example`) is the only input. `deploy/init-env.sh` and
+`deploy/init-env.ps1` create it with fresh values from the operating system's generator: 32 random bytes as
+64 hex digits for each password (hex because the Redis password travels in a line of configuration), and
+48 bytes in Base64 for the JWT key. They print no value, refuse to overwrite an existing file (a database
+keeps the passwords it was created with), write without a byte-order mark and with LF endings, and the
+shell version creates the file readable by its owner only.
+
+| Container | Receives |
+|---|---|
+| `db` | The superuser's password; the application role's name and password (for the init script) |
+| `backend` | The datasource URL, the application role's name and password, the JWT key, the cache switch, Redis's host and password |
+| `redis` | Its password |
+| `frontend` | Nothing |
+
+- Required values are checked by Compose before anything starts (`${VAR:?message}`). Redis's password can't
+  be required that way, since it's needed only with the cache profile; its entrypoint refuses to start
+  without one instead, as in development.
+- The values are environment variables, visible to anyone who may run `docker inspect`, which on this
+  machine is anyone who controls Docker. Compose's file-based secrets would keep them out of `inspect`,
+  at the cost of the files' ownership and permissions having to suit each container's non-root user on a
+  Linux host; for a public deployment, the platform's secret store is the answer (§15.8).
+- Development (`.env`, `infra/postgres/superuser.env`), tests (Testcontainers' throwaway credentials, the
+  test-only key in `backend/src/test/resources`) and deployment (`deploy/.env`) never share a file or a
+  value.
+
+### 15.6 Security review
+
+| Area | State, as verified on the running containers |
+|---|---|
+| Container users | Backend UID 10001, Nginx UID 101 (every process); PostgreSQL's server runs as `postgres`, Redis's as `redis` |
+| Privileges | Backend and Nginx: no capabilities, `no-new-privileges`, read-only root file system |
+| Exposed ports | `127.0.0.1:8088` only; the database, Redis and the backend publish none |
+| Networks | Internal networks for the backend and the data stores, with no egress; Nginx can't reach the database |
+| Secrets | Generated per deployment, git-ignored, absent from images, image history, bundle and logs |
+| JWT | HS256 with a 48-byte key from the generator; 60-minute tokens; the key never leaves the backend's environment |
+| Proxy headers | Forwarding headers from clients dropped or overwritten; the backend doesn't trust any (no `forward-headers-strategy`) |
+| API authorization | Unchanged and enforced by the backend behind the proxy: anonymous 401, a student 403 on every admin endpoint tried, a tampered token 401 `INVALID_ACCESS_TOKEN` |
+| CORS | None configured, none needed: one origin; other origins can't read API responses (`Cross-Origin-Resource-Policy: same-origin`) |
+| Caching | API responses `no-store`; only content-hashed files are cacheable |
+| Database credentials | The backend connects as `studyroom_app`: not a superuser, can't create roles or databases; it owns the schema |
+| Redis | Password required (`NOAUTH` without it), not published, no persistence |
+| Logging | No password, key or token in any container's log after the whole verification. Nginx's access log (the base image's `main` format) records each request line, query string included (an administrator's filters, say), the status, the referrer and the user agent; never the `Authorization` header |
+
+One finding predates this step and is left as it is: a request that Spring Security's firewall refuses
+(`;` or an encoded `/` in the path, for example) is answered by Spring Boot's default error JSON with status
+400, not a problem document. It reveals nothing (`timestamp`, `status`, `error`, `path`), and changing it
+means changing the backend.
+
+### 15.7 Verification and CI
+
+The deployment was verified in a disposable Compose project (`studyroom-s20-verify`, on another port, with
+its own generated settings and volume), from an empty volume, then removed: its containers and networks by
+`docker compose down` (never `-v`), its volume and images after their `com.docker.compose.project` label
+confirmed whose they were. The development containers, their volume and the demo data's fingerprint were
+compared before and after: unchanged.
+
+| Phase | What ran | Checks |
+|---|---|---|
+| Containers | health, users, capabilities, read-only file systems, ports, networks, egress | all passed |
+| The app | headers, deep links (9 paths), assets and gzip, the 404 for a missing chunk, methods, what isn't exposed, traversal attempts | all passed |
+| The API | problem details; registration, sign-in, `/users/me`; roles (401, 403); rooms, seats, optimistic locking (409); availability; booking, double booking (409), overlap (409), cancellation, history; `Location` headers; the 413 | all passed |
+| The database | Flyway V1–V3 with the development database's checksums; the application role; table ownership; the exclusion constraints; encoding and locale | all passed |
+| Redis | the cache profile; password, user, memory, no persistence; hits; invalidation at once on a booking and a cancellation | all passed |
+| Restarts | each service restarted; a new backend container at a new address; the backend stopped (502), frozen (504 after 30 s); PostgreSQL restarted (no recovery needed); Redis restarted (empty cache); the whole stack stopped and started, then taken down and brought up on the same volume | all passed; the data, the tokens, Flyway's history and the constraints survived each |
+| Browser | every Playwright spec in Edge against the containers: 9 tests (admin flows, a demotion, the student's booking, cancellation, history and check-in, phone width, deep-link reload, headers, no CSP violation) | 9 passed |
+
+Two workflows joined `backend-ci.yml`:
+
+| Workflow | Runs |
+|---|---|
+| `frontend-ci.yml` | `npm ci --ignore-scripts`, `typecheck`, `lint`, `format:check`, `test` (216 tests), `build`, with the Node.js version of `frontend/.nvmrc` (24); npm's download cache keyed on the lockfile |
+| `containers-ci.yml` | Generates throwaway settings with `init-env.sh`, validates the Compose file, builds both images, checks that they run as unprivileged users, starts the stack and waits for health, runs `deploy/smoke-test.sh --register`, then again with the cache profile on; the logs on failure |
+
+Both follow §13.1's rules: `ubuntu-24.04`, `contents: read`, no persisted credentials, actions pinned to
+commit SHAs (`actions/setup-node` v7.1.0 is new), no repository secrets, cancelled when superseded on a pull
+request. **Neither has run on GitHub**: the repository has no remote yet. actionlint 1.7.12 finds no
+problem in the three workflows, and shellcheck none in the deploy scripts. The frontend job's steps ran in a
+Linux container with Node 24.22.3, also limited to 2 CPUs like the smallest GitHub runner: 216 tests passed.
+With 16 workers in a VM already running the whole stack, 11 tests exceeded Vitest's 5-second limit; with the
+stack stopped, or with 2 workers, none did, so CI's runners are on the safe side. The container job's steps
+ran verbatim on a copy of the working tree without any ignored file (as a fresh clone has it): healthy in
+17 s from cached layers, and both smoke tests passed. Benchmarks don't run in CI.
+
+### 15.8 On the Internet
+
+Not done in this step, and needed before the system leaves the loopback interface:
+
+- **TLS** terminated in front of Nginx, with a certificate for a real domain; HTTP redirected to HTTPS; HSTS.
+  The backend would then trust the terminating proxy's forwarded headers (`server.forward-headers-strategy`)
+  for `https` in `Location` headers; Nginx's `X-Forwarded-Proto` would come from that proxy.
+- **Hosting** with only 443 open; the database private, or a managed PostgreSQL with backups.
+- **Secrets** from the platform's secret store, not a file on the server; rotation procedures; per-environment
+  credentials.
+- **Images** built by CI, scanned, pushed to a registry, and rebuilt when their base images get security
+  fixes.
+- **Operations:** monitoring and alerting on the health endpoints and logs, log retention, tested restores.
+- **Abuse:** rate limits on sign-in and registration (the application has none), perhaps a web application
+  firewall.
+
+### 15.9 Limitations
+
+- One container per service: recreating the backend means about 10 to 15 seconds of 502s (the app itself
+  keeps loading). No rolling or blue-green deployment.
+- Plain HTTP; the secrets are environment variables; backups are manual (`pg_dump`, in the README).
+- The first administrator is promoted in SQL: registration creates students only, and no endpoint promotes.
+- The bundle's booking rules are compiled in with the defaults; a deployment that changes the backend's
+  rules must build the frontend with the same `VITE_*` values (§14.5).
+- Nginx's resolver address (`127.0.0.11`) is Docker's: the configuration assumes Docker networking.
+- The base images' digests must be bumped by hand to get their security fixes.
+
+## 16. Repository layout
 
 ```text
 .
 ├── README.md
 ├── docker-compose.yml                  local PostgreSQL 18 (Step 2) and Redis 8, the optional cache (Step 16)
 ├── .env.example                        template for the git-ignored .env
-├── .github/workflows/backend-ci.yml    CI: build and every test on GitHub Actions (Step 11)
+├── .github/workflows/
+│   ├── backend-ci.yml                  CI: the backend's build and every test (Step 11)
+│   ├── frontend-ci.yml                 CI: the web app's checks, tests and build (Step 20)
+│   └── containers-ci.yml               CI: both images built, the stack started and smoke-tested (Step 20)
+├── deploy/                             the full-stack deployment (Step 20, §15)
+│   ├── compose.yaml                    Nginx, backend, PostgreSQL, optional Redis; internal networks
+│   ├── .env.example                    template for the git-ignored deploy/.env
+│   ├── init-env.sh  init-env.ps1       create deploy/.env with fresh random secrets
+│   └── smoke-test.sh                   checks a running deployment through its published address
 ├── docs/
 │   ├── architecture.md                 this document
 │   ├── adr/                            architecture decision records
@@ -3311,6 +3572,7 @@ There's no page for a single reservation: no admin endpoint returns one, and the
 │   └── superuser.env.example           template for the git-ignored superuser password file (Step 6.1)
 ├── backend/
 │   ├── pom.xml  mvnw  mvnw.cmd  .mvn/   (wrapper settings, maven.config)
+│   ├── Dockerfile  .dockerignore        the backend's image: JDK build stage, JRE runtime (Step 20)
 │   └── src/
 │       ├── main/java/com/studyroom/
 │       │   ├── StudyRoomApplication.java
@@ -3335,13 +3597,15 @@ There's no page for a single reservation: no admin endpoint returns one, and the
 │       └── test/resources/config/       test-only settings, such as the test signing key
 ├── frontend/                            the web app (Steps 18 and 19, §14): Vite + React + TypeScript
 │   ├── src/                             api/ auth/ time/ components/ features/ pages/ (admin/) hooks/ styles/ test/
-│   ├── e2e/                             Playwright smoke tests against the running backend
-│   └── package.json  vite.config.ts  playwright.config.ts  .env.example
+│   ├── e2e/                             Playwright tests against the running backend, or a deployment
+│   ├── nginx/                           the reverse proxy's configuration and security headers (Step 20)
+│   ├── Dockerfile  .dockerignore        the web app's image: Node build stage, Nginx runtime (Step 20)
+│   └── package.json  vite.config.ts  playwright.config.ts  .env.example  .nvmrc
 └── benchmarks/                          k6 workloads, their runners and recorded results (Step 14;
                                          the cache comparisons, run-cache-benchmarks.ps1, Step 17)
 ```
 
-## 16. Roadmap
+## 17. Roadmap
 
 | Phase | Scope |
 |---|---|
@@ -3389,11 +3653,14 @@ There's no page for a single reservation: no admin endpoint returns one, and the
 |---|---|---|
 | 18 | The student web app (§14): sign-in and registration; rooms with filters, sorting and paging in the URL; availability and the seat map in library time; booking with a confirmation; check-in and cancellation within their windows; the dashboard and the history. One origin through a proxy, the token in memory, every error code explained. Component tests against a fake of the API's contract; browser smoke tests against the real backend | Done |
 | 19 | The admin area (§14.9): an overview from real counts; rooms created, edited, activated and deactivated; seats added in batches, edited, retired and reinstated; every reservation searched, and cancelled with a reason. Requests built from the documented members, with versions; 409 conflicts explained and never overwritten; reservation-aware refusals explained; unsaved changes guarded. Routing by the role the server reports, a demotion taking effect at the first 403; the admin area loaded on demand. Component tests against the fake API; browser tests against the real backend, a demotion included | Done |
+| 20 | Reproducible full-stack deployment (§15): multi-stage images for the backend (JDK build, JRE runtime, layered jar) and the web app (Node build, unprivileged Nginx), base images pinned by digest, no secrets in images; Nginx as the one origin (history fallback, security headers, caching, problem details for its own failures, the backend found again after a restart); Compose with health checks, start order, graceful shutdown, read-only and capability-free containers, internal networks, one loopback port, a persistent volume, Redis optional; generated secrets; frontend and container CI. Verified on disposable deployments: every restart, failure and persistence case, and every browser test against the containers | Done |
 
-## 17. Risks and trade-offs
+## 18. Risks and trade-offs
 
 | Risk | Mitigation |
 |---|---|
+| The deployment's secrets are environment variables in a file on the host | `deploy/.env` is git-ignored and generated per deployment, readable by its owner only when the shell script creates it; only the container that needs a value receives it; no value is in an image, the bundle or a log (§15.5). A public deployment needs a secret store (§15.8). |
+| One container per service: replacing the backend interrupts the API | Health-gated start order, graceful shutdown, `restart: unless-stopped`; while the backend is away the app keeps loading and the API answers `502 BACKEND_UNAVAILABLE` problems, which the app explains (§15.3). Zero-downtime updates would need a second backend instance behind Nginx. |
 | Simultaneous conflicting inserts deadlock (`40P01`), and the resulting `CannotAcquireLockException` would become HTTP 500 | Measured in Step 12 (§7.3): in a simultaneous race of 8 transactions for one seat, all 7 losers were aborted by the deadlock detector, about a second apart, and none got `23P01`. Resolved in Step 13: bookings lock the student, the room and the seat in that order first, so they queue and get a `23P01` at once (8 requests at once through the API: no deadlock, no 5xx); a booking that's aborted anyway, by a writer outside the lock order, is retried in a new transaction, at most 3 attempts, then answered 503 (`BookingConcurrencyIT` stages a real deadlock); and any `PessimisticLockingFailureException` nothing retried is a 503, not a 500. |
 | A booking request's retries add latency, and its 503 when they run out isn't a decision | Retries happen only for `40P01` and `40001`, which the lock order makes rare: none occurred in the API races. The waits are short (at most 500 ms each, jittered) and bounded (3 attempts). A 503 says nothing was saved; the client sends the request again. |
 | Concurrency tests that end up measuring the connection pool instead of the database | Assert outcomes, never timings. The suite on the application's own resources keeps every burst within them (100 requests drain in well under the pool's 5-second wait), and the pool's limits are tested on purpose, in a context of their own with a pool of 3 (`ConstrainedResourcesIT`, §7.7) |
