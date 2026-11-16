@@ -24,6 +24,10 @@ export interface AuthState {
 let state: AuthState = { session: null, signedOutBecause: null };
 const listeners = new Set<() => void>();
 
+function sameAccount(a: UserAccount, b: UserAccount): boolean {
+  return a.id === b.id && a.email === b.email && a.fullName === b.fullName && a.role === b.role;
+}
+
 function update(next: AuthState): void {
   state = next;
   for (const listener of listeners) {
@@ -50,6 +54,18 @@ export const sessionStore = {
       return;
     }
     update({ session: null, signedOutBecause: state.session === null ? state.signedOutBecause : reason });
+  },
+
+  /**
+   * The account as GET /users/me reports it now, for the session it was read with: its role may have
+   * changed since sign-in. The token and the session's end stay as they are.
+   */
+  updateUser: (token: string, user: UserAccount): void => {
+    const session = state.session;
+    if (session?.token !== token || sameAccount(session.user, user)) {
+      return;
+    }
+    update({ ...state, session: { ...session, user } });
   },
 
   /** The bearer token, unless there's no session or its token has expired by the clock. */

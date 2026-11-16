@@ -33,14 +33,16 @@ is allowed. Concurrency behavior is proven with integration tests against a real
 > measurements called for it, and made Redis optional in Docker Compose (see
 > [Performance](#performance)). Step 18 added the web app for students: React, TypeScript and
 > Vite against the real API, in library time, with the token kept in memory (see
-> [Frontend](#frontend-the-student-web-app)). Items marked *planned* below don't exist yet. See the
-> [roadmap](#roadmap).
+> [Frontend](#frontend-the-web-app)). Step 19 added the administrators' area to the same app: rooms,
+> seats and reservations managed through the admin API, optimistic locking shown in the forms, and
+> routing by the role the server reports (see [Administration](#administration-step-19)). Items marked
+> *planned* below don't exist yet. See the [roadmap](#roadmap).
 
 **Contents:** [Technology stack](#technology-stack) ·
 [System architecture](#system-architecture) · [Local prerequisites](#local-prerequisites) ·
 [PostgreSQL Docker setup](#postgresql-docker-setup) ·
 [Environment configuration](#environment-configuration) ·
-[Starting the backend](#starting-the-backend) · [Frontend](#frontend-the-student-web-app) ·
+[Starting the backend](#starting-the-backend) · [Frontend](#frontend-the-web-app) ·
 [Running the tests](#running-the-tests) ·
 [Continuous integration](#continuous-integration) ·
 [API documentation](#api-documentation-swagger-ui) · [Demo data](#demo-data-development-only) ·
@@ -74,7 +76,7 @@ controller → service → repository → entity, with shared building blocks in
 `config` and `cache`.
 
 ```text
-  Clients: the React web app for students (through its server's /api proxy, one origin),
+  Clients: the React web app for students and administrators (one origin, /api proxied),
            Swagger UI, curl or PowerShell
                   |
                   |  JSON over HTTP, with "Authorization: Bearer <JWT>" (all but login and registration)
@@ -404,12 +406,13 @@ The app listens on port 8080; set `SERVER_PORT` to change it.
 
 The API docs exist only in the `dev` profile; see [API documentation](#api-documentation-swagger-ui).
 
-## Frontend: the student web app
+## Frontend: the web app
 
 A React + TypeScript app for students (Step 18): sign in or register, browse and filter rooms, pick a
 time and see which seats are free, book with a confirmation, check in, cancel, and look back at every
-reservation. It's a client of the API above and nothing more: the backend decides every booking,
-cancellation and check-in, and the app explains its answers. Administrators' screens come in Step 19.
+reservation. Administrators get an admin area in the same app (Step 19, [below](#administration-step-19)).
+It's a client of the API above and nothing more: the backend decides every booking, cancellation, check-in
+and administrative change, and the app explains its answers.
 
 | A room: time, seats, booking | At phone width |
 |---|---|
@@ -440,9 +443,44 @@ npm run dev        # http://localhost:5173, with /api proxied to http://localhos
   app is configured with the same values (`VITE_*` settings, by default the backend's defaults) to offer
   only valid times and to explain the check-in and cancellation windows. The server still checks every
   request, and its refusals (a seat just taken, the reservation limit, a busy server) are explained.
-- **Tested at two levels:** 122 unit and component tests (Vitest, React Testing Library, MSW), the
-  pages against a fake of the API's contract, with time frozen at exact boundaries; and browser smoke
-  tests (Playwright, in Edge) against the real backend and database, with nothing mocked.
+- **Tested at two levels:** 216 unit and component tests (Vitest, React Testing Library, MSW), the
+  student and admin pages against a fake of the API's contract, with time frozen at exact boundaries; and
+  7 browser tests (Playwright, in Edge) against the real backend and database, with nothing mocked.
+
+### Administration (Step 19)
+
+Administrators get an admin area at `/admin`: an overview of rooms, seats and reservations; rooms
+created, edited, activated and deactivated; seats added as a row or a list, edited, retired and
+reinstated; and every student's reservations, searched and, when the rules allow, cancelled with a reason.
+It uses the administrators' API (`/api/v1/admin/**`) and nothing else, and is loaded only when an
+administrator opens it.
+
+| The overview, from real counts | A deactivation refused: a reservation is in effect |
+|---|---|
+| ![The admin overview: rooms, seats in service, reservations in effect and today, and every reservation by status](docs/screenshots/admin-overview.png) | ![A room's page: the status card explains that the room still has reservations, nothing was changed, and links to them](docs/screenshots/admin-deactivation-refused.png) |
+| **A version conflict: explained, nothing overwritten** | **Every reservation; one cancelled with a reason** |
+| ![The edit form after a conflict: the room changed since version 4, the latest is version 5 with a new name, and a button loads it](docs/screenshots/admin-edit-conflict.png) | ![The reservation list with one cancelled reservation's details open](docs/screenshots/admin-reservations.png) |
+
+More admin screenshots (the room list, a new room, adding seats, the cancellation dialog, a phone-sized
+screen) are in [`docs/screenshots/`](docs/screenshots/), from the app running against the development
+backend.
+
+- **The server decides who's an administrator.** After signing in, administrators start at `/admin` and
+  students at `/`. The role is the one `GET /api/v1/users/me` reports, read again whenever the admin area
+  is entered and after any 403, never taken from the token: an administrator demoted while signed in
+  leaves the admin area at the server's first refusal. A student who opens an admin page is taken to the
+  student app, which says why. None of this is authorization: Spring Security refuses every admin endpoint
+  to everyone but administrators.
+- **Optimistic locking, visible.** A change sends the version it's based on, and only the fields that
+  changed. If someone else saved first, the server answers 409 and nothing is overwritten: the page says
+  which fields changed, and loads the latest version only when asked. Leaving a form with unsaved changes
+  asks first.
+- **Refusals explained, nothing implied.** A room or seat with reservations that haven't ended can't be
+  deactivated or retired: the page says why and links to the reservations that block it. Nothing is ever
+  cancelled automatically, and no page says otherwise. Duplicate codes and labels are shown at their
+  fields.
+- **Real numbers only.** The overview's counts come from the admin API: one-row searches read for their
+  totals, and every room paged through for the seat totals. A number that can't be read says so.
 
 Pages, configuration, design, tests and limitations: [frontend/README.md](frontend/README.md). The
 architecture: [docs/architecture.md §14](docs/architecture.md#14-frontend).
@@ -1932,9 +1970,9 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
 ├── infra/postgres/
 │   ├── initdb/                  database init scripts (application role)
 │   └── superuser.env.example    template for the git-ignored superuser password file (container only)
-├── frontend/                    the student web app (Step 18): React, TypeScript, Vite
-│   ├── src/                     api/ (client, errors, queries), auth/, time/, components/, features/, pages/; tests next to the code
-│   └── e2e/                     Playwright smoke tests against the running backend
+├── frontend/                    the web app: students (Step 18) and administrators (Step 19); React, TypeScript, Vite
+│   ├── src/                     api/ (client, errors, queries), auth/, time/, components/, features/, pages/ (admin/ for the admin area); tests next to the code
+│   └── e2e/                     Playwright tests against the running backend: the student smoke tests and the admin flows
 ├── benchmarks/                  k6 load tests, their runner, recorded results (Step 14)
 ├── docs/                        architecture, decision records, performance analysis, screenshots of the web app
 ├── docker-compose.yml           local PostgreSQL 18, and Redis 8 for the optional cache
@@ -1986,7 +2024,12 @@ See [docs/architecture.md](docs/architecture.md#6-data-model) for the full desig
     filters, availability in library time, booking with a confirmation, check-in, cancellation and the
     history, against the real API through a same-origin proxy, with the token in memory; component
     tests with a fake of the API's contract, and browser smoke tests against the real backend, see
-    [Frontend](#frontend-the-student-web-app)
+    [Frontend](#frontend-the-web-app)
+  - [x] Step 19: the admin area in the same app: an overview from real counts, room management with
+    optimistic locking in the forms, seat management in batches, reservation search and cancellation with a
+    reason, routing by the role the server reports (a demotion takes effect at the first 403), and the
+    admin area loaded on demand; component tests and browser tests against the real backend, see
+    [Administration](#administration-step-19)
 
 Performance figures are published only once measured, with their script, environment and raw
 output: the booking engine's are in [`benchmarks/`](benchmarks/README.md) (Step 14), the cache's in

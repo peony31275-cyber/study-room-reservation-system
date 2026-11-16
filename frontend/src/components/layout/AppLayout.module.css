@@ -142,6 +142,10 @@
   padding: var(--space-7) var(--space-5) var(--space-8);
 }
 
+.notice {
+  margin-bottom: var(--space-5);
+}
+
 .main:focus {
   outline: none;
   box-shadow: none;

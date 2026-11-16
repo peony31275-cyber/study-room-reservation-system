@@ -94,25 +94,50 @@ const MESSAGES: Record<string, ErrorDescription> = {
     title: 'Outside opening hours',
     message: 'The reservation must lie within the room’s opening hours on a single day.',
   },
+  DUPLICATE_ROOM_CODE: {
+    title: 'Room code in use',
+    message: 'Another room already has this code. Choose a different one; nothing was saved.',
+  },
+  DUPLICATE_SEAT_LABEL: {
+    title: 'Seat label in use',
+    message: 'Another seat of this room, retired seats included, already has this label. Nothing was saved.',
+  },
+  ROOM_HAS_ACTIVE_RESERVATIONS: {
+    title: 'The room still has reservations',
+    message:
+      'Some of its seats have confirmed or checked-in reservations that haven’t ended, so it can’t be deactivated. Nothing was changed, and no reservation was cancelled: cancel them first, or deactivate the room once they have ended.',
+  },
+  SEAT_HAS_ACTIVE_RESERVATIONS: {
+    title: 'The seat still has reservations',
+    message:
+      'It has a confirmed or checked-in reservation that hasn’t ended, so it can’t be retired. Nothing was changed, and no reservation was cancelled: cancel it first, or retire the seat once it has ended.',
+  },
+  MALFORMED_REQUEST: {
+    title: 'Request refused',
+    message: 'The server couldn’t read the request, and nothing was changed.',
+  },
 };
 
-/** Codes whose server detail names exact times the generic message can't. */
-const DETAILED = new Set(['BEYOND_BOOKING_HORIZON', 'CHECK_IN_TOO_EARLY', 'CHECK_IN_TOO_LATE']);
+/** Codes whose server detail names exact times or counts the generic message can't. */
+const DETAILED: Readonly<Record<string, string>> = {
+  BEYOND_BOOKING_HORIZON: 'Too far ahead',
+  CHECK_IN_TOO_EARLY: 'Check-in isn’t open yet',
+  CHECK_IN_TOO_LATE: 'Check-in has closed',
+  OPENING_HOURS_CONFLICT: 'The new hours leave out reservations',
+};
 
-export function describeError(error: unknown): ErrorDescription {
+/** Wording for a page's own context, by code, used instead of the general message. */
+export type ErrorOverrides = Readonly<Partial<Record<string, ErrorDescription>>>;
+
+export function describeError(error: unknown, overrides: ErrorOverrides = {}): ErrorDescription {
   if (!isApiError(error)) {
     return { title: 'Something went wrong', message: 'An unexpected error occurred. Try again.' };
   }
-  if (DETAILED.has(error.code) && error.detail !== null) {
-    const title =
-      error.code === 'BEYOND_BOOKING_HORIZON'
-        ? 'Too far ahead'
-        : error.code === 'CHECK_IN_TOO_EARLY'
-          ? 'Check-in isn’t open yet'
-          : 'Check-in has closed';
-    return { title, message: error.detail };
+  const detailedTitle = DETAILED[error.code];
+  if (detailedTitle !== undefined && error.detail !== null) {
+    return { title: detailedTitle, message: error.detail };
   }
-  const known = MESSAGES[error.code];
+  const known = overrides[error.code] ?? MESSAGES[error.code];
   if (known !== undefined) {
     if (error.retryAfterSeconds !== null && error.status === 503) {
       return { ...known, message: `${known.message} (about ${String(error.retryAfterSeconds)} s)` };

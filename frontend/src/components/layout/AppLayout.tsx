@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { useAuth } from '../../auth/authContext';
+import type { StudentNoticeState } from '../../auth/routeGuards';
 import { bookingRules } from '../../config';
+import { usePageFocus } from '../../hooks/usePageFocus';
+import { Alert } from '../ui/feedback';
 import { Icon } from '../ui/Icon';
 import styles from './AppLayout.module.css';
 import { Logo } from './Logo';
@@ -13,29 +16,18 @@ const NAVIGATION = [
 ] as const;
 
 /**
- * The signed-in layout: header with the navigation (a menu on small screens), the page, and a footer that
- * says which time zone the times are in. It offers students' pages only, never an administrator's action;
- * the backend refuses those endpoints to students anyway.
+ * The signed-in layout of the student app: header with the navigation (a menu on small screens), the page,
+ * and a footer that says which time zone the times are in. It offers students' pages; an administrator
+ * also gets a link to the admin area, which the server would refuse anyone else.
  */
 export function AppLayout() {
   const { user, signOut } = useAuth();
   const navigate = useNavigate();
-  const { pathname } = useLocation();
+  const location = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
-  const shownPath = useRef(pathname);
-
-  // Another page within the app starts at its top, with the focus on its content, so keyboard and
-  // screen-reader users start there. Focusing alone would let the browser scroll the content's top under
-  // the sticky header. Not on the first page shown, where the browser's own start (and the skip link)
-  // come first.
-  useEffect(() => {
-    if (shownPath.current !== pathname) {
-      shownPath.current = pathname;
-      window.scrollTo({ top: 0 });
-      mainRef.current?.focus({ preventScroll: true });
-    }
-  }, [pathname]);
+  usePageFocus(mainRef);
+  const notice = (location.state as Partial<StudentNoticeState> | null)?.notice;
 
   const closeMenu = () => {
     setMenuOpen(false);
@@ -94,6 +86,20 @@ export function AppLayout() {
                   </NavLink>
                 </li>
               ))}
+              {user?.role === 'ADMIN' && (
+                <li>
+                  <NavLink
+                    to="/admin"
+                    onClick={closeMenu}
+                    className={({ isActive }) =>
+                      isActive ? `${styles.navLink} ${styles.active}` : styles.navLink
+                    }
+                  >
+                    <Icon name="shield" size={18} />
+                    Administration
+                  </NavLink>
+                </li>
+              )}
             </ul>
             <div className={styles.account}>
               <NavLink
@@ -117,6 +123,14 @@ export function AppLayout() {
         </div>
       </header>
       <main id="main" ref={mainRef} tabIndex={-1} className={styles.main}>
+        {notice === 'admin-only' && (
+          <div className={styles.notice}>
+            <Alert tone="warning" title="Administrators only">
+              The admin area is for library administrators, and this account doesn’t have administrator
+              access.
+            </Alert>
+          </div>
+        )}
         <Outlet />
       </main>
       <footer className={styles.footer}>

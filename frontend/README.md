@@ -1,13 +1,14 @@
-# Frontend: the student web app
+# Frontend: the web app
 
-The student-facing web app of the Study Room Reservation System, built with React, TypeScript (strict)
-and Vite. Students sign in, browse the library's rooms, see which seats are free for a time, book a
-seat, check in, cancel, and look back at their history.
+The web app of the Study Room Reservation System, built with React, TypeScript (strict) and Vite.
+Students sign in, browse the library's rooms, see which seats are free for a time, book a seat, check
+in, cancel, and look back at their history (Step 18). Administrators manage rooms, seats and every
+student's reservations in an admin area of the same app (Step 19, [Administration](#administration)).
 
 The app is a client of the Spring Boot API and nothing more. **The backend decides everything:** the
-app shows what the API returns, offers the choices the booking rules allow, and explains the server's
-answers. It never decides on its own that a booking, a cancellation or a check-in succeeded.
-Administrators' screens are not part of it (they come in Phase 4, Step 19).
+app shows what the API returns, offers the choices the rules allow, and explains the server's answers.
+It never decides on its own that a booking, a cancellation, a check-in or an administrative change
+succeeded, and it never decides who is an administrator.
 
 ![The dashboard](../docs/screenshots/dashboard.png)
 
@@ -25,9 +26,16 @@ More screenshots, all taken from the real app against the development backend, a
 | `/reservations` | The student's reservations: upcoming, past and cancelled, or all with a status filter and an order; paged | `GET /reservations/my` |
 | `/reservations/:id` | One reservation: its details, check-in and cancellation, each explained when it isn't possible | `GET /reservations/{id}`, `POST /reservations/{id}/check-in`, `DELETE /reservations/{id}` |
 | `/profile` | The account as the server has it, and when the session ends; sign out | `GET /users/me` |
+| `/admin` | Administrators: an overview of rooms, seats and reservations, from real counts | `GET /admin/rooms`, `GET /admin/reservations` |
+| `/admin/rooms` | Every room, inactive ones included, with filters (status, type, floor, amenities, capacity), sorting and paging in the URL | `GET /admin/rooms` |
+| `/admin/rooms/new` | A new room | `POST /admin/rooms` |
+| `/admin/rooms/:id` | A room: details, status (activate, deactivate), seats (add in batches, edit, retire, reinstate) | `GET /admin/rooms/{id}`, `PATCH /admin/rooms/{id}/status`, `POST /admin/rooms/{id}/seats`, `PATCH /admin/seats/{id}` |
+| `/admin/rooms/:id/edit` | A room's details | `PATCH /admin/rooms/{id}` |
+| `/admin/reservations` | Every student's reservations: filters (status, room, seat, student, time window), sorting, paging, details; cancellation with a reason | `GET /admin/reservations`, `DELETE /admin/reservations/{id}` |
 
 Every path but `/login` and `/register` needs a session; without one, the app asks to sign in and then
-returns to the page that was asked for.
+returns to the page that was asked for. The `/admin` pages also need the server to report the account as
+an administrator. There's no admin page for a single reservation: no admin endpoint returns one.
 
 ## Running it
 
@@ -84,14 +92,16 @@ day, a maximum length that's a whole number of slots).
 
 ```text
 src/
-├── api/          the typed API client, the DTOs, problem details as ApiError, the messages for each
-│                 error code, and the TanStack Query hooks and keys
-├── auth/         the in-memory session, its provider, the route guards, the client's session hooks
+├── api/          the typed API client, the DTOs (admin.ts for the admin API), problem details as
+│                 ApiError, the messages for each error code, the TanStack Query hooks and keys
+├── auth/         the in-memory session, its provider, the route guards, the account as /users/me
+│                 reports it, the client's session hooks
 ├── time/         library time with Temporal: slots, intervals, the booking and check-in rules, formats
 ├── components/   ui/ (buttons, fields, alerts, the confirmation dialog, pagination, icons) and layout/
 ├── features/     rooms/, booking/ (time choice, seat map, booking panel), reservations/, auth/ (form
-│                 validation)
-├── pages/        one component per route, and its tests
+│                 validation), admin/ (room form and rules, seat batches, status and seat controls,
+│                 reservation filters, cancellation)
+├── pages/        one component per route, and its tests; admin/ is the admin area, loaded on demand
 ├── hooks/        the current time, ticking; the document title
 ├── styles/       design tokens (colours, type, spacing) and global rules
 └── test/         the fake API (MSW), its server, the test setup and render helpers
@@ -174,6 +184,48 @@ Times are shown and chosen in the library's time zone, whatever the browser's. T
 The tests run with the process in Asia/Tokyo, so nothing can pass because the machine happens to be in
 the library's zone.
 
+### Administration
+
+The admin area (`/admin`, Step 19) is part of the same app, in the same design, with its own layout: a
+top bar with the account, a sidebar (a menu on small screens), breadcrumbs, and success notifications.
+It's a chunk of its own, downloaded only when an administrator opens it.
+
+- **The server decides who's an administrator.** The role is the one `GET /api/v1/users/me` reports: at
+  sign-in, again whenever the admin area is entered, and again after any 403 for the session's token.
+  The token's own claims are never read.
+  - An administrator demoted while signed in leaves the admin area at the server's first refusal.
+  - After signing in, administrators start at `/admin`, students at `/`.
+  - A student who opens an admin page is taken to the student app, which says why.
+  - Administrators get a link to the admin area in the student app; students don't.
+
+  All of this is navigation: Spring Security refuses every admin endpoint to everyone but administrators.
+- **Requests carry exactly the documented fields.** Bodies are built member by member (`api/admin.ts`),
+  never spread from form state. An edit sends only what changed, as the backend stores it, with the
+  version the form was loaded at:
+  - the code trimmed and upper-case;
+  - both opening times if either changed;
+  - every amenity if any changed;
+  - `""` to remove a description.
+
+  A status change has its own request, separate from the room's details.
+- **Optimistic locking, never overwritten.** If someone else saved first, the server answers 409 and
+  nothing changes. The page names the fields that changed, keeps what you typed, and loads the latest
+  version only when you choose to; saving waits until then. Leaving a form with unsaved changes asks
+  first, and so does closing or reloading the tab.
+- **Refusals explained.**
+  - A room or seat with confirmed or checked-in reservations that haven't ended can't be deactivated or
+    retired. The page says that nothing was changed and that no reservation was cancelled, and links to
+    the reservations that block it.
+  - Duplicate room codes and seat labels are shown at their fields.
+  - A reservation that can't be cancelled says why: checked in, completed, already cancelled, a no-show,
+    or ended.
+- **Seats in batches.** A numbered row (A1 to A10, or PC01 to PC14 with padding) or a list of labels,
+  1 to 200 at once. Labels the server would refuse, labels listed twice, and labels the room already
+  uses (retired seats included) are shown before anything is sent.
+- **Real numbers only.** The overview counts with the admin API: one-row searches read for their
+  totals, and every room paged through for the seat totals. A number it can't read says "Unavailable".
+  Nothing is estimated.
+
 ### Accessibility and design
 
 - Semantic HTML first: landmarks, headings in order, real buttons and links, labelled fields with their
@@ -189,10 +241,11 @@ the library's zone.
 
 ## Tests
 
-- **Unit and component tests** (Vitest, React Testing Library, MSW): 122 tests.
+- **Unit and component tests** (Vitest, React Testing Library, MSW): 216 tests in 22 files.
   - Each page is rendered with its routes, guards and layout against a fake API (`src/test/fakeApi.ts`)
-    with the backend's paths, parameters, status codes and problem documents. It checks bearer tokens.
-    Tests assert what the app sent (exact query parameters and bodies) and what the student sees.
+    with the backend's paths, parameters, status codes and problem documents. It looks bearer tokens up
+    to their accounts and roles on every request, so a demotion can be tested. Tests assert what the app
+    sent (exact query parameters and bodies) and what the user sees.
   - Time is frozen at a fixed instant, so the daylight-saving dates, the horizon, the check-in window
     and the cancellation cutoff are tested at exact boundaries.
   - Covered: sign-in and registration (validation, server field errors, a duplicate email), protected
@@ -200,31 +253,55 @@ the library's zone.
     availability with exact ISO offsets, every booking refusal, a double click booking once,
     cancellation (dialog, Escape, deadline, stale 409), check-in (window edges, stale 409), the history
     views, empty, loading and error states, and keyboard and focus behaviour.
-- **Browser smoke tests** (Playwright, in Microsoft Edge) against the real stack: this dev server, the
-  running backend and its database. Nothing is mocked.
+  - The admin area:
+    - access and roles: the guards, a promotion and a demotion while signed in;
+    - the overview's counts, including one that can't be read;
+    - the room list's filters and pages;
+    - rooms created and edited: exact bodies, duplicate codes, a version conflict and its reload, unsaved
+      changes;
+    - status changes refused because of reservations;
+    - seats added in batches, with their checks; seats edited, with a conflict; seats retired and
+      reinstated;
+    - the reservation list's filters, details and pages, and cancellation with a reason, validated, with
+      a 409 and a 503.
+- **Browser tests** (Playwright, in Microsoft Edge) against the real stack: this dev server, the running
+  backend and its database. Nothing is mocked.
   - A student signs in, filters the rooms, opens one, books a seat for tomorrow, finds it on the
     dashboard, cancels it, finds it in the history, signs out, and is asked to sign in again after a
-    reload.
-  - The pages fit a phone-sized screen, and its menu works.
-  - Optionally, a check-in to a reservation inside its window.
+    reload. The pages fit a phone-sized screen, and its menu works. Optionally, a check-in.
+  - An administrator creates a temporary room (inactive), finds it among the inactive rooms, edits it,
+    adds four seats, edits one, and activates it. A student books one of its seats through the API, and
+    the room's deactivation is refused. The administrator cancels that reservation with a reason, then
+    deactivates and reactivates the room. A version conflict is provoked through the API while the edit
+    form is open.
+  - A student is refused the admin pages, and the admin API refuses students and visitors. The admin
+    pages fit a phone-sized screen.
+  - Optionally, a temporary administrator is demoted in the database while signed in, and leaves the
+    admin area at the next refusal.
 
   ```powershell
-  # The backend runs on :8080 with a development database. Use a student account of it:
+  # The backend runs on :8080 with a development database. Accounts of it:
   $env:E2E_EMAIL = 'student01@example.test'
-  $env:E2E_PASSWORD = '<that account''s password>'   # from your .env; never commit it
+  $env:E2E_PASSWORD = '<that account''s password>'        # from your .env; never commit it
+  $env:E2E_ADMIN_EMAIL = 'admin@example.test'
+  $env:E2E_ADMIN_PASSWORD = '<that account''s password>'
   npm run e2e
   ```
 
-  The test books and cancels a real reservation, so run it against a development database only. It
-  records no traces or videos, which would contain the password and the token. Other options:
+  The tests book and cancel real reservations and create a room (code `TMP-S19-…`) that the API can't
+  delete, so run them against a development database only and delete that room afterwards. They record
+  no traces or videos, which would contain the passwords and the tokens. Other options:
   - `E2E_CHECK_IN_RESERVATION_ID`: a confirmed reservation inside its check-in window, for the
     check-in test.
+  - `E2E_TEMP_ADMIN_EMAIL`, `E2E_TEMP_ADMIN_PASSWORD` and `E2E_DEMOTE_COMMAND`: an administrator that
+    may be demoted, and a shell command that demotes it in the database, for the demotion test.
   - `E2E_SCREENSHOT_DIR`: saves screenshots of the main pages.
   - `E2E_BROWSER_CHANNEL`: `chrome`, or `chromium` after `npx playwright install chromium`.
 
 ## Production build
 
-`npm run build` writes static files to `dist/` (about 140 kB of JavaScript, gzipped). Serve them from the
+`npm run build` writes static files to `dist/`: about 160 kB of JavaScript (gzipped) for everyone, and
+the admin area's 22 kB in a chunk of its own, loaded when an administrator opens it. Serve them from the
 same origin as the API, with `/api` forwarded to Spring Boot and every other path answered with
 `index.html` (the app's routes). Nothing is deployed anywhere yet: there's no public demo.
 
@@ -236,4 +313,6 @@ same origin as the API, with `/api` forwarded to Spring Boot and every other pat
 - **Availability isn't live.** The seat map is a snapshot from when it was loaded or the time last
   changed; there are no push updates.
 - English only, and times only in the library's time zone.
-- No administrator screens yet (Phase 4, Step 19).
+- The admin area has no page for a single reservation (no admin endpoint returns one); rows of the
+  reservation list expand to everything the list returns.
+- The admin overview's counts are separate requests, each exact when read, but not one snapshot.

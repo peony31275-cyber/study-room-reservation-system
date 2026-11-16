@@ -18,6 +18,10 @@
   box-shadow: var(--shadow-lg);
 }
 
+.wide {
+  width: min(100%, 38rem);
+}
+
 .title {
   font-size: var(--font-size-xl);
 }

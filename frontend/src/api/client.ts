@@ -4,7 +4,7 @@ import { ApiError } from './ApiError';
 type QueryValue = string | number | boolean | null | undefined | readonly (string | number)[];
 
 export interface RequestOptions {
-  readonly method?: 'GET' | 'POST' | 'DELETE';
+  readonly method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   /** Query parameters; an array repeats the parameter (amenity=A&amenity=B), as the backend expects. */
   readonly query?: Readonly<Record<string, QueryValue>>;
   readonly body?: unknown;
@@ -20,9 +20,18 @@ interface ClientHooks {
   readonly getToken: () => string | null;
   /** A request sent with this token got 401: the token expired or its account can no longer sign in. */
   readonly onUnauthorized: (token: string) => void;
+  /**
+   * A request sent with this token got 403: the account isn't allowed to do this, perhaps because its role
+   * changed since it was last read (an administrator demoted while signed in).
+   */
+  readonly onForbidden: (token: string) => void;
 }
 
-let hooks: ClientHooks = { getToken: () => null, onUnauthorized: () => undefined };
+let hooks: ClientHooks = {
+  getToken: () => null,
+  onUnauthorized: () => undefined,
+  onForbidden: () => undefined,
+};
 
 /** Connects the client to the session (once, at startup). */
 export function configureApiClient(next: ClientHooks): void {
@@ -84,8 +93,12 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (!response.ok) {
     const error = await ApiError.fromResponse(response);
-    if (response.status === 401 && token !== null && options.token === undefined) {
-      hooks.onUnauthorized(token);
+    if (token !== null && options.token === undefined) {
+      if (response.status === 401) {
+        hooks.onUnauthorized(token);
+      } else if (response.status === 403) {
+        hooks.onForbidden(token);
+      }
     }
     throw error;
   }

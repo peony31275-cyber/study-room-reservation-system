@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from 'react';
+import type { SubmitEvent } from 'react';
 import { useSearchParams } from 'react-router';
 import { useRoomsQuery } from '../api/queries';
 import type { RoomSearch, RoomSort } from '../api/rooms';
@@ -17,6 +17,7 @@ import {
   roomSearchToParams,
 } from '../features/rooms/roomSearchParams';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
+import { useDraft } from '../hooks/useDraft';
 import styles from './Page.module.css';
 
 const SORTS: readonly { value: RoomSort; label: string }[] = [
@@ -31,22 +32,6 @@ const SORTS: readonly { value: RoomSort; label: string }[] = [
 interface FiltersProps {
   readonly search: RoomSearch;
   readonly onChange: (search: RoomSearch) => void;
-}
-
-/**
- * A number field's text while it's being typed, and the URL value it was typed against: when the URL
- * changes elsewhere ("Clear", the back button), the field shows the URL's value again. No remount, so
- * focus stays where it is.
- */
-function useDraft(urlValue: number | undefined): [string, (text: string) => void] {
-  const fromUrl = urlValue === undefined ? '' : String(urlValue);
-  const [draft, setDraft] = useState({ text: fromUrl, against: fromUrl });
-  return [
-    draft.against === fromUrl ? draft.text : fromUrl,
-    (text: string) => {
-      setDraft({ text, against: fromUrl });
-    },
-  ];
 }
 
 /**

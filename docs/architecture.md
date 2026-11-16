@@ -25,8 +25,10 @@ caching on, and moved its invalidation after the transaction's connection is bac
 the measurements called for (§9.2, and `docs/performance/redis-benchmark.md`); Redis became optional
 in Docker Compose (§5), completing Phase 3. Phase 4 has begun: Step 18 added the student web app, a
 React and TypeScript client of the API on the API's own origin, which keeps its token in memory and
-works in the library's time zone; the backend didn't change for it (§14). Anything described here as
-planned doesn't exist yet.
+works in the library's time zone; the backend didn't change for it (§14). Step 19 added the
+administrators' area to the same app: room, seat and reservation management through the admin API,
+optimistic locking shown in the forms, and routing by the role the server reports (§14.9). Anything
+described here as planned doesn't exist yet.
 
 ## Contents
 
@@ -83,7 +85,7 @@ made through the booking API.
 ## 3. System overview
 
 ```text
-  React + TypeScript SPA (Vite): student booking UI (Step 18); admin dashboard (planned)
+  React + TypeScript SPA (Vite): student booking UI (Step 18); admin area (Step 19)
           |  JSON over HTTP on the app's own origin (/api proxied to the backend),
           |  "Authorization: Bearer <JWT>", errors as problem+json
           v
@@ -3023,8 +3025,8 @@ Step 18 added the student-facing web app in `frontend/`: React 19 and TypeScript
 Students sign in or register, browse rooms, choose a time, see the free seats, book, check in, cancel
 and read their history. It's a client of the API in §11 and nothing more. **The backend decides**
 every booking, cancellation and check-in; the app offers the choices the rules allow and explains the
-server's answers. It has no administrators' screens (Step 19), and Step 18 changed nothing in the
-backend.
+server's answers. Step 19 added the administrators' area to the same app (§14.9). Neither step
+changed the backend.
 
 ### 14.1 One origin
 
@@ -3045,12 +3047,12 @@ backend.
 
 | Directory | Contents |
 |---|---|
-| `src/api/` | The typed client (`client.ts`), the DTOs as the Java records define them (`types.ts`), `ApiError` and the messages for each error code, one function per endpoint, and the TanStack Query hooks and keys (`queries.ts`) |
-| `src/auth/` | The in-memory session store, its React provider, the route guards, the client's session hooks |
+| `src/api/` | The typed client (`client.ts`), the DTOs as the Java records define them (`types.ts`, and `admin.ts` for the admin API), `ApiError` and the messages for each error code, one function per endpoint, and the TanStack Query hooks and keys (`queries.ts`, `adminQueries.ts`) |
+| `src/auth/` | The in-memory session store, its React provider, the route guards (signed in; administrators), the account as `/users/me` reports it, the client's session hooks |
 | `src/time/` | Library time with `Temporal`: the slot grid, intervals, the booking rules in the server's order, the check-in and cancellation windows, formatting |
 | `src/components/` | `ui/`: buttons, fields, alerts and empty states, the confirmation dialog, pagination, icons. `layout/`: the signed-in layout and the sign-in layout |
-| `src/features/` | `rooms/` (labels, cards, the search in the URL), `booking/` (the time choice, the seat map, the booking panel), `reservations/` (status, summaries, check-in and cancellation), `auth/` (form validation) |
-| `src/pages/` | One component per route, and the component tests |
+| `src/features/` | `rooms/` (labels, cards, the search in the URL), `booking/` (the time choice, the seat map, the booking panel), `reservations/` (status, summaries, check-in and cancellation), `auth/` (form validation), `admin/` (the room form and its rules, seat labels in batches, the seat and status controls, the reservation filters and the cancellation) |
+| `src/pages/` | One component per route, and the component tests; `admin/` holds the admin area, loaded on demand |
 | `src/test/` | The fake API (MSW handlers), the test setup, render helpers |
 | `e2e/` | Playwright's browser tests against the real backend |
 
@@ -3080,8 +3082,11 @@ backend.
   timer, and at the first 401 the API gives for that token. The client calls back with the token it
   sent, so a late 401 for an older token can't end a newer session. Ending a session clears every cached
   response, and the sign-in page says why it's shown.
+- **A 403 reads the account again** (Step 19): the role in the session is the one `/users/me` last
+  reported, and a refusal may mean it has changed since (§14.9).
 - **The guards** send a visitor without a session to `/login`, remembering the page, and a signed-in
-  student away from the sign-in pages, back to that page. Only paths of this app are accepted as a
+  account away from the sign-in pages, back to that page or to its home (`/admin` for an administrator,
+  `/` otherwise). Only paths of this app are accepted as a
   return address (a `/` followed by neither `/` nor a backslash, which browsers read as `//`), so a
   crafted link can't redirect elsewhere.
 - **Nothing here authorizes.** The guards are for navigation; the API checks every request. A student's
@@ -3171,30 +3176,121 @@ backend.
 | Level | Tooling | Runs with | What it covers |
 |---|---|---|---|
 | Unit | Vitest | `npm test` | Library time across both daylight-saving changes and the horizon's edges; the check-in and cancellation windows at their boundaries; seat rows; form validation as the backend's rules; the API client (bearer token, `%2B` encoding, problem parsing, `Retry-After`, network errors, a 401 ending only the session whose token it refused) |
-| Component | Vitest, React Testing Library, user-event, MSW | `npm test` | Every page, rendered with its routes, guards and layout against a fake of the API (`src/test/fakeApi.ts`): the backend's paths, parameters, status codes and problem documents, bearer tokens checked. The tests assert what the app sent (exact query strings, exact booking bodies with offsets) and what the student sees: sign-in and registration, expired and refused tokens, filters, sorting and paging in the URL, availability and the seat map, every booking refusal, a double click, cancellation and check-in at their edges with stale 409s, the history views, empty, loading and error states, focus and keyboard behaviour |
-| Browser smoke | Playwright, Microsoft Edge | `npm run e2e` | The real stack, nothing mocked: sign-in, rooms filtered by the server, a booking for tomorrow, the dashboard, the reservation, its cancellation, the history, sign-out, a reload asking to sign in again; the pages at phone width; a check-in when given a reservation inside its window |
+| Component | Vitest, React Testing Library, user-event, MSW | `npm test` | Every page, rendered with its routes, guards and layout against a fake of the API (`src/test/fakeApi.ts`): the backend's paths, parameters, status codes and problem documents, bearer tokens looked up to their accounts and roles on every request. The tests assert what the app sent (exact query strings, exact bodies) and what the user sees. Students: sign-in and registration, expired and refused tokens, filters, sorting and paging in the URL, availability and the seat map, every booking refusal, a double click, cancellation and check-in at their edges with stale 409s, the history views. Administrators: the guards, a promotion and a demotion while signed in, the overview's counts and an unreadable one, the room list's filters and pages, creating and editing rooms (partial bodies with the version, a conflict and its reload, unsaved changes), status changes refused for reservations, seats in batches and their checks, seat edits and conflicts, retiring and reinstating, the reservation filters, details, cancellation with a reason and a stale 409. Empty, loading and error states, focus and keyboard behaviour throughout |
+| Browser | Playwright, Microsoft Edge | `npm run e2e` | The real stack, nothing mocked. Students: sign-in, rooms filtered by the server, a booking for tomorrow, the dashboard, the reservation, its cancellation, the history, sign-out, a reload asking to sign in again, phone width, and a check-in when given a reservation inside its window. Administrators: a temporary room created, listed among the inactive rooms, edited, given seats, one seat edited, activated; deactivation refused while a student's reservation is in effect, that reservation cancelled with a reason, the room deactivated and reactivated; a real version conflict; a student refused the admin pages and API; a temporary administrator demoted while signed in; the admin pages at phone width |
 
-- 122 unit and component tests in 12 files. Time is frozen (`Date`, which `Temporal.Now` reads) while
+- 216 unit and component tests in 22 files. Time is frozen (`Date`, which `Temporal.Now` reads) while
   timers run, so the network and user events work, and the process runs in Asia/Tokyo so nothing passes
   because the machine shares the library's zone.
 - The fake API is a test double, not a second backend: business rules stay the server's, and a test that
   needs a specific refusal sets it up explicitly.
-- The browser tests read the account from `E2E_EMAIL` and `E2E_PASSWORD`, never from the code, and
-  record no traces or videos, which would contain the password and the token. They book and cancel a
-  real reservation, so they run against a development database only.
+- The browser tests read the accounts from the environment (`E2E_EMAIL` and `E2E_PASSWORD`, and
+  `E2E_ADMIN_EMAIL` and `E2E_ADMIN_PASSWORD` for the admin tests), never from the code, and record no
+  traces or videos, which would contain the passwords and the tokens. They book and cancel real
+  reservations and create a temporary room, which nothing in the API can delete, so they run against a
+  development database only, and the caller deletes what they made.
 - **Verified in Step 18** against the development backend and its PostgreSQL, caching off. The browser
   booked and cancelled a seat, and the pages fit a phone-sized screen. No room was open at the time of
   the run, so check-in was verified on a fixture row: a `CONFIRMED` reservation inside its window,
   inserted for the test student and checked in through the app. The run then deleted exactly the
   reservations it had created, and the demo data's fingerprint was unchanged. The password and tokens
   appeared in none of the logs.
+- **Verified in Step 19** against the same stack, end to end:
+  - Through the proxy, the admin API refused a visitor (401) and a student (403, a change included, and
+    nothing was created), and answered the demo administrator.
+  - In Edge, the administrator created a temporary room, found it among the inactive rooms, edited it,
+    added four seats, edited one, and activated it.
+  - A student booked one of its seats through the API, and the deactivation was refused. The
+    administrator cancelled that reservation with a reason; the room was then deactivated and activated
+    again.
+  - A real version conflict was provoked with a second, API-side change, and explained without
+    overwriting anything.
+  - A temporary administrator, registered and promoted in SQL, was demoted in the database while signed
+    in, and left the admin area at the server's first 403.
 
-### 14.9 Limitations
+  PostgreSQL then showed exactly what the browser did. The run deleted the temporary room, its seats, the
+  temporary account and the reservations it had made, and the demo data's fingerprint was unchanged. No
+  password or token appeared in the logs.
+
+### 14.9 The admin area (Step 19)
+
+Step 19 added the administrators' area to the same app, under `/admin`. It uses the administrators' API
+(§11.8, §11.10) and nothing else.
+
+| Path | Page | API |
+|---|---|---|
+| `/admin` | Overview: rooms (active, inactive), seats (in service, retired, bookable), reservations in effect and today, every reservation by status | `GET /admin/rooms` (one-row searches, and every page for the seat totals), `GET /admin/reservations` (one-row searches) |
+| `/admin/rooms` | Every room, inactive ones included, with the backend's filters (status, type, floor, amenities, capacity), sorting and paging in the URL | `GET /admin/rooms` |
+| `/admin/rooms/new` | A new room: code, name, floor, type, description, opening hours, amenities, and whether it starts active | `POST /admin/rooms` |
+| `/admin/rooms/:id` | One room: its details; its status (activate, or deactivate after a confirmation); its seats (add in batches, edit, retire, reinstate) | `GET /admin/rooms/{id}`, `PATCH /admin/rooms/{id}/status`, `POST /admin/rooms/{id}/seats`, `PATCH /admin/seats/{id}` |
+| `/admin/rooms/:id/edit` | A room's details, never its status | `PATCH /admin/rooms/{id}` |
+| `/admin/reservations` | Every student's reservations, filtered by status, room, seat, student and time window, sorted and paged. Each row expands to everything the list returned. A confirmed reservation that hasn't ended can be cancelled with a reason | `GET /admin/reservations`, `DELETE /admin/reservations/{id}?reason=` |
+
+There's no page for a single reservation: no admin endpoint returns one, and the student's
+`GET /reservations/{id}` answers its owner only.
+
+- **The role comes from the server.** The session's account is read from `GET /api/v1/users/me` at sign-in.
+  The admin area's guard reads it again whenever the area is entered, and any 403 for the session's token
+  makes the app read it again (`onSessionForbidden`, §14.3). So an administrator demoted while signed in
+  leaves the area at the server's first refusal: the backend checks the role in the database on every
+  request (§10.6). A student promoted since signing in gets the area on entering it. The token's claims
+  are never read. Administrators start at `/admin`, students at `/`. A student who opens an admin page
+  lands in the student app with a notice. Cached admin data is dropped as soon as the account isn't an
+  administrator. Students never download the admin area: it's a chunk of its own, loaded on demand.
+- **One request per change, built field by field.** Request bodies are built from the documented members
+  only (`api/admin.ts`), so nothing the backend doesn't know, and would refuse with 400, is ever sent.
+  A room's edit sends only the fields that changed, as the backend stores them, with the version the
+  form was loaded at:
+  - the code trimmed and upper-case, and the floor as a number;
+  - both opening times if one of them changed;
+  - the complete amenity set if any amenity changed;
+  - `""` to remove a description.
+
+  A seat's edit works the same way. A request that would change nothing isn't sent.
+- **Optimistic locking in the UI.** Every change carries the version on screen. When the server answers
+  409 `OPTIMISTIC_LOCK_CONFLICT`, nothing was changed, and nothing is overwritten:
+  - The room is read again, and the page names the fields someone else changed since the form's version.
+  - The form keeps the administrator's input until they choose "Load the latest version". Saving is
+    disabled meanwhile, since it could only be refused again.
+  - Status changes and seat changes show the latest version after a conflict.
+
+  A form with unsaved changes asks before any navigation away, and before the tab closes or reloads.
+  That's `useBlocker`, which is why the app runs in a data router since Step 19.
+- **Reservation-aware refusals.** `ROOM_HAS_ACTIVE_RESERVATIONS` and `SEAT_HAS_ACTIVE_RESERVATIONS` are
+  explained as they are: nothing was changed and no reservation was cancelled. The page links to exactly
+  the reservations that block the change: that room or seat, confirmed or checked in, not ended, as the
+  API documents for this question. `OPENING_HOURS_CONFLICT` shows the server's own explanation, which
+  says how many reservations the new hours would leave out.
+- **Seats in batches.** New seats are named as a numbered row (a prefix, the first and last number,
+  optional zero-padding) or as a list. Before anything is sent, the page shows what the server would
+  refuse: a label it doesn't accept, one listed twice, one the room already uses (retired seats included),
+  more than 200 seats. The server checks again, and creates all or none.
+- **Cancelling.** Offered only for a confirmed reservation that hasn't ended. The reason is optional, one
+  line of at most 255 characters, checked before sending, and sent as the `reason` query parameter, as the
+  backend takes it. Every other status says why it can't be cancelled: checked in, completed, already
+  cancelled, or a no-show.
+- **The overview's numbers are real.**
+  - Room counts are the totals of two one-row searches, active and inactive.
+  - Seat totals sum every room's counts, paged through 50 rooms at a time up to 20 pages. Beyond 1,000
+    rooms the page says it can't total them, rather than total a part.
+  - Reservation counts are one-row searches by status and time window.
+
+  Each count is read when the page shows it, so together they aren't one transactional snapshot (§17).
+  A number that can't be read says "Unavailable".
+- **Notifications.** A success is announced in a polite live region, at most two at once, and fades after
+  five seconds. A notification never takes a click from the page under it; only its close button is
+  clickable. Failures stay on the page, next to what failed, until the next attempt. A message that
+  appears at the top of a long form, the error summary or a conflict, is scrolled into view and focused,
+  since the button that caused it is at the bottom.
+
+### 14.10 Limitations
 
 - The session doesn't survive a reload and ends after 60 minutes (§14.3).
 - The booking rules are configured twice (§14.5).
 - Availability isn't pushed: the seat map is a snapshot until the time changes or the page reloads it.
 - English only; times only in the library's zone.
+- The admin area has no page for a single reservation, since no admin endpoint returns one, and its
+  overview's counts aren't one snapshot (§14.9, §17).
 - The frontend's checks aren't in CI yet (Phase 4's CI/CD step); they run with npm.
 
 ## 15. Repository layout
@@ -3237,8 +3333,8 @@ backend.
 │       │                                and the reservation invariants (Step 14), the Redis container,
 │       │                                the cache tests' context and the TCP proxy (Step 16)
 │       └── test/resources/config/       test-only settings, such as the test signing key
-├── frontend/                            the student web app (Step 18, §14): Vite + React + TypeScript
-│   ├── src/                             api/ auth/ time/ components/ features/ pages/ hooks/ styles/ test/
+├── frontend/                            the web app (Steps 18 and 19, §14): Vite + React + TypeScript
+│   ├── src/                             api/ auth/ time/ components/ features/ pages/ (admin/) hooks/ styles/ test/
 │   ├── e2e/                             Playwright smoke tests against the running backend
 │   └── package.json  vite.config.ts  playwright.config.ts  .env.example
 └── benchmarks/                          k6 workloads, their runners and recorded results (Step 14;
@@ -3292,7 +3388,7 @@ backend.
 | Step | Scope | Status |
 |---|---|---|
 | 18 | The student web app (§14): sign-in and registration; rooms with filters, sorting and paging in the URL; availability and the seat map in library time; booking with a confirmation; check-in and cancellation within their windows; the dashboard and the history. One origin through a proxy, the token in memory, every error code explained. Component tests against a fake of the API's contract; browser smoke tests against the real backend | Done |
-| 19 | The administrators' dashboard | Planned |
+| 19 | The admin area (§14.9): an overview from real counts; rooms created, edited, activated and deactivated; seats added in batches, edited, retired and reinstated; every reservation searched, and cancelled with a reason. Requests built from the documented members, with versions; 409 conflicts explained and never overwritten; reservation-aware refusals explained; unsaved changes guarded. Routing by the role the server reports, a demotion taking effect at the first 403; the admin area loaded on demand. Component tests against the fake API; browser tests against the real backend, a demotion included | Done |
 
 ## 17. Risks and trade-offs
 
@@ -3320,6 +3416,9 @@ backend.
 | One shared HS256 secret: whoever holds it can mint tokens for any role | Never in source or logs, at least 256 bits, checked at startup. Rotating it logs everyone out. Switch to an asymmetric key if another service must verify tokens. |
 | A rejected login's 401 carries no `WWW-Authenticate` challenge, which RFC 9110 asks of every 401 | The login doesn't use HTTP authentication, so no challenge applies; clients switch on `INVALID_CREDENTIALS`. Protected endpoints send RFC 6750 challenges. |
 | CORS isn't configured, so browsers refuse cross-origin calls | Resolved in Step 18 without a CORS rule: the frontend calls the API on its own origin, through a proxy (§14.1). A deployment must keep one origin, or allow exactly the app's. |
+| The admin overview's counts come from separate requests, so together they aren't one snapshot | Each count is exact when read, the page says when it counted them, and Refresh counts again. Nothing is estimated or extrapolated; a count that can't be read says so. A single statistics endpoint, answering in one transaction, would remove the gap. |
+| No admin endpoint returns a single reservation, so the admin area has no reservation page | Each row of the list expands to every field the list returns, and the filters (room, seat, student, status, time window) find any reservation. |
+| An administrator demoted while signed in still sees an admin page until the app's next request to the server | The server refuses every admin request at once: it reads the role from the database on every request (§10.6). The app follows at the first 403, or when the admin area is entered, by reading `/users/me` again. |
 | The web app's session is lost on a reload and ends after 60 minutes, because the token is kept in memory and the API has no refresh token | Deliberate (§14.3): storage that survives a reload is readable by any script injected into the page. The sign-in page says so, and the next sign-in returns to the page. A refresh token in an `HttpOnly`, `SameSite=Strict` cookie, with CSRF protection for its endpoint (§10.7), would restore sessions safely; it's a backend change for later in Phase 4. |
 | The booking rules are configured twice, the backend's settings and the web app's `VITE_*` copies, and could drift apart | The copies only guide which choices are offered; the server checks every request, and the app shows its refusal (tested for every code). The defaults are equal, and the app validates its copies when it starts. An endpoint publishing the rules would remove the copy. |
 | The browser's time-zone data decides library time in the web app, the JVM's on the server; around a rule change they could disagree | Both follow the IANA database. Every request names its instants with offsets, so a disagreement can only make the server refuse a time, never book a wrong one. |

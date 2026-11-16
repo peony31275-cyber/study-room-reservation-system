@@ -1,0 +1,147 @@
+/* Data tables for the admin pages: real <table> markup, a horizontal scroll inside its own box as a last
+   resort, and secondary columns that fold into the first one on small screens. */
+
+.scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+}
+
+.table caption {
+  padding: var(--space-3) var(--space-4);
+  text-align: left;
+  font-weight: 600;
+  color: var(--navy-900);
+}
+
+.table th,
+.table td {
+  padding: var(--space-3) var(--space-4);
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.table thead th {
+  background: var(--gray-50);
+  color: var(--gray-700);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.table tbody tr:last-child > td,
+.table tbody tr:last-child > th {
+  border-bottom: 0;
+}
+
+.table tbody tr:hover > td,
+.table tbody tr:hover > th {
+  background: var(--navy-50);
+}
+
+.table tbody th {
+  font-weight: 600;
+  color: var(--navy-900);
+}
+
+.primary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 10rem;
+}
+
+.primary a {
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.primary a:hover {
+  text-decoration: underline;
+}
+
+.secondary {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+/* Shown in the first column only on small screens, where the columns it repeats are hidden. */
+.smallOnly {
+  display: none;
+}
+
+.numeric {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.actions {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.actions > * + * {
+  margin-left: var(--space-2);
+}
+
+.muted {
+  color: var(--color-text-muted);
+}
+
+.detailsRow > td {
+  background: var(--gray-50);
+}
+
+.updating {
+  opacity: 0.6;
+  transition: opacity 120ms ease;
+}
+
+@media (max-width: 760px) {
+  .hideSmall {
+    display: none;
+  }
+
+  .smallOnly {
+    display: block;
+  }
+
+  .table th,
+  .table td {
+    padding: var(--space-3);
+  }
+
+  .table thead th {
+    white-space: normal;
+  }
+
+  .primary {
+    min-width: 7rem;
+  }
+
+  /* The action buttons wrap under each other rather than widen the table. */
+  .actions {
+    white-space: normal;
+  }
+
+  .actions > * + * {
+    margin-left: 0;
+  }
+}

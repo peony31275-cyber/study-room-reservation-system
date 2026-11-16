@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { fitsWidth, screenshot, signInAt } from './support';
 
 /**
  * A smoke test of the real thing: the Vite dev server and its /api proxy, the running Spring Boot backend
@@ -14,28 +15,12 @@ import { expect, test, type Page } from '@playwright/test';
 const email = process.env.E2E_EMAIL ?? '';
 const password = process.env.E2E_PASSWORD ?? '';
 const checkInId = process.env.E2E_CHECK_IN_RESERVATION_ID ?? '';
-const screenshotDir = process.env.E2E_SCREENSHOT_DIR ?? '';
+const student = { email, password };
 
 test.skip(
   email === '' || password === '',
   'Set E2E_EMAIL and E2E_PASSWORD to a student account of the backend.',
 );
-
-async function screenshot(page: Page, name: string): Promise<void> {
-  if (screenshotDir !== '') {
-    await page.screenshot({ path: `${screenshotDir}/${name}.png` });
-  }
-}
-
-/** Opens a page, signs in on the sign-in page it leads to, and lands back on that page. */
-async function signIn(page: Page, path = '/'): Promise<void> {
-  await page.goto(path);
-  await expect(page).toHaveURL(/\/login$/);
-  await page.getByRole('textbox', { name: /Email/ }).fill(email);
-  await page.getByLabel(/^Password/).fill(password);
-  await page.getByRole('button', { name: 'Sign in' }).click();
-  await expect(page).toHaveURL(new RegExp(`${path.replace(/[/?]/g, '\\$&')}$`));
-}
 
 function nav(page: Page) {
   return page.getByRole('navigation', { name: 'Main' });
@@ -45,7 +30,7 @@ test('a student signs in, books a seat, cancels it and finds it in the history',
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 1, name: 'Sign in' })).toBeVisible();
   await screenshot(page, 'login');
-  await signIn(page);
+  await signInAt(page, '/', student);
   await expect(
     page.getByRole('heading', { level: 1, name: /^Good (morning|afternoon|evening), / }),
   ).toBeVisible();
@@ -127,7 +112,7 @@ test('a student signs in, books a seat, cancels it and finds it in the history',
   await expect(page.getByText('You’ve signed out.')).toBeVisible();
 
   // The session is in memory only: a reload asks to sign in again.
-  await signIn(page, '/reservations');
+  await signInAt(page, '/reservations', student);
   await page.reload();
   await expect(page).toHaveURL(/\/login$/);
 });
@@ -135,7 +120,7 @@ test('a student signs in, books a seat, cancels it and finds it in the history',
 test('checks in to a reservation inside its check-in window', async ({ page }) => {
   test.skip(checkInId === '', 'Set E2E_CHECK_IN_RESERVATION_ID to a reservation inside its check-in window.');
   // Signing in on the way to the reservation leads back to it.
-  await signIn(page, `/reservations/${checkInId}`);
+  await signInAt(page, `/reservations/${checkInId}`, student);
   const checkIn = page.getByRole('region', { name: 'Check in' });
   await expect(checkIn).toContainText('Check-in is open until');
   await checkIn.getByRole('button', { name: 'Check in now' }).click();
@@ -147,9 +132,8 @@ test.describe('at phone width', () => {
   test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
 
   test('pages fit the screen, and the menu opens the navigation', async ({ page }) => {
-    await signIn(page);
-    const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
-    expect(await fits()).toBe(true);
+    await signInAt(page, '/', student);
+    expect(await fitsWidth(page)).toBe(true);
 
     const menu = page.getByRole('button', { name: 'Menu' });
     await expect(menu).toHaveAttribute('aria-expanded', 'false');
@@ -158,16 +142,16 @@ test.describe('at phone width', () => {
     await nav(page).getByRole('link', { name: 'Browse rooms' }).click();
     await expect(menu).toHaveAttribute('aria-expanded', 'false');
     await expect(page.getByRole('heading', { level: 2, name: /^\d+ rooms?\b/ })).toBeVisible();
-    expect(await fits()).toBe(true);
+    expect(await fitsWidth(page)).toBe(true);
 
     await page.getByRole('article').first().getByRole('link').click();
     await expect(page.getByText(/^\d+ of \d+ free for this time$/)).toBeVisible();
-    expect(await fits()).toBe(true);
+    expect(await fitsWidth(page)).toBe(true);
     await screenshot(page, 'mobile-room-details');
 
     await menu.click();
     await nav(page).getByRole('link', { name: 'My reservations' }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'My reservations' })).toBeVisible();
-    expect(await fits()).toBe(true);
+    expect(await fitsWidth(page)).toBe(true);
   });
 });

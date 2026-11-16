@@ -1,7 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router';
 import { Temporal } from 'temporal-polyfill';
-import { getMe } from '../api/auth';
+import { useAccountQuery } from '../auth/account';
 import { useAuth } from '../auth/authContext';
 import { Button } from '../components/ui/Button';
 import { ErrorState, LoadingState } from '../components/ui/feedback';
@@ -19,7 +18,7 @@ export function ProfilePage() {
   useDocumentTitle('Profile');
   const { session, signOut } = useAuth();
   const navigate = useNavigate();
-  const me = useQuery({ queryKey: ['me'], queryFn: () => getMe() });
+  const me = useAccountQuery();
 
   const expires =
     session === null

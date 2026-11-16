@@ -1,4 +1,10 @@
-import { useId, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react';
+import {
+  useId,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
+} from 'react';
 import styles from './form.module.css';
 import { Icon } from './Icon';
 
@@ -52,6 +58,38 @@ export function TextField({ label, hint, error, id, className, required, ...inpu
         aria-invalid={error === undefined ? undefined : true}
         aria-describedby={describedBy(fieldId, hint, error)}
         {...input}
+      />
+      <FieldMessages id={fieldId} hint={hint} error={error} />
+    </div>
+  );
+}
+
+type TextAreaFieldProps = FieldText & Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, 'children'>;
+
+export function TextAreaField({
+  label,
+  hint,
+  error,
+  id,
+  className,
+  required,
+  ...textarea
+}: TextAreaFieldProps) {
+  const generated = useId();
+  const fieldId = id ?? generated;
+  return (
+    <div className={[styles.field, className ?? ''].join(' ')}>
+      <label htmlFor={fieldId} className={styles.label}>
+        {label}
+        {required === true && <span className={styles.required}> (required)</span>}
+      </label>
+      <textarea
+        id={fieldId}
+        className={`${styles.input} ${styles.textarea}`}
+        required={required}
+        aria-invalid={error === undefined ? undefined : true}
+        aria-describedby={describedBy(fieldId, hint, error)}
+        {...textarea}
       />
       <FieldMessages id={fieldId} hint={hint} error={error} />
     </div>
